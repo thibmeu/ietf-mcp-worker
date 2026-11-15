@@ -21,8 +21,23 @@ printf 'ADMIN_TOKEN=replace-with-a-local-secret\n' > .dev.vars
 npm run dev
 ```
 
-Connect an MCP client to `http://localhost:8787/mcp`. Reads are public. The
-operator token is required only for gathering and cancellation.
+Connect an MCP client to `http://localhost:8787/mcp`. Reads are public, and
+anyone can gather a missing corpus with `start_gather` (for example
+`{"name":"httpbis"}`). Public gathers draw on a shared daily budget
+(`DAILY_GATHERS`), and a corpus finished in the last 24 hours is returned as is.
+The operator token is required to cancel jobs, set refresh schedules, change an
+operator-registered corpus, and gather the `rfcs` and `groups` mirrors.
+
+A group covered by the [ietf-llm seed store](https://seed-store.mnot.net/v11/index.json)
+starts from its verified prebuilt snapshot, readable within minutes. The full
+gather starts automatically afterwards and replaces it when it publishes.
+
+Each full gather then derives two record kinds. `people` merges author aliases
+using Datatracker person ids (from email addresses and GitHub usernames), then
+identical multi-word display names. `topics` clusters threads and issues with
+k-means over Workers AI embeddings. `summarize` writes an on-demand, cached
+summary of a thread or issue. `grep_corpus` also accepts RE2 regular
+expressions. `get_rfc_info` returns the full RFC reference graph from rfc.fyi.
 
 ```sh
 export IETF_MCP_URL=http://localhost:8787/mcp

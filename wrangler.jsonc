@@ -5,7 +5,13 @@
   "compatibility_date": "2026-11-14",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "vars": { "DAILY_EXECUTIONS": "100" },
+  "vars": {
+    "DAILY_EXECUTIONS": "100",
+    "DAILY_GATHERS": "20",
+    "DAILY_SUMMARIES": "200",
+  },
+  // Topic clustering and summaries use Workers AI; vector search also needs VECTORS and EMBEDDINGS=on.
+  "ai": { "binding": "AI", "remote": true },
   "triggers": { "crons": ["17 * * * *"] },
   "durable_objects": {
     "bindings": [

@@ -209,7 +209,30 @@ export function processTask(
       const title = String(
         row.title ?? row.name ?? row.desc ?? row.id ?? task.type,
       );
-      if (task.type === "rfc-list") {
+      if (task.type === "person-email") {
+        if (row.person)
+          docs.push({
+            id: `identity-links/${task.data!.alias}`,
+            kind: "identity-links",
+            title: String(task.data!.alias),
+            text: "",
+            url: new URL(row.person, DT).href,
+            metadata: {
+              alias: String(task.data!.alias),
+              personId: slug(row.person),
+            },
+          });
+      } else if (task.type === "person-github") {
+        if (row.person && row.value)
+          docs.push({
+            id: `identity-links/github/${row.value}`,
+            kind: "identity-links",
+            title: String(row.value),
+            text: "",
+            url: new URL(row.person, DT).href,
+            metadata: { alias: String(row.value), personId: slug(row.person) },
+          });
+      } else if (task.type === "rfc-list") {
         const rfc = Number(String(row.name).replace(/^rfc/, ""));
         if (rfc)
           tasks.push({

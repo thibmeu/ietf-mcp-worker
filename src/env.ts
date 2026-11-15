@@ -11,6 +11,8 @@ export interface Env {
   GITHUB_TOKEN?: string;
   EMBEDDINGS?: string;
   DAILY_EXECUTIONS?: string;
+  DAILY_GATHERS?: string;
+  DAILY_SUMMARIES?: string;
 }
 // RPC returns JSON data, not live nested proxies. Avoid recursive Rpc.Provider expansion.
 type Client<T, K extends keyof T> = {
@@ -31,6 +33,9 @@ export type CorpusClient = Client<
   | "search"
   | "overview"
   | "reserveExecution"
+  | "scan"
+  | "summary"
+  | "saveSummary"
 >;
 export type FetchClient = Client<SharedFetch, "get" | "mail" | "embeddings">;
 export const corpusClient = (env: Env, name: string) =>

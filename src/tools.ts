@@ -5,7 +5,17 @@ import { sharedFetch } from "./fetch";
 import { api, DT, parsePage } from "./sources";
 import skillFiles from "./skills.json";
 import { embed } from "./embeddings";
+import { hash } from "./domain";
 
+export const SUMMARY_MODEL = "@cf/zai-org/glm-4.7-flash";
+const SUMMARY_PROMPT = `You summarise a record from an IETF working group for a researcher.
+Write at most 250 words of plain prose. State what was proposed, the distinct positions and who
+held them, and any chair statement or outcome that is explicitly written in the text, citing
+message numbers like [3]. Do not infer consensus, support counts or decisions that the text does
+not state; if the outcome is unclear, say so. Never invent names, dates or document references.`;
+
+type Refs = Record<string, { normative?: string[]; informative?: string[] }>;
+let rfcGraph: { at: number; refs: Refs } | undefined;
 const name = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/);
 const date = z
   .string()
@@ -22,6 +32,11 @@ const filters = z.object({
   contains: z.string().max(500).optional(),
   state: z.string().max(100).optional(),
   label: z.string().max(100).optional(),
+  person: z
+    .string()
+    .max(200)
+    .optional()
+    .describe("A people/... record id; matches every alias it consolidates"),
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).max(100000).default(0),
 });
@@ -222,9 +237,28 @@ export function definitions(
     },
     grep_corpus: {
       description:
-        "Exact substring search with explicit denominator, pagination, and coverage. No semantic inference. Case-insensitive; regex is intentionally unavailable to public clients.",
-      schema: selection.extend({ pattern: text }),
+        "Literal or regex search with explicit denominator, pagination, and coverage. No semantic inference. Literal mode is case-insensitive; regex mode uses linear-time RE2 syntax (no backreferences or lookahead), multiline, and pages up to 50 records.",
+      schema: selection.extend({
+        pattern: text,
+        regex: z.boolean().default(false),
+        ignoreCase: z.boolean().default(true),
+      }),
       run: async (a) => {
+        if (a.regex) {
+          const total = await stub(a.corpus).count({
+            ...a,
+            contains: undefined,
+          });
+          const page = await stub(a.corpus).scan(a.pattern, a.ignoreCase, a);
+          if (total.version !== page.version)
+            throw new Error("Snapshot changed during scan; retry");
+          return {
+            ...page,
+            total: total.count,
+            scope:
+              "Matches cover only the records scanned in this page; follow nextOffset until null before claiming absence.",
+          };
+        }
         const total = await stub(a.corpus).count({ ...a, contains: undefined });
         const hits = await stub(a.corpus).count({ ...a, contains: a.pattern });
         const page = await stub(a.corpus).query({ ...a, contains: a.pattern });
@@ -372,14 +406,49 @@ export function definitions(
     },
     get_rfc_info: {
       description:
-        "RFC Editor metadata including status, updates and obsoletes; does not return RFC text.",
+        "RFC Editor metadata (status, updates, obsoletes) plus the full reference graph from rfc.fyi: this RFC's normative and informative references and every RFC citing it. Does not return RFC text.",
       schema: z.object({ rfc: z.number().int().positive().max(99999) }),
       run: async (a) => {
         const r = await sharedFetch(
           env,
           `https://www.rfc-editor.org/rfc/rfc${a.rfc}.json`,
         );
-        return { ...JSON.parse(r.body), fetchedAt: r.fetchedAt };
+        // The graph is 1.8 MB; keep the parsed copy per isolate for an hour.
+        if (!rfcGraph || Date.now() - rfcGraph.at > 3600_000) {
+          const g = await sharedFetch(
+            env,
+            "https://rfc.fyi/var/refs.json",
+            "application/json",
+            86400,
+          );
+          rfcGraph = { at: Date.now(), refs: JSON.parse(g.body) };
+        }
+        const key = String(a.rfc);
+        const own = rfcGraph.refs[key] ?? {};
+        const citedBy = {
+          normative: [] as number[],
+          informative: [] as number[],
+        };
+        for (const [from, refs] of Object.entries(rfcGraph.refs)) {
+          if (refs.normative?.includes(key)) citedBy.normative.push(+from);
+          if (refs.informative?.includes(key)) citedBy.informative.push(+from);
+        }
+        const numbers = (x?: string[]) =>
+          (x ?? []).map(Number).sort((p, q) => p - q);
+        return {
+          ...JSON.parse(r.body),
+          references: {
+            normative: numbers(own.normative),
+            informative: numbers(own.informative),
+          },
+          citedBy: {
+            normative: citedBy.normative.sort((p, q) => p - q),
+            informative: citedBy.informative.sort((p, q) => p - q),
+            count: citedBy.normative.length + citedBy.informative.length,
+          },
+          graphSource: "https://rfc.fyi/var/refs.json",
+          fetchedAt: r.fetchedAt,
+        };
       },
     },
     search_rfc_index: {
@@ -571,33 +640,151 @@ export function definitions(
       };
     },
   };
-  if (operator) {
-    defs.start_gather = {
-      description:
-        "Operator-only shared gather. Duplicate requests join the active job.",
-      schema: z.object({
-        name,
-        refreshHours: z.number().int().min(1).max(8760).optional(),
-        group: name.optional(),
-        lists: z.array(name).max(20).optional(),
-        drafts: z
-          .array(z.string().regex(/^draft-[a-z0-9-]+$/))
-          .max(100)
-          .optional(),
-        repos: z
-          .array(z.string().regex(/^[\w.-]+\/[\w.-]+$/))
-          .max(20)
-          .optional(),
-        rfcs: z.array(z.number().int().positive()).max(1000).optional(),
-        since: date.optional(),
+  defs.list_topics = {
+    description:
+      "Topic clusters for a corpus: spherical k-means over thread and issue embeddings (or the seed snapshot's topic map), labelled by distinguishing title terms. Clusters group related discussion; they are not decisions or positions.",
+    schema: corpus.extend({
+      limit: z.number().int().min(1).max(200).default(50),
+      offset: z.number().int().min(0).max(100000).default(0),
+    }),
+    run: async (a) => stub(a.corpus).query({ ...a, kind: "topics" }),
+  };
+  defs.find_person = {
+    description:
+      "Find consolidated people by name, email or GitHub login. Each people/... record lists every alias linked by Datatracker person id (exact) or identical display name (weaker). Pass its id as the person filter on other tools.",
+    schema: corpus.extend({
+      query: z.string().min(2).max(200),
+      limit: z.number().int().min(1).max(50).default(10),
+    }),
+    run: async (a) =>
+      stub(a.corpus).query({
+        kind: "people",
+        contains: a.query,
+        limit: a.limit,
       }),
-      run: async (a) => {
-        // Register only configs that start, so cron never retries a bad one.
-        const job = await stub(a.name).start(a);
-        await registry.register(a);
-        return job;
-      },
-    };
+  };
+  defs.summarize = {
+    description: `Machine-generated summary (${SUMMARY_MODEL}) of one record and everything threaded under it: a mail thread, or an issue/PR with its comments. Shared and cached per content. Cite the numbered sources, not the summary; it never establishes consensus.`,
+    schema: corpus.extend({ id: text }),
+    run: async (a) => {
+      if (!env.AI) throw new Error("Summaries need the Workers AI binding");
+      const c = stub(a.corpus);
+      const root = await c.get(a.id);
+      const thread = root?.thread || a.id;
+      const page = await c.query({ thread, limit: 200 });
+      const records = [...(root ? [root] : []), ...page.items]
+        .filter((d, i, all) => all.findIndex((x) => x.id === d.id) === i)
+        .sort((x, y) => x.date.localeCompare(y.date));
+      if (!records.length) throw new Error("Record not found");
+      let transcript = "";
+      const sources = [];
+      for (const [i, d] of records.entries()) {
+        const part = `[${i + 1}] ${d.date} ${d.author}\n${d.title}\n${d.text.slice(0, 3000)}\n\n`;
+        if (transcript.length + part.length > 60000) break;
+        transcript += part;
+        sources.push({ n: i + 1, id: d.id, url: d.url, date: d.date });
+      }
+      const key = await hash(`${SUMMARY_MODEL}\n${transcript}`);
+      const cached = await c.summary(key);
+      const caution =
+        "Generated text; verify each claim against the cited records before relying on it.";
+      if (cached)
+        return {
+          summary: cached.summary,
+          model: cached.model,
+          cached: true,
+          sources,
+          caution,
+          partial: sources.length < records.length,
+        };
+      const daily = Number(env.DAILY_SUMMARIES ?? "200");
+      if (!(await registry.reserveExecution(daily, "summary")))
+        throw new Error("Daily shared summary budget reached");
+      const output = (await env.AI.run(
+        SUMMARY_MODEL as keyof AiModels,
+        {
+          messages: [
+            { role: "system", content: SUMMARY_PROMPT },
+            { role: "user", content: transcript },
+          ],
+          max_tokens: 800,
+        } as never,
+      )) as {
+        response?: string;
+        choices?: { message?: { content?: string } }[];
+      };
+      const summary = (
+        output.response ??
+        output.choices?.[0]?.message?.content ??
+        ""
+      ).trim();
+      if (!summary) throw new Error("Model returned no summary");
+      await c.saveSummary(key, SUMMARY_MODEL, summary);
+      return {
+        summary,
+        model: SUMMARY_MODEL,
+        cached: false,
+        sources,
+        caution,
+        partial: sources.length < records.length,
+      };
+    },
+  };
+  defs.start_gather = {
+    description: operator
+      ? "Operator shared gather. Duplicate requests join the active job."
+      : "Gather a corpus that is missing or more than a day old, e.g. {name:'httpbis'} for a working group. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups start from a prebuilt snapshot within minutes; the full gather replaces it later. Poll gather_status.",
+    schema: z.object({
+      name,
+      ...(operator
+        ? { refreshHours: z.number().int().min(1).max(8760).optional() }
+        : {}),
+      group: name.optional(),
+      lists: z.array(name).max(20).optional(),
+      drafts: z
+        .array(z.string().regex(/^draft-[a-z0-9-]+$/))
+        .max(100)
+        .optional(),
+      repos: z
+        .array(z.string().regex(/^[\w.-]+\/[\w.-]+$/))
+        .max(20)
+        .optional(),
+      rfcs: z.array(z.number().int().positive()).max(1000).optional(),
+      since: date.optional(),
+    }),
+    run: async (a) => {
+      const target = stub(a.name);
+      if (!operator) {
+        if (["rfcs", "groups"].includes(a.name))
+          throw new Error(
+            "The RFC series and groups mirrors are operator-managed",
+          );
+        const status = await target.status();
+        if (status.job?.state === "running")
+          return { ...status.job, joined: true };
+        const finished = Date.parse(status.job?.finished ?? "");
+        if (
+          status.publication.length &&
+          status.job?.state === "done" &&
+          Date.now() - finished < 86400_000
+        )
+          return { reused: true, ...status };
+        // Public callers cannot rewrite a corpus the operator configured.
+        const known = (await registry.list()).find((c) => c.name === a.name);
+        if (known) a = known.config;
+        const daily = Number(env.DAILY_GATHERS ?? "20");
+        if (!(await registry.reserveExecution(daily, "gather")))
+          throw new Error(
+            "Daily shared gather budget reached; existing corpora remain readable.",
+          );
+      }
+      // Register only configs that start, so cron never retries a bad one.
+      const job = await target.start(a);
+      await registry.register(a);
+      return job;
+    },
+  };
+  if (operator) {
     defs.stop_gather = {
       description: "Cancel a shared gather; preserve the published snapshot.",
       schema: corpus,

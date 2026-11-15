@@ -64,6 +64,7 @@ export type Filters = {
   offset?: number;
   replyTo?: string;
   thread?: string;
+  person?: string;
 };
 export type Job = {
   id: string;
@@ -73,6 +74,10 @@ export type Job = {
   completed: number;
   error?: string;
   skipped?: string[];
+  /** This job imports a seed snapshot; a full gather follows it. */
+  seed?: boolean;
+  /** Derived-record phase after sources: people, topics, final. */
+  phase?: string;
   config: CorpusConfig;
 };
 export type Task = {

@@ -3,8 +3,9 @@
 The read path is a stateless Worker. It authenticates operators, applies public
 rate limits, then constructs an MCP server for the request. The default server
 advertises `search` and `execute`, plus resources and prompts. Classic mode
-also advertises individual operations. Public callers cannot discover or invoke
-gather/cancel operations; authorization is enforced by the host dispatch table,
+also advertises individual operations. Public callers can start a gather, but
+not cancel one or set refresh schedules, and cannot change an operator-registered
+corpus's sources. That authorization is enforced by the host dispatch table,
 including calls from generated code.
 
 ## Shared state
@@ -44,6 +45,27 @@ publication. A vector query must resolve its document and content hash against
 the active SQL snapshot. This protects against Vectorize's eventual consistency;
 it does not make fresh semantic results immediately complete.
 
+## Seeds and derived records
+
+A bare group gather with no published snapshot first checks the ietf-llm seed
+store (schema v11). The bundle is a gzipped tar of about 100 MB, so a pass
+streams it, skips entries already imported, and stops after 16 MB of text. The
+next alarm starts a fresh stream. The SHA-256 from the manifest is checked on
+the pass that reaches the end. A mismatch fails the job before publication. The
+seed's files map to the same record kinds as a cold gather. Thread files split
+into one record per message, but reply parents are not recoverable. Once the
+seed publishes, the full gather starts and replaces it.
+
+After the sources are drained, a full gather runs two derived phases before
+publication. People: each mail address is looked up with Datatracker's
+`person/email`, and GitHub logins with its `github_username` resources. Aliases
+that share a person id are merged, and so are mail aliases with identical
+multi-word display names. Topics, when Workers AI is bound:
+one embedding per mail thread or top-level issue/PR (deduplicated through the
+shared embedding cache), then deterministic spherical k-means with
+k = sqrt(n/2), capped at 40. Clusters are labelled with smoothed TF-IDF title
+terms.
+
 ## Execution and budgets
 
 The native Code Mode executor runs untrusted JavaScript in a separate Dynamic
@@ -52,6 +74,12 @@ secrets or network access. The loader applies CPU/subrequest limits, and the
 executor enforces an async timeout and closes its host-call gate on completion.
 An atomic coordinator reserves each execution against a UTC daily budget before
 the sandbox is created. This bounds creation charges even if clients change IPs.
+
+Public gathers and summaries use the same atomic coordinator, under the `gather`
+and `summary` budgets. Summaries are cached in the corpus object, keyed by
+model and transcript hash, so repeated requests cost nothing. Regex search uses
+RE2 (linear time), so a hostile pattern cannot backtrack. Each call scans at
+most 50 records and 8 MB of text.
 
 The HTTP limiter is per IP and regional, not globally exact. Read operations
 are bounded but broad substring searches still scan corpus text. Do not treat

@@ -17,7 +17,10 @@ const hosts = new Set([
   "mailarchive.ietf.org",
   "archive.ietf.org",
   "seed-store.mnot.net",
+  "rfc.fyi",
 ]);
+export const USER_AGENT =
+  "ietf-mcp-worker/0.1 (+https://github.com/thibmeu/ietf-mcp-worker)";
 export function publicUrl(input: string): URL {
   const url = new URL(input);
   if (
@@ -235,8 +238,7 @@ export class SharedFetch extends DurableObject<Env> {
           });
         const headers: Record<string, string> = {
           Accept: accept,
-          "User-Agent":
-            "ietf-mcp-worker/0.1 (+https://github.com/thibmeu/ietf-mcp-worker)",
+          "User-Agent": USER_AGENT,
         };
         if (cached?.etag) headers["If-None-Match"] = cached.etag;
         if (cached?.modified) headers["If-Modified-Since"] = cached.modified;

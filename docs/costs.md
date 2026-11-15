@@ -62,7 +62,12 @@ the same tokens at $0.10/million saves only $0.0002. Measure actual client usage
   384 dimensions, $0.0202/M input tokens on its model page. The aggregate pricing
   page rounds this to $0.020/M. At 25M newly embedded tokens, the gross estimate
   is about $0.505 before the daily free neuron allocation. Reused embeddings
-  avoid that work. No generative summarization model runs automatically.
+  avoid that work. Topic clustering embeds one text of up to 2,000 characters
+  per thread or issue on each full gather; unchanged texts hit the cache.
+- [GLM-4.7-Flash](https://developers.cloudflare.com/workers-ai/models/glm-4.7-flash/)
+  runs only when `summarize` is called, and only on a cache miss, within
+  `DAILY_SUMMARIES` (default 200). Each call sends at most 60,000 characters
+  and asks for up to 800 output tokens.
 
 Example: 100k stored vectors and 100k monthly semantic queries use 76.8M queried
 dimensions and 38.4M stored dimensions: about $0.268 + $0.0142 = **$0.2822/month**

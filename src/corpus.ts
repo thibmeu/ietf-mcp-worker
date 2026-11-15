@@ -14,7 +14,13 @@ import type { Env } from "./env";
 import { sharedFetch } from "./fetch";
 import { initialTasks, processTask, Upstream } from "./sources";
 import { fetchMail } from "./mail";
-import { indexDocument } from "./embeddings";
+import { embed, indexDocument } from "./embeddings";
+import { RE2JS } from "re2js";
+import { api } from "./sources";
+import { publicUrl, USER_AGENT } from "./fetch";
+import { SEED, SEED_SCHEMA, seedDocuments, seedWanted, tarFiles } from "./seed";
+import { consolidate, mailAddress, peopleDocuments } from "./people";
+import { clusterCount, kmeans, topicDocuments, type Unit } from "./topics";
 
 type Stored = {
   id: string;
@@ -71,6 +77,13 @@ export function where(filters: Filters, prefix = "") {
     clauses.push(`${prefix}date<?`);
     bindings.push(filters.until.slice(0, 10) + "T23:59:59.999Z");
   }
+  if (filters.person) {
+    // A person record lists every author alias it consolidates.
+    clauses.push(
+      `${prefix}author IN (SELECT a.value FROM documents p, json_each(p.metadata,'$.aliases') a WHERE p.id=? AND p.version=${prefix || "documents."}version)`,
+    );
+    bindings.push(filters.person);
+  }
   if (filters.label) {
     clauses.push(
       `EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE value=?)`,
@@ -115,18 +128,45 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS indexed (id TEXT, hash TEXT, size INTEGER, corpus TEXT, PRIMARY KEY(id,hash))",
     );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS summaries (key TEXT PRIMARY KEY, summary TEXT, model TEXT, created TEXT)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS unit_vectors (job TEXT, unit TEXT, title TEXT, date TEXT, vector BLOB, PRIMARY KEY(job,unit))",
+    );
   }
-  reserveExecution(limit: number) {
+  /** Atomic shared daily budget per kind (execute, gather, summary). */
+  reserveExecution(limit: number, kind = "execute") {
     const day = new Date().toISOString().slice(0, 10);
     const rows = this.ctx.storage.sql
       .exec<{ used: number }>(
         "INSERT INTO quota VALUES (?,1) ON CONFLICT(day) DO UPDATE SET used=used+1 WHERE used < ? RETURNING used",
-        day,
+        `${kind}:${day}`,
         limit,
       )
       .toArray();
-    this.ctx.storage.sql.exec("DELETE FROM quota WHERE day<?", day);
+    this.ctx.storage.sql.exec("DELETE FROM quota WHERE substr(day,-10)<?", day);
     return rows.length > 0;
+  }
+  summary(key: string) {
+    return (
+      this.ctx.storage.sql
+        .exec<{
+          summary: string;
+          model: string;
+          created: string;
+        }>("SELECT summary,model,created FROM summaries WHERE key=?", key)
+        .toArray()[0] ?? null
+    );
+  }
+  saveSummary(key: string, model: string, summary: string) {
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO summaries VALUES (?,?,?,?)",
+      key,
+      summary,
+      model,
+      new Date().toISOString(),
+    );
   }
   private active() {
     return this.ctx.storage.sql
@@ -173,14 +213,23 @@ export class Corpus extends DurableObject<Env> {
     const running = await this.ctx.storage.get<Job>("job");
     if (running?.state === "running") return { ...running, joined: true };
     this.ensurePublication();
+    const bare =
+      config.group === config.name &&
+      !config.lists?.length &&
+      !config.repos?.length &&
+      !config.drafts?.length &&
+      !config.rfcs?.length;
+    const seed =
+      bare && !this.active() ? await this.seedTask(config.name) : undefined;
     const job: Job = {
       id: crypto.randomUUID(),
       config,
       state: "running",
       started: new Date().toISOString(),
       completed: 0,
+      ...(seed ? { seed: true } : {}),
     };
-    const tasks = initialTasks(config);
+    const tasks = seed ? [seed] : initialTasks(config);
     if (!tasks.length) throw new Error("No sources configured");
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM tasks");
@@ -192,11 +241,328 @@ export class Corpus extends DurableObject<Env> {
         "DELETE FROM search WHERE version != ?",
         this.active() ?? "",
       );
+      this.ctx.storage.sql.exec("DELETE FROM unit_vectors");
       for (const task of tasks) this.enqueue(job.id, task);
     });
     await this.ctx.storage.put("job", job);
     await this.ctx.storage.setAlarm(Date.now() + 1);
     return job;
+  }
+  /** A prebuilt ietf-llm snapshot, when the seed store covers this corpus. */
+  private async seedTask(name: string): Promise<Task | undefined> {
+    try {
+      const index = JSON.parse(
+        (
+          await sharedFetch(
+            this.env,
+            `${SEED}/index.json`,
+            "application/json",
+            3600,
+          )
+        ).body,
+      );
+      if (
+        index.schema_version !== SEED_SCHEMA ||
+        !index.corpora?.some((c: { name?: string }) => c.name === name)
+      )
+        return;
+      const manifest = JSON.parse(
+        (
+          await sharedFetch(
+            this.env,
+            `${SEED}/${name}/manifest.json`,
+            "application/json",
+            3600,
+          )
+        ).body,
+      );
+      if (
+        !/^[a-z0-9._-]+\/[a-z0-9._-]+\.tar\.gz$/.test(manifest.bundle) ||
+        !/^[0-9a-f]{64}$/.test(manifest.bundle_sha256)
+      )
+        return;
+      return {
+        type: "seed",
+        url: publicUrl(`${SEED}/${manifest.bundle}`).href,
+        data: {
+          sha256: manifest.bundle_sha256,
+          version: String(manifest.version),
+          done: 0,
+        },
+      };
+    } catch {
+      return; // Seed store unavailable: gather cold.
+    }
+  }
+  /**
+   * Import one pass of a seed bundle. The gzip stream cannot be resumed, so each
+   * pass re-reads the archive and skips entries already imported; the checksum is
+   * verified on the pass that reaches the end.
+   */
+  private async seedPass(job: Job, taskId: number, task: Task) {
+    const data = task.data as { sha256: string; done: number };
+    const response = await fetch(publicUrl(task.url), {
+      redirect: "error",
+      headers: { "User-Agent": USER_AGENT },
+    });
+    if (!response.ok || !response.body)
+      throw new Error(`Seed store returned ${response.status}`);
+    const [hashing, reading] = response.body.tee();
+    const digest = new (
+      crypto as unknown as { DigestStream: typeof DigestStream }
+    ).DigestStream("SHA-256");
+    const abort = new AbortController();
+    const hashed = hashing.pipeTo(digest, { signal: abort.signal });
+    hashed.catch(() => {});
+    let budget = 0,
+      resumeAt: number | undefined,
+      batch: Document[] = [];
+    for await (const entry of tarFiles(
+      reading.pipeThrough(new DecompressionStream("gzip")),
+      (index, path, size) => index >= data.done && seedWanted(path, size),
+    )) {
+      batch.push(...seedDocuments(job.config.name, entry.path, entry.text));
+      budget += entry.text.length;
+      if (batch.length >= 200) {
+        await this.writeDocs(job.id, batch);
+        batch = [];
+      }
+      // Bounded work per alarm keeps each pass inside the CPU limit.
+      if (budget > 16_000_000) {
+        resumeAt = entry.index + 1;
+        break;
+      }
+    }
+    await this.writeDocs(job.id, batch);
+    if (resumeAt !== undefined) {
+      abort.abort();
+      this.ctx.storage.sql.exec(
+        "UPDATE tasks SET task=? WHERE id=?",
+        JSON.stringify({ ...task, data: { ...data, done: resumeAt } }),
+        taskId,
+      );
+    } else {
+      await hashed;
+      const actual = [...new Uint8Array(await digest.digest)]
+        .map((x) => x.toString(16).padStart(2, "0"))
+        .join("");
+      if (actual !== data.sha256)
+        throw new Error("Seed bundle checksum mismatch");
+      this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", taskId);
+    }
+    await this.ctx.storage.put("job", { ...job, completed: job.completed + 1 });
+    await this.ctx.storage.setAlarm(Date.now() + 1000);
+  }
+  private insert(version: string, docs: (Document & { hash: string })[]) {
+    for (const d of docs) {
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        version,
+        d.id,
+        d.kind,
+        d.title,
+        d.text,
+        d.url,
+        d.date ?? "",
+        d.author ?? "",
+        d.thread ?? "",
+        d.replyTo ?? "",
+        d.state ?? "",
+        JSON.stringify(d.labels ?? []),
+        JSON.stringify(d.metadata ?? {}),
+        d.hash,
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM search WHERE version=? AND id=?",
+        version,
+        d.id,
+      );
+      this.ctx.storage.sql.exec(
+        "INSERT INTO search VALUES (?,?,?,?)",
+        version,
+        d.id,
+        d.title,
+        d.text,
+      );
+    }
+  }
+  private async writeDocs(version: string, docs: Document[]) {
+    const hashed = await Promise.all(
+      docs.map(async (d) => ({ ...d, hash: await hash(d.text) })),
+    );
+    this.ctx.storage.transactionSync(() => this.insert(version, hashed));
+  }
+  /**
+   * Derived records run after sources: person consolidation, then topic clusters.
+   * Returns true while a phase still has queued work.
+   */
+  private async advancePhase(job: Job) {
+    let phase = job.phase;
+    if (!phase) {
+      phase = "people";
+      if (await this.enterPhase(job, phase, this.peopleTasks(job.id)))
+        return true;
+    }
+    if (phase === "people") {
+      await this.assemblePeople(job.id);
+      phase = "topics";
+      if (await this.enterPhase(job, phase, this.topicTasks(job.id)))
+        return true;
+    }
+    if (phase === "topics") {
+      await this.clusterTopics(job.id);
+      await this.ctx.storage.put("job", { ...job, phase: "final" });
+    }
+    return false;
+  }
+  private async enterPhase(job: Job, phase: string, tasks: Task[]) {
+    this.ctx.storage.transactionSync(() => {
+      for (const task of tasks) this.enqueue(job.id, task);
+    });
+    await this.ctx.storage.put("job", { ...job, phase });
+    if (!tasks.length) return false;
+    await this.ctx.storage.setAlarm(Date.now() + 1000);
+    return true;
+  }
+  private peopleTasks(version: string): Task[] {
+    const tasks: Task[] = this.ctx.storage.sql
+      .exec<{ author: string }>(
+        "SELECT DISTINCT author FROM documents WHERE version=? AND kind='threads' AND author!='' LIMIT 3000",
+        version,
+      )
+      .toArray()
+      .flatMap(({ author }) => {
+        const address = mailAddress(author);
+        return address
+          ? [
+              {
+                type: "person-email",
+                url: api("person/email", { address }),
+                data: { alias: author },
+              },
+            ]
+          : [];
+      });
+    const github = this.ctx.storage.sql
+      .exec(
+        "SELECT 1 FROM documents WHERE version=? AND kind IN ('issues','pulls') AND author!='' LIMIT 1",
+        version,
+      )
+      .toArray().length;
+    if (github)
+      tasks.push({
+        type: "person-github",
+        url: api("person/personextresource", { name: "github_username" }),
+      });
+    return tasks;
+  }
+  private async assemblePeople(version: string) {
+    const identities = this.ctx.storage.sql
+      .exec<{ alias: string; count: number }>(
+        "SELECT author alias, count(*) count FROM documents WHERE version=? AND author!='' AND kind IN ('threads','issues','pulls') GROUP BY author",
+        version,
+      )
+      .toArray();
+    const links = this.ctx.storage.sql
+      .exec<{ metadata: string }>(
+        "SELECT metadata FROM documents WHERE version=? AND kind='identity-links'",
+        version,
+      )
+      .toArray()
+      .map(
+        (r) => JSON.parse(r.metadata) as { alias: string; personId: string },
+      );
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM search WHERE version=? AND id LIKE 'identity-links/%'",
+        version,
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM documents WHERE version=? AND kind='identity-links'",
+        version,
+      );
+    });
+    if (identities.length)
+      await this.writeDocs(
+        version,
+        peopleDocuments(consolidate(identities, links)),
+      );
+  }
+  /** One unit per mail thread or top-level issue/PR, embedded in batches of 32. */
+  private topicTasks(version: string): Task[] {
+    if (!this.env.AI) return [];
+    const rows = this.ctx.storage.sql
+      .exec<{
+        id: string;
+        kind: string;
+        title: string;
+        text: string;
+        date: string;
+        thread: string;
+      }>(
+        "SELECT id,kind,title,substr(text,1,1500) text,date,thread FROM documents WHERE version=? AND kind IN ('threads','issues','pulls') AND id NOT LIKE '%/comments/%' AND id NOT LIKE '%/details' ORDER BY date",
+        version,
+      )
+      .toArray();
+    const units = new Map<string, Unit & { text: string }>();
+    for (const r of rows) {
+      const key = r.kind === "threads" ? r.thread || r.id : r.id;
+      const seen = units.get(key);
+      if (seen) seen.date = r.date > seen.date ? r.date : seen.date;
+      else
+        units.set(key, { id: key, title: r.title, date: r.date, text: r.text });
+    }
+    const all = [...units.values()].slice(-6000);
+    if (all.length < 4) return [];
+    const tasks: Task[] = [];
+    for (let i = 0; i < all.length; i += 32)
+      tasks.push({
+        type: "topic-embed",
+        url: `topics:${i}`,
+        data: { units: all.slice(i, i + 32) },
+      });
+    return tasks;
+  }
+  private async embedUnits(version: string, task: Task) {
+    const units = task.data!.units as (Unit & { text: string })[];
+    const vectors = await embed(
+      this.env,
+      units.map((u) => `${u.title}\n${u.text}`.slice(0, 2000)),
+    );
+    this.ctx.storage.transactionSync(() => {
+      units.forEach((u, i) =>
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO unit_vectors VALUES (?,?,?,?,?)",
+          version,
+          u.id,
+          u.title,
+          u.date,
+          new Float32Array(vectors[i]).buffer,
+        ),
+      );
+    });
+    return { docs: [], tasks: [] };
+  }
+  private async clusterTopics(version: string) {
+    const rows = this.ctx.storage.sql
+      .exec<{ unit: string; title: string; date: string; vector: ArrayBuffer }>(
+        "SELECT unit,title,date,vector FROM unit_vectors WHERE job=? ORDER BY unit",
+        version,
+      )
+      .toArray();
+    this.ctx.storage.sql.exec("DELETE FROM unit_vectors WHERE job=?", version);
+    if (rows.length < 4) return;
+    const assignment = kmeans(
+      rows.map((r) => new Float32Array(r.vector)),
+      clusterCount(rows.length),
+    );
+    await this.writeDocs(
+      version,
+      topicDocuments(
+        rows.map((r) => ({ id: r.unit, title: r.title, date: r.date })),
+        assignment,
+      ),
+    );
   }
   private enqueue(job: string, task: Task) {
     this.ctx.storage.sql.exec(
@@ -270,6 +636,7 @@ export class Corpus extends DurableObject<Env> {
       .toArray()[0];
     try {
       if (!next) {
+        if (!job.seed && (await this.advancePhase(job))) return;
         const staged = this.ctx.storage.sql
           .exec<{ n: number }>(
             "SELECT count(*) n FROM documents WHERE version=?",
@@ -302,22 +669,27 @@ export class Corpus extends DurableObject<Env> {
           state: "done",
           finished: new Date().toISOString(),
         });
-        if (this.env.VECTORS)
+        // A seeded snapshot is a fast start; the full gather replaces it when done.
+        if (job.seed) await this.startJob(job.config);
+        else if (this.env.VECTORS)
           await this.ctx.storage.setAlarm(Date.now() + 1000);
         return;
       }
       const task: Task = JSON.parse(next.task);
+      if (task.type === "seed") return await this.seedPass(job, next.id, task);
       const result =
         task.type === "mail"
           ? await fetchMail(task, this.env)
-          : await Effect.runPromise(
-              processTask(task).pipe(
-                Effect.provideService(Upstream, {
-                  get: (url, accept, ttl) =>
-                    attempt(() => sharedFetch(this.env, url, accept, ttl)),
-                }),
-              ),
-            );
+          : task.type === "topic-embed"
+            ? await this.embedUnits(job.id, task)
+            : await Effect.runPromise(
+                processTask(task).pipe(
+                  Effect.provideService(Upstream, {
+                    get: (url, accept, ttl) =>
+                      attempt(() => sharedFetch(this.env, url, accept, ttl)),
+                  }),
+                ),
+              );
       const docs = await Promise.all(
         result.docs.map(async (d) => ({ ...d, hash: await hash(d.text) })),
       );
@@ -348,37 +720,7 @@ export class Corpus extends DurableObject<Env> {
       const current = await this.ctx.storage.get<Job>("job");
       if (current?.id !== job.id || current.state !== "running") return;
       this.ctx.storage.transactionSync(() => {
-        for (const d of docs) {
-          this.ctx.storage.sql.exec(
-            "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            job.id,
-            d.id,
-            d.kind,
-            d.title,
-            d.text,
-            d.url,
-            d.date ?? "",
-            d.author ?? "",
-            d.thread ?? "",
-            d.replyTo ?? "",
-            d.state ?? "",
-            JSON.stringify(d.labels ?? []),
-            JSON.stringify(d.metadata ?? {}),
-            d.hash,
-          );
-          this.ctx.storage.sql.exec(
-            "DELETE FROM search WHERE version=? AND id=?",
-            job.id,
-            d.id,
-          );
-          this.ctx.storage.sql.exec(
-            "INSERT INTO search VALUES (?,?,?,?)",
-            job.id,
-            d.id,
-            d.title,
-            d.text,
-          );
-        }
+        this.insert(job.id, docs);
         for (const task of result.tasks) this.enqueue(job.id, task);
         this.ctx.storage.sql.exec(
           "UPDATE tasks SET done=1 WHERE id=?",
@@ -440,6 +782,74 @@ export class Corpus extends DurableObject<Env> {
       items: rows.slice(0, limit).map(unpack),
       nextOffset: rows.length > limit ? offset + limit : null,
       version,
+    };
+  }
+  /**
+   * Linear-time (RE2) regex scan over one page of published records. Stops early
+   * at a byte budget; nextOffset resumes exactly where scanning stopped.
+   */
+  scan(pattern: string, ignoreCase: boolean, filters: Filters = {}) {
+    let re: RE2JS;
+    try {
+      re = RE2JS.compile(
+        pattern,
+        RE2JS.MULTILINE | (ignoreCase ? RE2JS.CASE_INSENSITIVE : 0),
+      );
+    } catch (error) {
+      throw new Error(`Invalid regex: ${(error as Error).message}`);
+    }
+    const offset = filters.offset ?? 0;
+    const page = this.query({
+      ...filters,
+      contains: undefined,
+      limit: Math.min(50, filters.limit ?? 50),
+    });
+    const items = [];
+    let scanned = 0,
+      bytes = 0;
+    for (const d of page.items) {
+      if (bytes > 8_000_000) break;
+      scanned++;
+      bytes += d.text.length;
+      const m = re.matcher(d.text);
+      const hits: { line: number; text: string }[] = [];
+      let line = 1,
+        counted = 0;
+      while (hits.length < 5 && m.find()) {
+        const start = m.start();
+        for (
+          let i = d.text.indexOf("\n", counted);
+          i !== -1 && i < start;
+          i = d.text.indexOf("\n", i + 1)
+        ) {
+          line++;
+          counted = i + 1;
+        }
+        const from = d.text.lastIndexOf("\n", start - 1) + 1;
+        const end = d.text.indexOf("\n", m.end());
+        hits.push({
+          line,
+          text: d.text.slice(
+            from,
+            Math.min(end < 0 ? d.text.length : end, from + 400),
+          ),
+        });
+      }
+      if (hits.length)
+        items.push({
+          id: d.id,
+          url: d.url,
+          title: d.title,
+          date: d.date,
+          hits,
+        });
+    }
+    return {
+      items,
+      scanned,
+      nextOffset:
+        scanned < page.items.length ? offset + scanned : page.nextOffset,
+      version: page.version,
     };
   }
   count(filters: Filters = {}) {
