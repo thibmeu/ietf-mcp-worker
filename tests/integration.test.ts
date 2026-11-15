@@ -60,6 +60,7 @@ afterEach(async () => {
 async function gather(
   name = "test-rfc",
   body = "1. Introduction\nHTTP cache requirements\n2. Security\nDo not cache secrets.",
+  missing: number[] = [],
 ) {
   const remote = fetchMock.get("https://www.rfc-editor.org");
   remote.intercept({ path: "/rfc/rfc9111.json" }).reply(
@@ -73,10 +74,13 @@ async function gather(
   remote
     .intercept({ path: "/rfc/rfc9111.txt" })
     .reply(200, body, { headers: { "content-type": "text/plain" } });
+  for (const rfc of missing)
+    remote.intercept({ path: `/rfc/rfc${rfc}.json` }).reply(404, "Not found");
   const c = corpusClient(env, name);
-  await c.start({ name, rfcs: [9111] });
+  await c.start({ name, rfcs: [9111, ...missing] });
   const stub = env.CORPUS.get(env.CORPUS.idFromName(name));
-  for (let i = 0; i < 3; i++) await runDurableObjectAlarm(stub);
+  for (let i = 0; i < 3 + missing.length; i++)
+    await runDurableObjectAlarm(stub);
   return c;
 }
 describe("shared storage and publication", () => {
@@ -148,11 +152,23 @@ describe("shared storage and publication", () => {
       .get("https://www.rfc-editor.org")
       .intercept({ path: "/rfc/rfc99999.json" })
       .reply(404, "Not found");
-    await runDurableObjectAlarm(
-      env.CORPUS.get(env.CORPUS.idFromName("test-rfc")),
-    );
-    expect((await c.status()).job?.state).toBe("failed");
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("test-rfc"));
+    await runDurableObjectAlarm(stub); // 404: skipped
+    await runDurableObjectAlarm(stub); // empty refresh: refused
+    expect((await c.status()).job).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("no documents"),
+    });
     expect((await c.overview()).version).toBe(old);
+    expect((await c.count()).count).toBe(1);
+  });
+  it("skips a missing source and publishes the rest", async () => {
+    const c = await gather("partial", undefined, [99999]);
+    const status = await c.status();
+    expect(status.job).toMatchObject({
+      state: "done",
+      skipped: ["https://www.rfc-editor.org/rfc/rfc99999.json"],
+    });
     expect((await c.count()).count).toBe(1);
   });
   it("cancelling does not publish staged data", async () => {

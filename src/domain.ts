@@ -72,6 +72,7 @@ export type Job = {
   finished?: string;
   completed: number;
   error?: string;
+  skipped?: string[];
   config: CorpusConfig;
 };
 export type Task = {

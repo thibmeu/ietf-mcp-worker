@@ -249,7 +249,9 @@ export default {
         }),
       );
       return Response.json(
-        { error: "Request failed", detail: String(error) },
+        operator
+          ? { error: "Request failed", detail: String(error) }
+          : { error: "Request failed" },
         { status: 400 },
       );
     }

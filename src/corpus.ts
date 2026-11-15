@@ -270,6 +270,16 @@ export class Corpus extends DurableObject<Env> {
       .toArray()[0];
     try {
       if (!next) {
+        const staged = this.ctx.storage.sql
+          .exec<{ n: number }>(
+            "SELECT count(*) n FROM documents WHERE version=?",
+            job.id,
+          )
+          .one().n;
+        if (!staged && this.active())
+          throw new Error(
+            "Refresh produced no documents; kept the old snapshot",
+          );
         this.ctx.storage.transactionSync(() => {
           this.ensurePublication();
           this.ctx.storage.sql.exec("DELETE FROM publication");
@@ -383,6 +393,24 @@ export class Corpus extends DurableObject<Env> {
     } catch (error) {
       const current = await this.ctx.storage.get<Job>("job");
       if (current?.id !== job.id || current.state !== "running") return;
+      // A missing source (gone draft, unknown RFC) is skipped; anything else fails the job.
+      if (next && /returned (404|410)\b/.test(String(error))) {
+        this.ctx.storage.sql.exec(
+          "UPDATE tasks SET done=1 WHERE id=?",
+          next.id,
+        );
+        await this.ctx.storage.put("job", {
+          ...job,
+          completed: job.completed + 1,
+          // Capped at 100 URLs to keep the job record small.
+          skipped: [...(job.skipped ?? []), JSON.parse(next.task).url].slice(
+            0,
+            100,
+          ),
+        });
+        await this.ctx.storage.setAlarm(Date.now() + 1000);
+        return;
+      }
       await this.ctx.storage.put("job", {
         ...job,
         state: "failed",

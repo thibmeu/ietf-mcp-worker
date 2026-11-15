@@ -592,8 +592,10 @@ export function definitions(
         since: date.optional(),
       }),
       run: async (a) => {
+        // Register only configs that start, so cron never retries a bad one.
+        const job = await stub(a.name).start(a);
         await registry.register(a);
-        return stub(a.name).start(a);
+        return job;
       },
     };
     defs.stop_gather = {
