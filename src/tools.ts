@@ -1,0 +1,627 @@
+import { z } from "zod";
+import { sections, windowText, grounding } from "./domain";
+import { corpusClient, type Env } from "./env";
+import { sharedFetch } from "./fetch";
+import { api, DT, parsePage } from "./sources";
+import skillFiles from "./skills.json";
+import { embed } from "./embeddings";
+
+const name = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/);
+const date = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/)
+  .refine((v) => !Number.isNaN(Date.parse(v)));
+const filters = z.object({
+  replyTo: z.string().max(1000).optional(),
+  thread: z.string().max(1000).optional(),
+  kind: z.string().max(50).optional(),
+  file: z.string().max(200).optional(),
+  since: date.optional(),
+  until: date.optional(),
+  author: z.string().max(200).optional(),
+  contains: z.string().max(500).optional(),
+  state: z.string().max(100).optional(),
+  label: z.string().max(100).optional(),
+  limit: z.number().int().min(1).max(200).default(50),
+  offset: z.number().int().min(0).max(100000).default(0),
+});
+const corpus = z.object({ corpus: name });
+const selection = corpus.extend(filters.shape);
+const text = z.string().min(1).max(1000);
+const read = corpus.extend({
+  id: text,
+  start: z.number().int().min(1).default(1),
+  lines: z.number().int().min(1).max(500).default(200),
+  section: z.string().max(80).optional(),
+});
+type Definition = {
+  description: string;
+  schema: z.ZodType;
+  run: (args: any) => Promise<unknown>;
+};
+
+export function definitions(
+  env: Env,
+  operator = false,
+): Record<string, Definition> {
+  const stub = (corpus: string) => corpusClient(env, corpus);
+  const registry = stub("_registry");
+  async function live(url: string) {
+    const response = await sharedFetch(env, url, "application/json", 300);
+    const page = parsePage(response.body);
+    return {
+      items: page.rows,
+      next: page.next ? new URL(page.next, url).href : null,
+      complete: !page.next,
+      fetchedAt: new Date(response.fetchedAt).toISOString(),
+      source: url,
+    };
+  }
+  async function readDocument(args: z.infer<typeof read>) {
+    const d = await stub(args.corpus).get(args.id);
+    if (!d) throw new Error("Document not in the published snapshot");
+    const outline = sections(d.text);
+    if (args.section === "outline")
+      return { id: d.id, url: d.url, version: d.version, outline };
+    if (args.section) {
+      const heading = outline.find((h) => h.section === args.section);
+      if (!heading)
+        return { id: d.id, url: d.url, error: "Section not found", outline };
+      const next = outline.find(
+        (h) =>
+          h.line > heading.line && !h.section.startsWith(heading.section + "."),
+      );
+      return {
+        id: d.id,
+        url: d.url,
+        version: d.version,
+        ...windowText(
+          d.text,
+          heading.line,
+          Math.min(
+            args.lines,
+            (next?.line ?? d.text.split("\n").length + 1) - heading.line,
+          ),
+        ),
+      };
+    }
+    return { ...d, ...windowText(d.text, args.start, args.lines) };
+  }
+  async function semantic(a: z.infer<typeof selection> & { query: string }) {
+    if (!env.AI || !env.VECTORS || env.EMBEDDINGS !== "on")
+      return {
+        ...(await stub(a.corpus).search(a.query, a)),
+        warning:
+          "Semantic search is disabled; this result uses lexical ranking.",
+      };
+    const [vector] = await embed(env, [a.query]);
+    const matches = await env.VECTORS.query(vector, {
+      namespace: a.corpus,
+      topK: Math.min(100, a.limit * 3),
+      returnMetadata: "all",
+    });
+    const items = [];
+    for (const match of matches.matches) {
+      const id = match.metadata?.document;
+      if (typeof id !== "string") continue;
+      const d = await stub(a.corpus).get(id);
+      // Vectorize is eventually consistent. Never return staging or obsolete text.
+      if (!d || d.hash !== match.metadata?.hash) continue;
+      if (
+        (a.kind && d.kind !== a.kind) ||
+        (a.author &&
+          !d.author.toLowerCase().includes(a.author.toLowerCase())) ||
+        (a.since && d.date < a.since) ||
+        (a.until && d.date.slice(0, 10) > a.until) ||
+        (a.state && d.state !== a.state) ||
+        (a.label && !d.labels.includes(a.label)) ||
+        (a.contains && !d.text.toLowerCase().includes(a.contains.toLowerCase()))
+      )
+        continue;
+      const offset = Number(match.metadata?.offset ?? 0);
+      items.push({
+        id: d.id,
+        url: d.url,
+        title: d.title,
+        date: d.date,
+        score: match.score,
+        offset,
+        text: d.text.slice(offset, offset + 1000),
+      });
+      if (items.length >= a.limit) break;
+    }
+    return {
+      items,
+      mode: "semantic",
+      exhaustive: false,
+      warning:
+        "Vector search is eventually consistent and ranks passages; a miss is not evidence of absence.",
+    };
+  }
+  const defs: Record<string, Definition> = {
+    list_corpora: {
+      description:
+        "List shared configured corpora. Inspect overview for actual published coverage.",
+      schema: z.object({}),
+      run: async () => registry.list(),
+    },
+    overview: {
+      description:
+        "Published coverage by source, dates, and snapshot identity.",
+      schema: corpus,
+      run: async (a) => stub(a.corpus).overview(),
+    },
+    chunks: {
+      description:
+        "Page through structured records for joins and filtering. Sender and reply graph are explicit. Use count for totals; never infer totals from a capped page.",
+      schema: selection.extend({
+        chars: z.number().int().min(0).max(20000).default(2000),
+      }),
+      run: async (a) => {
+        const result = await stub(a.corpus).query(a);
+        return {
+          ...result,
+          items: result.items.map((d) => ({
+            ...d,
+            text: d.text.slice(0, a.chars),
+            partial: d.text.length > a.chars,
+          })),
+        };
+      },
+    },
+    count: {
+      description:
+        "Exact count over published records matching filters; no model invocation.",
+      schema: selection,
+      run: async (a) => stub(a.corpus).count(a),
+    },
+    search_corpus: {
+      description:
+        "Rank published documents using lexical full-text search. An empty result does not establish absence.",
+      schema: selection.extend({ query: text }),
+      run: async (a) => stub(a.corpus).search(a.query, a),
+    },
+    list_files: {
+      description:
+        "Page through record identifiers and citation URLs without bodies.",
+      schema: selection,
+      run: async (a) => {
+        const result = await stub(a.corpus).query(a);
+        return {
+          ...result,
+          items: result.items.map(({ id, kind, title, url, date }) => ({
+            id,
+            kind,
+            title,
+            url,
+            date,
+          })),
+        };
+      },
+    },
+    read_file_section: {
+      description:
+        "Verbatim bounded source read; section='outline' lists sections. Reports partial reads.",
+      schema: read,
+      run: readDocument,
+    },
+    get_by_url: {
+      description:
+        "Resolve a citation URL against the gathered snapshot, without arbitrary network fetching.",
+      schema: corpus.extend({ url: z.url().max(2000) }),
+      run: async (a) => {
+        const d = await stub(a.corpus).get(a.url, true);
+        return d
+          ? {
+              ...d,
+              text: d.text.slice(0, 20000),
+              partial: d.text.length > 20000,
+            }
+          : { found: false };
+      },
+    },
+    grep_corpus: {
+      description:
+        "Exact substring search with explicit denominator, pagination, and coverage. No semantic inference. Case-insensitive; regex is intentionally unavailable to public clients.",
+      schema: selection.extend({ pattern: text }),
+      run: async (a) => {
+        const total = await stub(a.corpus).count({ ...a, contains: undefined });
+        const hits = await stub(a.corpus).count({ ...a, contains: a.pattern });
+        const page = await stub(a.corpus).query({ ...a, contains: a.pattern });
+        if (total.version !== hits.version || total.version !== page.version)
+          throw new Error("Snapshot changed during scan; retry");
+        return {
+          scanned: total.count,
+          matches: hits.count,
+          version: total.version,
+          nextOffset: page.nextOffset,
+          items: page.items.map((d) => {
+            const at = d.text.toLowerCase().indexOf(a.pattern.toLowerCase());
+            return {
+              id: d.id,
+              url: d.url,
+              excerpt: d.text.slice(
+                Math.max(0, at - 150),
+                at + a.pattern.length + 300,
+              ),
+            };
+          }),
+          scope:
+            "Published snapshot and supplied filters only; a zero is not a claim about ungathered sources.",
+        };
+      },
+    },
+    read_digest: {
+      description:
+        "Structured catalogue of issues, pulls, threads, people, meetings, ballots or timeline. Paginated and filterable.",
+      schema: selection,
+      run: async (a) => {
+        const page = await stub(a.corpus).query(a);
+        return { ...page, items: page.items.map(({ text, ...d }) => d) };
+      },
+    },
+    list_labels: {
+      description:
+        "Labels on a page of issue records; page through to exhaust the catalogue.",
+      schema: selection,
+      run: async (a) => {
+        const page = await stub(a.corpus).query({ ...a, kind: "issues" });
+        return {
+          labels: [...new Set(page.items.flatMap((d) => d.labels as string[]))],
+          nextOffset: page.nextOffset,
+        };
+      },
+    },
+    list_drafts: {
+      description: "Gathered draft revisions and lifecycle metadata.",
+      schema: selection,
+      run: async (a) => {
+        const page = await stub(a.corpus).query({ ...a, kind: "drafts" });
+        return { ...page, items: page.items.map(({ text, ...d }) => d) };
+      },
+    },
+    get_draft: {
+      description:
+        "Read a gathered draft revision by ID. Use list_drafts to find IDs.",
+      schema: read,
+      run: readDocument,
+    },
+    get_issue: {
+      description: "Read a GitHub issue or pull request by gathered record ID.",
+      schema: read,
+      run: readDocument,
+    },
+    list_meetings: {
+      description:
+        "Gathered session metadata and associated meeting identifiers.",
+      schema: selection,
+      run: async (a) => stub(a.corpus).query({ ...a, kind: "sessions" }),
+    },
+    read_minutes: {
+      description:
+        "Read gathered minutes or polls by ID, preserving verbatim evidence.",
+      schema: read,
+      run: readDocument,
+    },
+    draft_status: {
+      description:
+        "Current Datatracker document metadata, revision and state URIs; shared for five minutes.",
+      schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
+      run: async (a) => live(api("doc/document", { name: a.name })),
+    },
+    draft_authors: {
+      description:
+        "Datatracker authors for a draft, preserving person identifiers.",
+      schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
+      run: async (a) =>
+        live(api("doc/documentauthor", { document__name: a.name })),
+    },
+    review_record: {
+      description:
+        "Live reviews and ballot records including reviewed revisions. Pagination and outages are explicit.",
+      schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
+      run: async (a) => ({
+        document: await live(api("doc/document", { name: a.name })),
+        reviews: await live(
+          api("review/reviewassignment", { review_request__doc__name: a.name }),
+        ),
+        ballots: await live(
+          api("doc/ballotpositiondocevent", { doc__name: a.name }),
+        ),
+      }),
+    },
+    meeting_schedule: {
+      description:
+        "Live sessions for a group; follow next pages for complete schedules.",
+      schema: z.object({ group: name, since: date.optional() }),
+      run: async (a) =>
+        live(
+          api("meeting/session", {
+            group__acronym: a.group,
+            ...(a.since ? { meeting__date__gte: a.since } : {}),
+          }),
+        ),
+    },
+    get_group_info: {
+      description:
+        "Current chartered group metadata from Datatracker, not evidence of discussion or consensus.",
+      schema: z.object({ group: name }),
+      run: async (a) => live(api("group/group", { acronym: a.group })),
+    },
+    list_milestones: {
+      description:
+        "Live group milestones; dates are targets, not completed work.",
+      schema: z.object({ group: name }),
+      run: async (a) =>
+        live(api("group/milestone", { group__acronym: a.group })),
+    },
+    group_timeline: {
+      description: "Recorded Datatracker group lifecycle events.",
+      schema: z.object({ group: name }),
+      run: async (a) =>
+        live(api("group/groupevent", { group__acronym: a.group })),
+    },
+    search_groups: {
+      description:
+        "Search the gathered groups and charters mirror. Operator must gather the groups corpus first.",
+      schema: z.object({
+        query: text,
+        limit: z.number().int().min(1).max(100).default(20),
+      }),
+      run: async (a) => stub("groups").search(a.query, a),
+    },
+    get_rfc_info: {
+      description:
+        "RFC Editor metadata including status, updates and obsoletes; does not return RFC text.",
+      schema: z.object({ rfc: z.number().int().positive().max(99999) }),
+      run: async (a) => {
+        const r = await sharedFetch(
+          env,
+          `https://www.rfc-editor.org/rfc/rfc${a.rfc}.json`,
+        );
+        return { ...JSON.parse(r.body), fetchedAt: r.fetchedAt };
+      },
+    },
+    search_rfc_index: {
+      description:
+        "Search the gathered RFC corpus. For document status use get_rfc_info.",
+      schema: z.object({ query: text }),
+      run: async (a) => stub("rfcs").search(a.query),
+    },
+    get_rfc_section: {
+      description:
+        "Verbatim published RFC section or outline from the gathered RFC corpus.",
+      schema: z.object({
+        rfc: z.number().int().positive().max(99999),
+        section: z.string().default("outline"),
+        lines: z.number().int().min(1).max(500).default(200),
+      }),
+      run: async (a) =>
+        readDocument({
+          ...a,
+          corpus: "rfcs",
+          id: `rfcs/rfc${a.rfc}`,
+          start: 1,
+        }),
+    },
+    read_ietf_interpretation_norms: {
+      description:
+        "Required guidance before asserting consensus or a collective outcome.",
+      schema: z.object({}),
+      run: async () => skillFiles["ietf-interpreting/SKILL.md"],
+    },
+    read_ietf_participation_norms: {
+      description:
+        "Required guidance before drafting a contribution under a participant's name.",
+      schema: z.object({}),
+      run: async () => skillFiles["ietf-contributing/SKILL.md"],
+    },
+    read_skill: {
+      description:
+        "Read a bundled IETF skill or reference by path. Lists paths if omitted.",
+      schema: z.object({ path: z.string().max(300).optional() }),
+      run: async (a) =>
+        a.path
+          ? ((skillFiles as Record<string, string>)[a.path] ?? {
+              error: "Unknown skill path",
+            })
+          : Object.keys(skillFiles),
+    },
+    gather_status: {
+      description:
+        "Shared gathering progress, errors and published snapshot. Failure preserves the last good snapshot.",
+      schema: corpus,
+      run: async (a) => stub(a.corpus).status(),
+    },
+  };
+  defs.find_efforts = {
+    ...defs.search_groups,
+    description:
+      "Find chartered efforts by searching the gathered group/charter mirror.",
+  };
+  defs.search_corpus = {
+    description:
+      "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured.",
+    schema: selection
+      .omit({ file: true, offset: true })
+      .extend({ query: text }),
+    run: (a) => semantic({ ...a, offset: 0 }),
+  };
+  defs.search_rfc_text = {
+    description:
+      "Search what RFCs say, semantically when AI is configured. Does not establish absence.",
+    schema: z.object({
+      query: text,
+      limit: z.number().int().min(1).max(30).default(10),
+    }),
+    run: (a) => semantic({ ...a, corpus: "rfcs", offset: 0 }),
+  };
+  defs.find_related = {
+    description:
+      "Find passages related to a gathered document using its text as a semantic query.",
+    schema: corpus.extend({
+      id: text,
+      limit: z.number().int().min(1).max(30).default(10),
+    }),
+    run: async (a) => {
+      const d = await stub(a.corpus).get(a.id);
+      if (!d) throw new Error("Document not found");
+      return semantic({ ...a, query: d.text.slice(0, 1000), offset: 0 });
+    },
+  };
+  defs.search_corpora = {
+    description:
+      "Search up to ten named corpora and retain per-corpus failures and ranking modes.",
+    schema: z.object({
+      corpora: z.array(name).min(1).max(10),
+      query: text,
+      limit: z.number().int().min(1).max(20).default(5),
+    }),
+    run: async (a) =>
+      Promise.all(
+        a.corpora.map(async (corpus: string) => {
+          try {
+            return { corpus, ...(await semantic({ ...a, corpus, offset: 0 })) };
+          } catch (error) {
+            return { corpus, error: String(error) };
+          }
+        }),
+      ),
+  };
+  defs.read_topic = {
+    description:
+      "Chronological passages about a topic, with original citations and explicit non-exhaustive ranking.",
+    schema: selection.omit({ file: true }).extend({ query: text }),
+    run: async (a) => {
+      const result = await semantic(a);
+      return {
+        ...result,
+        items: result.items.sort((x, y) => x.date.localeCompare(y.date)),
+      };
+    },
+  };
+  defs.get_chunks_batch = {
+    description:
+      "Read several gathered records in one call with per-record errors.",
+    schema: corpus.extend({ ids: z.array(text).min(1).max(20) }),
+    run: async (a) =>
+      Promise.all(
+        a.ids.map(async (id: string) => {
+          try {
+            return await readDocument({
+              corpus: a.corpus,
+              id,
+              start: 1,
+              lines: 100,
+            });
+          } catch (error) {
+            return { id, error: String(error) };
+          }
+        }),
+      ),
+  };
+  defs.find_citations = {
+    description:
+      "Find exact draft/RFC references in gathered records, with denominator and pagination.",
+    schema: selection.extend({ reference: text }),
+    run: async (a) => defs.grep_corpus.run({ ...a, pattern: a.reference }),
+  };
+  defs.find_message_citations = {
+    ...defs.find_citations,
+    description:
+      "Find literal message identifiers or URLs cited in the gathered record.",
+  };
+  defs.find_replies = {
+    description:
+      "Get replies to a message identifier using explicit reply metadata, paginated.",
+    schema: selection.extend({ messageId: text }),
+    run: async (a) => {
+      return stub(a.corpus).query({ ...a, replyTo: a.messageId });
+    },
+  };
+  defs.tally_positions = {
+    description:
+      "Return participant messages for human position analysis. Never equate attendance or keyword counts with consensus.",
+    schema: selection,
+    run: async (a) => ({
+      ...((await defs.chunks.run({ ...a, chars: 4000 })) as object),
+      guidance: grounding,
+    }),
+  };
+  defs.which_corpus = {
+    description:
+      "Search up to twenty configured corpora, returning scored matches; reports omitted corpora.",
+    schema: z.object({ query: text }),
+    run: async (a) => {
+      const all = await registry.list();
+      return {
+        results: await Promise.all(
+          all.slice(0, 20).map(async (c) => {
+            try {
+              return {
+                corpus: c.name,
+                ...(await stub(c.name).search(a.query, { limit: 3 })),
+              };
+            } catch (error) {
+              return { corpus: c.name, error: String(error) };
+            }
+          }),
+        ),
+        omitted: Math.max(0, all.length - 20),
+      };
+    },
+  };
+  if (operator) {
+    defs.start_gather = {
+      description:
+        "Operator-only shared gather. Duplicate requests join the active job.",
+      schema: z.object({
+        name,
+        refreshHours: z.number().int().min(1).max(8760).optional(),
+        group: name.optional(),
+        lists: z.array(name).max(20).optional(),
+        drafts: z
+          .array(z.string().regex(/^draft-[a-z0-9-]+$/))
+          .max(100)
+          .optional(),
+        repos: z
+          .array(z.string().regex(/^[\w.-]+\/[\w.-]+$/))
+          .max(20)
+          .optional(),
+        rfcs: z.array(z.number().int().positive()).max(1000).optional(),
+        since: date.optional(),
+      }),
+      run: async (a) => {
+        await registry.register(a);
+        return stub(a.name).start(a);
+      },
+    };
+    defs.stop_gather = {
+      description: "Cancel a shared gather; preserve the published snapshot.",
+      schema: corpus,
+      run: async (a) => stub(a.corpus).stop(),
+    };
+  }
+  return defs;
+}
+
+export async function invoke(
+  defs: Record<string, Definition>,
+  method: string,
+  args: unknown,
+) {
+  const definition = Object.hasOwn(defs, method) ? defs[method] : undefined;
+  if (!definition) throw new Error("Unknown or unauthorized operation");
+  return definition.run(definition.schema.parse(args));
+}
+export function discover(defs: Record<string, Definition>, query = "") {
+  return Object.entries(defs)
+    .filter(([name, d]) =>
+      `${name} ${d.description}`.toLowerCase().includes(query.toLowerCase()),
+    )
+    .map(([name, d]) => ({
+      name,
+      description: d.description,
+      ...(query ? { inputSchema: z.toJSONSchema(d.schema) } : {}),
+    }));
+}

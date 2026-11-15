@@ -1,0 +1,38 @@
+{
+  "name": "ietf-mcp-worker",
+  "version": "0.1.0",
+  "description": "Shared IETF research MCP on Cloudflare Workers with TypeScript, Effect, and code mode",
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "npm run format:check && npm run typecheck && npm test && npm run build",
+    "deploy": "wrangler deploy",
+    "deploy:temporary": "wrangler deploy --temporary --config wrangler.preview.jsonc",
+    "skills": "node scripts/skills.mjs",
+    "format": "prettier --write \"src/*.ts\" \"scripts/*.{ts,mjs}\" \"tests/**/*.ts\" \"docs/*.md\" README.md package.json tsconfig.json vitest.config.ts \"wrangler*.jsonc\"",
+    "format:check": "prettier --check \"src/*.ts\" \"scripts/*.{ts,mjs}\" \"tests/**/*.ts\" \"docs/*.md\" README.md package.json tsconfig.json vitest.config.ts \"wrangler*.jsonc\""
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@cloudflare/codemode": "^0.5.6",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "effect": "^4.1.4",
+    "postal-mime": "^4.2.1",
+    "unpdf": "^2.2.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.8.2",
+    "@cloudflare/workers-types": "^5.20261114.1",
+    "@types/node": "^26.6.6",
+    "prettier": "^3.10.1",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.0",
+    "wrangler": "^4.162.0"
+  }
+}

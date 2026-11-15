@@ -1,0 +1,29 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ietf-mcp-worker",
+  "main": "src/worker.ts",
+  "compatibility_date": "2026-11-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "vars": { "DAILY_EXECUTIONS": "100" },
+  "triggers": { "crons": ["17 * * * *"] },
+  "durable_objects": {
+    "bindings": [
+      { "name": "CORPUS", "class_name": "Corpus" },
+      { "name": "UPSTREAM", "class_name": "SharedFetch" },
+    ],
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Corpus", "SharedFetch"] },
+  ],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "ratelimits": [
+    {
+      "name": "RATE_LIMIT",
+      "namespace_id": "1001",
+      "simple": { "limit": 30, "period": 60 },
+    },
+  ],
+  "observability": { "enabled": true, "head_sampling_rate": 0.01 },
+  "limits": { "cpu_ms": 10000 },
+}

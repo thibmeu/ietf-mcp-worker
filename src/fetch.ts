@@ -1,0 +1,359 @@
+import { DurableObject } from "cloudflare:workers";
+import { Effect, Schedule, Semaphore } from "effect";
+import { Failure } from "./domain";
+import { fetchClient, type Env } from "./env";
+import { readMailbox, type MailResult } from "./mail";
+import { hash } from "./domain";
+import { model } from "./embeddings";
+import { Buffer } from "node:buffer";
+
+const hosts = new Set([
+  "datatracker.ietf.org",
+  "www.ietf.org",
+  "www.rfc-editor.org",
+  "rfc-editor.org",
+  "api.github.com",
+  "raw.githubusercontent.com",
+  "mailarchive.ietf.org",
+  "archive.ietf.org",
+  "seed-store.mnot.net",
+]);
+export function publicUrl(input: string): URL {
+  const url = new URL(input);
+  if (
+    url.protocol !== "https:" ||
+    !hosts.has(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.port
+  )
+    throw new Error("Upstream URL is not allowed");
+  url.hash = "";
+  url.searchParams.sort();
+  return url;
+}
+export type CachedResponse = {
+  body: string;
+  type: string;
+  fetchedAt: number;
+  status: number;
+};
+type CacheRow = CachedResponse & {
+  key: string;
+  etag: string;
+  modified: string;
+  expires: number;
+};
+
+/** One object per origin: coalesces identical requests and limits origin concurrency globally. */
+export class SharedFetch extends DurableObject<Env> {
+  private inflight = new Map<string, Promise<CachedResponse>>();
+  private slots = Semaphore.makeUnsafe(2);
+  private mailInflight = new Map<
+    string,
+    Promise<Awaited<ReturnType<typeof readMailbox>>>
+  >();
+  private embeddingInflight = new Map<string, Promise<number[]>>();
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS cache (
+      key TEXT PRIMARY KEY, body TEXT, type TEXT, fetchedAt INTEGER, status INTEGER,
+      etag TEXT, modified TEXT, expires INTEGER)`);
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS embeddings (hash TEXT PRIMARY KEY, vector TEXT)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS cache_parts (key TEXT, part INTEGER, body TEXT, PRIMARY KEY(key,part))",
+    );
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS backoff (until INTEGER)");
+  }
+  private cached(key: string): CacheRow | undefined {
+    const row = this.ctx.storage.sql
+      .exec<CacheRow>("SELECT * FROM cache WHERE key=?", key)
+      .toArray()[0];
+    if (row)
+      row.body =
+        this.ctx.storage.sql
+          .exec<{ body: string }>(
+            "SELECT body FROM cache_parts WHERE key=? ORDER BY part",
+            key,
+          )
+          .toArray()
+          .map((p) => p.body)
+          .join("") || row.body;
+    return row;
+  }
+  private save(
+    key: string,
+    result: CachedResponse,
+    ttl: number,
+    etag = "",
+    modified = "",
+  ) {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?,?,?,?)",
+        key,
+        "",
+        result.type,
+        result.fetchedAt,
+        result.status,
+        etag,
+        modified,
+        Date.now() + ttl * 1000,
+      );
+      this.ctx.storage.sql.exec("DELETE FROM cache_parts WHERE key=?", key);
+      for (let start = 0; start < result.body.length; start += 250000)
+        this.ctx.storage.sql.exec(
+          "INSERT INTO cache_parts VALUES (?,?,?)",
+          key,
+          start,
+          result.body.slice(start, start + 250000),
+        );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM cache_parts WHERE key IN (SELECT key FROM cache WHERE expires<?)",
+        Date.now() - 7 * 86400_000,
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM cache WHERE expires<?",
+        Date.now() - 7 * 86400_000,
+      );
+    });
+  }
+  async embeddings(texts: string[]): Promise<number[][]> {
+    if (!this.env.AI) throw new Error("Workers AI is not configured");
+    if (texts.length > 32 || texts.some((t) => t.length > 2000))
+      throw new Error("Embedding batch limit exceeded");
+    const keys = await Promise.all(texts.map((t) => hash(model + ":" + t)));
+    const promises: Promise<number[]>[] = [];
+    const missing: {
+      key: string;
+      text: string;
+      resolve: (v: number[]) => void;
+      reject: (e: unknown) => void;
+    }[] = [];
+    for (let i = 0; i < texts.length; i++) {
+      const key = keys[i];
+      const row = this.ctx.storage.sql
+        .exec<{ vector: string }>(
+          "SELECT vector FROM embeddings WHERE hash=?",
+          key,
+        )
+        .toArray()[0];
+      if (row) {
+        promises.push(Promise.resolve(JSON.parse(row.vector)));
+        continue;
+      }
+      const pending = this.embeddingInflight.get(key);
+      if (pending) {
+        promises.push(pending);
+        continue;
+      }
+      const promise = new Promise<number[]>((resolve, reject) =>
+        missing.push({ key, text: texts[i], resolve, reject }),
+      );
+      this.embeddingInflight.set(key, promise);
+      promises.push(promise);
+    }
+    if (missing.length) {
+      // Attach all rejection handlers before starting the batch.
+      const all = Promise.all(promises);
+      try {
+        const result = await this.env.AI.run(model, {
+          text: missing.map((m) => m.text),
+        });
+        if (
+          !("data" in result) ||
+          !result.data ||
+          result.data.length !== missing.length
+        )
+          throw new Error("Embedding response has the wrong shape");
+        for (let i = 0; i < missing.length; i++) {
+          const values = result.data[i];
+          if (values.length !== 384 || values.some((v) => !Number.isFinite(v)))
+            throw new Error("Invalid embedding vector");
+          this.ctx.storage.sql.exec(
+            "INSERT OR REPLACE INTO embeddings VALUES (?,?)",
+            missing[i].key,
+            JSON.stringify(values),
+          );
+          missing[i].resolve(values);
+        }
+      } catch (error) {
+        for (const m of missing) m.reject(error);
+      } finally {
+        for (const m of missing) this.embeddingInflight.delete(m.key);
+      }
+      return all;
+    }
+    return Promise.all(promises);
+  }
+  async mail(list: string, since: string, after: number): Promise<MailResult> {
+    const key = `mail:${list}:${since}:${after}`;
+    const saved = this.cached(key);
+    if (saved && saved.expires > Date.now()) return JSON.parse(saved.body);
+    const pending = this.mailInflight.get(key);
+    if (pending) return pending;
+    const work = readMailbox(list, since, after)
+      .then(async (value) => {
+        // SQLite cache avoids the KV per-value size limit on full mail batches.
+        this.save(
+          key,
+          {
+            body: JSON.stringify(value),
+            type: "application/json",
+            fetchedAt: Date.now(),
+            status: 200,
+          },
+          900,
+        );
+        return value;
+      })
+      .finally(() => this.mailInflight.delete(key));
+    this.mailInflight.set(key, work);
+    return work;
+  }
+  async get(
+    input: string,
+    accept = "application/json",
+    ttl = 900,
+  ): Promise<CachedResponse> {
+    const url = publicUrl(input);
+    const key = `${accept}:${url}`;
+    const cached = this.cached(key);
+    if (cached && cached.expires > Date.now()) return cached;
+    const existing = this.inflight.get(key);
+    if (existing) return existing;
+    const work = Effect.tryPromise({
+      try: async (signal) => {
+        const backoff = this.ctx.storage.sql
+          .exec<{ until: number }>("SELECT until FROM backoff LIMIT 1")
+          .toArray()[0];
+        if (backoff && backoff.until > Date.now())
+          throw new Failure({
+            message: `Upstream cooling down until ${new Date(backoff.until).toISOString()}`,
+          });
+        const headers: Record<string, string> = {
+          Accept: accept,
+          "User-Agent":
+            "ietf-mcp-worker/0.1 (+https://github.com/thibmeu/ietf-mcp-worker)",
+        };
+        if (cached?.etag) headers["If-None-Match"] = cached.etag;
+        if (cached?.modified) headers["If-Modified-Since"] = cached.modified;
+        if (url.hostname === "api.github.com" && this.env.GITHUB_TOKEN)
+          headers.Authorization = `Bearer ${this.env.GITHUB_TOKEN}`;
+        let current = url;
+        let response: Response | undefined;
+        for (let redirects = 0; redirects < 5; redirects++) {
+          response = await fetch(current, {
+            headers,
+            signal,
+            redirect: "manual",
+          });
+          if (![301, 302, 303, 307, 308].includes(response.status)) break;
+          const next = publicUrl(
+            new URL(response.headers.get("location") ?? "", current).href,
+          );
+          if (next.origin !== current.origin) delete headers.Authorization;
+          current = next;
+        }
+        if (!response) throw new Error("No upstream response");
+        if (response.status === 304 && cached) {
+          this.ctx.storage.sql.exec(
+            "UPDATE cache SET fetchedAt=?, expires=? WHERE key=?",
+            Date.now(),
+            Date.now() + ttl * 1000,
+            key,
+          );
+          return { ...cached, fetchedAt: Date.now() };
+        }
+        if (response.status === 429 || response.headers.has("retry-after")) {
+          const value = response.headers.get("retry-after") ?? "60";
+          const seconds = /^\d+$/.test(value)
+            ? Number(value)
+            : Math.max(1, (Date.parse(value) - Date.now()) / 1000);
+          this.ctx.storage.sql.exec("DELETE FROM backoff");
+          this.ctx.storage.sql.exec(
+            "INSERT INTO backoff VALUES (?)",
+            Date.now() +
+              Math.min(86400, Number.isFinite(seconds) ? seconds : 60) * 1000,
+          );
+        }
+        if (!response.ok)
+          throw new Failure({
+            message: `Upstream ${url.hostname} returned ${response.status}`,
+            retryable:
+              response.status >= 500 && !response.headers.has("retry-after"),
+          });
+        // Bound decoded bodies too: compressed Content-Length is not a memory limit.
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let body = "",
+          bytes = 0;
+        const binary = (response.headers.get("content-type") ?? "").includes(
+          "pdf",
+        );
+        const parts: Uint8Array[] = [];
+        try {
+          while (true) {
+            const item = await reader.read();
+            if (item.done) break;
+            bytes += item.value.byteLength;
+            if (bytes > 8 * 1024 * 1024)
+              throw new Error(
+                "Source exceeds 8 MiB; narrow the page or date window",
+              );
+            if (binary) parts.push(item.value);
+            else body += decoder.decode(item.value, { stream: true });
+          }
+          body += decoder.decode();
+          if (binary) body = Buffer.concat(parts).toString("base64");
+        } finally {
+          await reader.cancel();
+        }
+        const result = {
+          body,
+          status: response.status,
+          type: response.headers.get("content-type") ?? "text/plain",
+          fetchedAt: Date.now(),
+        };
+        this.save(
+          key,
+          result,
+          ttl,
+          response.headers.get("etag") ?? "",
+          response.headers.get("last-modified") ?? "",
+        );
+        return result;
+      },
+      catch: (cause) =>
+        cause instanceof Failure
+          ? cause
+          : new Failure({ message: String(cause) }),
+    }).pipe(Effect.timeout("30 seconds"));
+    const pending = Effect.runPromise(
+      this.slots.withPermits(1)(
+        work.pipe(
+          Effect.retry({
+            times: 2,
+            schedule: Schedule.exponential("1 second"),
+            while: (error) =>
+              error instanceof Failure && error.retryable === true,
+          }),
+        ),
+      ),
+    ).finally(() => this.inflight.delete(key));
+    this.inflight.set(key, pending);
+    return pending;
+  }
+}
+
+export function sharedFetch(
+  env: Env,
+  url: string,
+  accept?: string,
+  ttl?: number,
+) {
+  const parsed = publicUrl(url);
+  return fetchClient(env, parsed.origin).get(parsed.href, accept, ttl);
+}

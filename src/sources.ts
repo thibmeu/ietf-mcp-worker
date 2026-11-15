@@ -1,0 +1,472 @@
+import { Context, Effect } from "effect";
+import { Buffer } from "node:buffer";
+import { extractText, getDocumentProxy } from "unpdf";
+import { attempt, type CorpusConfig, type Document, type Task } from "./domain";
+import type { CachedResponse } from "./fetch";
+
+export class Upstream extends Context.Service<
+  Upstream,
+  {
+    get: (
+      url: string,
+      accept?: string,
+      ttl?: number,
+    ) => Effect.Effect<CachedResponse, import("./domain").Failure>;
+  }
+>()("Upstream") {}
+export const DT = "https://datatracker.ietf.org";
+export const api = (path: string, params: Record<string, string> = {}) => {
+  const url = new URL(`/api/v1/${path}/`, DT);
+  for (const [key, value] of Object.entries({ limit: "100", ...params }))
+    url.searchParams.set(key, value);
+  return url.href;
+};
+export function initialTasks(config: CorpusConfig): Task[] {
+  const tasks: Task[] = [];
+  if (config.group)
+    tasks.push(
+      {
+        type: "group",
+        url: api("group/group", { acronym: config.group }),
+        data: { since: config.since ?? "2025-01-01" },
+      },
+      {
+        type: "documents",
+        url: api("doc/document", {
+          group__acronym: config.group,
+          type: "draft",
+        }),
+      },
+      {
+        type: "sessions",
+        url: api("meeting/session", {
+          group__acronym: config.group,
+          ...(config.since ? { meeting__date__gte: config.since } : {}),
+        }),
+      },
+      {
+        type: "milestones",
+        url: api("group/milestone", { group__acronym: config.group }),
+      },
+      {
+        type: "history",
+        url: api("group/groupevent", { group__acronym: config.group }),
+      },
+      {
+        type: "roles",
+        url: api("group/role", { group__acronym: config.group }),
+      },
+      {
+        type: "resources",
+        url: api("group/groupextresource", { group__acronym: config.group }),
+      },
+      {
+        type: "poll-list",
+        url: api("doc/document", {
+          group__acronym: config.group,
+          type: "polls",
+        }),
+      },
+      {
+        type: "transcripts",
+        url: "https://api.github.com/repos/ietf-minutes/ietf-minutes-data/git/trees/main?recursive=1",
+        data: { group: config.group, since: config.since },
+      },
+    );
+  for (const name of config.drafts ?? [])
+    tasks.push({ type: "documents", url: api("doc/document", { name }) });
+  for (const repo of config.repos ?? [])
+    tasks.push({
+      type: "github",
+      url: `https://api.github.com/repos/${repo}/issues?state=all&per_page=100&page=1`,
+      data: { repo },
+    });
+  for (const rfc of config.rfcs ?? [])
+    tasks.push({
+      type: "rfc",
+      url: `https://www.rfc-editor.org/rfc/rfc${rfc}.json`,
+      data: { rfc },
+    });
+  for (const list of config.lists ?? [])
+    tasks.push({
+      type: "mail",
+      url: list,
+      data: { since: config.since ?? "1990-01-01" },
+    });
+  if (config.name === "rfcs")
+    tasks.push({ type: "rfc-list", url: api("doc/document", { type: "rfc" }) });
+  if (config.name === "groups")
+    tasks.push({
+      type: "group",
+      url: api("group/group", { type__in: "wg,rg,bof,ag" }),
+      data: { skipMail: true },
+    });
+  return tasks;
+}
+type Row = Record<string, any>;
+export const slug = (value: unknown) =>
+  String(value ?? "")
+    .split("/")
+    .filter(Boolean)
+    .at(-1) ?? "";
+export function parsePage(body: string): { rows: Row[]; next?: string } {
+  const data = JSON.parse(body);
+  return Array.isArray(data)
+    ? { rows: data }
+    : data.objects
+      ? { rows: data.objects, next: data.meta?.next }
+      : { rows: [data] };
+}
+export function processTask(
+  task: Task,
+): Effect.Effect<
+  { docs: Document[]; tasks: Task[] },
+  import("./domain").Failure,
+  Upstream
+> {
+  return Effect.gen(function* () {
+    const upstream = yield* Upstream;
+    const response = yield* upstream.get(
+      task.url,
+      task.type === "text"
+        ? "text/markdown, text/plain;q=0.9"
+        : "application/json",
+    );
+    const docs: Document[] = [],
+      tasks: Task[] = [];
+    if (task.type === "text") {
+      const data = task.data as unknown as Document;
+      let text = response.body;
+      if (response.type.includes("pdf")) {
+        const pdf = yield* attempt(() =>
+          getDocumentProxy(
+            new Uint8Array(Buffer.from(response.body, "base64")),
+            { maxImageSize: 16_777_216 },
+          ),
+        );
+        if (pdf.numPages > 300) {
+          yield* attempt(() => pdf.cleanup());
+          throw new Error("PDF exceeds 300 pages");
+        }
+        try {
+          text = (yield* attempt(() => extractText(pdf, { mergePages: true })))
+            .text;
+        } finally {
+          yield* attempt(() => pdf.cleanup());
+        }
+      }
+      if (response.type.includes("text/html")) {
+        const parts: string[] = [];
+        const rewriter = new HTMLRewriter()
+          .on("script,style", {
+            element(e) {
+              e.remove();
+            },
+          })
+          .on("body", {
+            text(t) {
+              parts.push(t.text);
+            },
+          });
+        yield* attempt(() => rewriter.transform(new Response(text)).text());
+        text = parts.join("");
+      }
+      docs.push({ ...data, text });
+      return { docs, tasks };
+    }
+    if (task.type === "transcripts") {
+      const tree = JSON.parse(response.body);
+      if (tree.truncated)
+        throw new Error("Transcript repository tree is incomplete");
+      const pattern = new RegExp(
+        `^transcripts/IETF(\\d*)-${String(task.data!.group).toUpperCase()}-(\\d{8})-(\\d{4})\\.md$`,
+        "i",
+      );
+      for (const row of tree.tree ?? []) {
+        const match = pattern.exec(row.path);
+        if (!match) continue;
+        const date = `${match[2].slice(0, 4)}-${match[2].slice(4, 6)}-${match[2].slice(6, 8)}`;
+        if (task.data?.since && date < String(task.data.since)) continue;
+        const url = `https://raw.githubusercontent.com/ietf-minutes/ietf-minutes-data/${tree.sha}/${row.path}`;
+        tasks.push({
+          type: "text",
+          url,
+          data: {
+            id: `meetings/${match[1] || "interim"}/${row.path}`,
+            kind: "transcripts",
+            title: row.path,
+            date,
+            url,
+          },
+        });
+      }
+      return { docs, tasks };
+    }
+    const page = yield* attempt(async () => parsePage(response.body));
+    if (page.next)
+      tasks.push({ ...task, url: new URL(page.next, task.url).href });
+    for (const row of page.rows) {
+      const title = String(
+        row.title ?? row.name ?? row.desc ?? row.id ?? task.type,
+      );
+      if (task.type === "rfc-list") {
+        const rfc = Number(String(row.name).replace(/^rfc/, ""));
+        if (rfc)
+          tasks.push({
+            type: "rfc",
+            url: `https://www.rfc-editor.org/rfc/rfc${rfc}.json`,
+            data: { rfc },
+          });
+      } else if (task.type === "group") {
+        docs.push({
+          id: `groups/${row.acronym}`,
+          kind: "groups",
+          title: row.name,
+          text: JSON.stringify(row),
+          url: `${DT}/group/${row.acronym}/about/`,
+          state: slug(row.state),
+          metadata: row,
+        });
+        if (row.charter)
+          tasks.push({ type: "charter", url: new URL(row.charter, DT).href });
+        if (row.list_email && !task.data?.skipMail) {
+          const list = String(row.list_email).split("@")[0];
+          if (/^[a-z0-9][a-z0-9._-]+$/.test(list))
+            tasks.push({
+              type: "mail",
+              url: list,
+              data: { since: task.data?.since ?? "2025-01-01" },
+            });
+        }
+      } else if (task.type === "charter") {
+        const rev = String(row.rev).split("-")[0];
+        const url = `https://www.ietf.org/charter/${row.name}-${rev}.txt`;
+        tasks.push({
+          type: "text",
+          url,
+          data: {
+            id: `charters/${row.name}`,
+            kind: "charters",
+            title,
+            url,
+            metadata: row,
+          },
+        });
+      } else if (task.type === "documents") {
+        const states = (row.states ?? []).map(slug);
+        for (let revision = 0; revision <= Number(row.rev); revision++) {
+          const rev = String(revision).padStart(2, "0");
+          const url = `https://www.ietf.org/archive/id/${row.name}-${rev}.txt`;
+          tasks.push({
+            type: "text",
+            url,
+            data: {
+              id: `drafts/${row.name}-${rev}`,
+              kind: "drafts",
+              title,
+              url,
+              date: row.time,
+              state: states.join(","),
+              metadata: { ...row, revision: rev, latest: rev === row.rev },
+            },
+          });
+        }
+        tasks.push({
+          type: "ballots",
+          url: api("doc/ballotpositiondocevent", { doc__name: row.name }),
+          data: { draft: row.name },
+        });
+      } else if (task.type === "sessions") {
+        tasks.push({
+          type: "meeting",
+          url: new URL(row.meeting, DT).href,
+          data: { session: row },
+        });
+        tasks.push({
+          type: "attendance",
+          url: api("meeting/attended", { session: String(row.id) }),
+        });
+      } else if (task.type === "attendance") {
+        docs.push({
+          id: `attendance/${row.id}`,
+          kind: "attendance",
+          title: `Attendance ${row.id}`,
+          text: JSON.stringify(row),
+          url: new URL(row.resource_uri, DT).href,
+          metadata: row,
+        });
+        if (row.person)
+          tasks.push({ type: "people", url: new URL(row.person, DT).href });
+      } else if (task.type === "resources") {
+        docs.push({
+          id: `resources/${row.id}`,
+          kind: "resources",
+          title,
+          text: JSON.stringify(row),
+          url: row.value ?? row.url ?? task.url,
+          metadata: row,
+        });
+        const link = String(row.value ?? row.url ?? "");
+        const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/.exec(
+          link,
+        );
+        if (match)
+          tasks.push({
+            type: "github",
+            url: `https://api.github.com/repos/${match[1]}/issues?state=all&per_page=100&page=1`,
+            data: { repo: match[1] },
+          });
+      } else if (task.type === "poll-list") {
+        const match = /^polls-(\d+)-/.exec(row.name);
+        if (match) {
+          const url = `${DT}/meeting/${match[1]}/materials/${row.name}`;
+          tasks.push({
+            type: "text",
+            url,
+            data: {
+              id: `meetings/${match[1]}/${row.name}`,
+              kind: "polls",
+              title,
+              url,
+              date: row.time,
+              metadata: row,
+            },
+          });
+        }
+      } else if (task.type === "meeting") {
+        const session = task.data!.session as Row;
+        const url = `${DT}/meeting/${row.number}/session/${slug(session.group)}`;
+        docs.push({
+          id: `sessions/${session.id}`,
+          kind: "sessions",
+          title: session.name ?? title,
+          text: JSON.stringify({ ...session, meeting: row }),
+          date: row.date,
+          url,
+          metadata: { ...session, meeting: row.number },
+        });
+        for (const material of session.materials ?? [])
+          tasks.push({
+            type: "material",
+            url: new URL(material, DT).href,
+            data: { meeting: row.number, date: row.date },
+          });
+      } else if (task.type === "material") {
+        const kind = String(row.name).split("-")[0];
+        if (
+          [
+            "minutes",
+            "agenda",
+            "slides",
+            "polls",
+            "bluesheets",
+            "chatlog",
+          ].includes(kind)
+        ) {
+          const url = `${DT}/meeting/${task.data!.meeting}/materials/${row.name}`;
+          tasks.push({
+            type: "text",
+            url,
+            data: {
+              id: `meetings/${task.data!.meeting}/${row.name}`,
+              kind,
+              title,
+              url,
+              date: task.data!.date,
+              metadata: row,
+            },
+          });
+        }
+      } else if (task.type === "github") {
+        const kind = row.pull_request ? "pulls" : "issues";
+        const id = `${kind}/${task.data!.repo}/${row.number}`;
+        docs.push({
+          id,
+          kind,
+          title,
+          text: row.body ?? "",
+          url: row.html_url,
+          date: row.created_at,
+          author: row.user?.login,
+          state: row.state,
+          labels: row.labels?.map((x: Row) => x.name),
+          metadata: row,
+        });
+        if (row.comments)
+          tasks.push({
+            type: "comments",
+            url: `${row.comments_url}?per_page=100&page=1`,
+            data: { parent: id, kind },
+          });
+        if (row.pull_request)
+          tasks.push({ type: "pull", url: row.pull_request.url, data: { id } });
+      } else if (task.type === "comments") {
+        docs.push({
+          id: `${task.data!.parent}/comments/${row.id}`,
+          kind: String(task.data!.kind),
+          title: `Comment on ${task.data!.parent}`,
+          text: row.body ?? "",
+          url: row.html_url,
+          date: row.created_at,
+          author: row.user?.login,
+          thread: String(task.data!.parent),
+          metadata: row,
+        });
+      } else if (task.type === "pull") {
+        docs.push({
+          id: `${task.data!.id}/details`,
+          kind: "pulls",
+          title,
+          text: row.body ?? "",
+          url: row.html_url,
+          date: row.updated_at,
+          author: row.user?.login,
+          state: row.state,
+          metadata: row,
+        });
+        tasks.push({
+          type: "comments",
+          url: `${row.url}/reviews?per_page=100&page=1`,
+          data: { parent: task.data!.id, kind: "pulls" },
+        });
+      } else if (task.type === "rfc") {
+        const url = `https://www.rfc-editor.org/rfc/rfc${task.data!.rfc}.txt`;
+        tasks.push({
+          type: "text",
+          url,
+          data: {
+            id: `rfcs/rfc${task.data!.rfc}`,
+            kind: "rfcs",
+            title,
+            url,
+            state: row.current_status,
+            metadata: row,
+          },
+        });
+      } else {
+        docs.push({
+          id: `${task.type}/${row.id}`,
+          kind: task.type,
+          title,
+          text: JSON.stringify(row),
+          url: row.resource_uri ? new URL(row.resource_uri, DT).href : task.url,
+          date: row.time ?? row.date,
+          metadata: row,
+        });
+      }
+    }
+    // GitHub pages have no JSON next pointer; a full page needs one more request.
+    if (
+      new URL(task.url).hostname === "api.github.com" &&
+      page.rows.length === 100
+    ) {
+      const next = new URL(task.url);
+      next.searchParams.set(
+        "page",
+        String(Number(next.searchParams.get("page") ?? "1") + 1),
+      );
+      tasks.push({ ...task, url: next.href });
+    }
+    return { docs, tasks };
+  });
+}
