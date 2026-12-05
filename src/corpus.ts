@@ -412,21 +412,29 @@ export class Corpus extends DurableObject<Env> {
         },
       }),
     );
+    const passStart = Date.now();
     let budget = 0,
+      docsWritten = 0,
       resumeAt: number | undefined,
       batch: Document[] = [];
     for await (const entry of tarFiles(
       metered.pipeThrough(new DecompressionStream("gzip")),
       (index, path, size) => index >= data.done && seedWanted(path, size),
     )) {
-      batch.push(...seedDocuments(job.config.name, entry.path, entry.text));
+      const produced = seedDocuments(job.config.name, entry.path, entry.text);
+      batch.push(...produced);
+      docsWritten += produced.length;
       budget += entry.text.length;
-      if (batch.length >= 100) {
+      if (batch.length >= 500) {
         await this.writeDocs(job.id, batch);
         batch = [];
       }
-      // Bounded work per alarm keeps each pass well inside CPU and memory limits.
-      if (budget > 8_000_000) {
+      // Bound bytes, document count (threads split into many small messages), and wall time per alarm.
+      if (
+        budget > 8_000_000 ||
+        docsWritten >= 1500 ||
+        Date.now() - passStart > 8_000
+      ) {
         resumeAt = entry.index + 1;
         break;
       }
@@ -457,6 +465,15 @@ export class Corpus extends DurableObject<Env> {
   }
   private insert(version: string, docs: (Document & { hash: string })[]) {
     for (const d of docs) {
+      // Check PRIMARY KEY(version,id) in O(log N) to avoid O(N) unindexed FTS5 DELETE scans on fresh inserts.
+      const existed =
+        this.ctx.storage.sql
+          .exec(
+            "SELECT 1 FROM documents WHERE version=? AND id=?",
+            version,
+            d.id,
+          )
+          .toArray().length > 0;
       this.ctx.storage.sql.exec(
         "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         version,
@@ -474,11 +491,12 @@ export class Corpus extends DurableObject<Env> {
         JSON.stringify(d.metadata ?? {}),
         d.hash,
       );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM search WHERE version=? AND id=?",
-        version,
-        d.id,
-      );
+      if (existed)
+        this.ctx.storage.sql.exec(
+          "DELETE FROM search WHERE version=? AND id=?",
+          version,
+          d.id,
+        );
       this.ctx.storage.sql.exec(
         "INSERT INTO search VALUES (?,?,?,?)",
         version,
