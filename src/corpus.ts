@@ -328,11 +328,13 @@ export class Corpus extends DurableObject<Env> {
   private async seedPass(job: Job, taskId: number, task: Task) {
     const data = task.data as { sha256: string; done: number };
     const response = await fetch(publicUrl(task.url), {
-      redirect: "error",
+      redirect: "manual",
       headers: { "User-Agent": USER_AGENT },
     });
-    if (!response.ok || !response.body)
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
       throw new Error(`Seed store returned ${response.status}`);
+    }
     const [hashing, reading] = response.body.tee();
     const digest = new (
       crypto as unknown as { DigestStream: typeof DigestStream }
