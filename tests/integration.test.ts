@@ -6,6 +6,7 @@ import {
 } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/worker";
+import { UserError } from "../src/domain";
 import { corpusClient, type Env } from "../src/env";
 import { sharedFetch } from "../src/fetch";
 import { definitions, invoke } from "../src/tools";
@@ -870,5 +871,278 @@ describe("seed snapshots", () => {
       error: expect.stringContaining("checksum"),
     });
     expect((await c.status()).publication).toEqual([]);
+  });
+});
+
+describe("meeting_agenda", () => {
+  const agenda124 = {
+    "124": [
+      { objtype: "parent", id: 1008, name: "gen", description: "General Area" },
+      { objtype: "location", id: 2001, name: "Notre Dame", short: "ND" },
+      {
+        objtype: "session",
+        status: "sched",
+        group: { acronym: "httpbis", name: "HTTP" },
+        name: "HTTP",
+        start: "2025-11-03T14:30:00Z",
+        duration: "2:00:00",
+        location: "Place du Canada",
+        is_bof: false,
+        agenda:
+          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-httpbis-00",
+        presentations: [{ title: "Should be dropped" }],
+      },
+      {
+        objtype: "session",
+        status: "sched",
+        group: { acronym: "tls", name: "Transport Layer Security" },
+        name: "Transport Layer Security",
+        start: "2025-11-04T14:30:00Z",
+        duration: "2:00:00",
+        location: "Grand Salon",
+        is_bof: false,
+        agenda:
+          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-tls-00",
+      },
+      {
+        objtype: "session",
+        status: "sched",
+        group: { acronym: "ace", name: "ACE" },
+        name: "Authentication and Authorization for Constrained Environments",
+        start: "2025-11-03T17:00:00Z",
+        duration: "1:00:00",
+        location: "Notre Dame",
+        is_bof: false,
+        agenda:
+          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
+      },
+      {
+        objtype: "session",
+        status: "canceled",
+        group: { acronym: "icnrg", name: "ICNRG" },
+        name: "Information-Centric Networking",
+        start: "2025-11-03T14:30:00Z",
+        duration: "1:00:00",
+        location: "Van Horne",
+        is_bof: false,
+      },
+      {
+        objtype: "session",
+        status: "resched",
+        group: { acronym: "lsvr", name: "LSVR" },
+        name: "Link State Vector Routing",
+        start: "2025-11-03T17:00:00Z",
+        duration: "1:00:00",
+        location: "Agora",
+        is_bof: false,
+      },
+      {
+        objtype: "session",
+        status: "schedw",
+        group: { acronym: "ietf-trust", name: "IETF Trust" },
+        name: "IETF Trust Office Hours",
+        start: "2025-11-03T19:00:00Z",
+        duration: "1:00:00",
+        location: "St-Laurent",
+        is_bof: false,
+      },
+      {
+        objtype: "session",
+        group: { acronym: "ietf", name: "IETF" },
+        name: "Open Plenary",
+        start: "2025-11-05T22:00:00Z",
+        duration: "2:00:00",
+        location: "Grand Salon",
+        is_bof: false,
+      },
+      {
+        objtype: "session",
+        status: "sched",
+        group: { acronym: "plants", name: "PKI, Logs, And Tree Signatures" },
+        name: "PKI, Logs, And Tree Signatures",
+        start: "2025-11-04T22:00:00Z",
+        duration: "1:30:00",
+        location: "Place du Canada",
+        is_bof: true,
+        agenda:
+          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-plants-00",
+      },
+      {
+        // 19:30 America/New_York on 2025-11-03 (00:30 UTC on 2025-11-04)
+        objtype: "session",
+        status: "sched",
+        group: { acronym: "quic", name: "QUIC" },
+        name: "QUIC Evening Session",
+        start: "2025-11-04T00:30:00Z",
+        duration: "1:30:00",
+        location: "Laurier",
+        is_bof: false,
+      },
+      {
+        objtype: "session",
+        status: "sched",
+        group: { acronym: "dtn", name: "DTN" },
+        name: "Delay/Disruption Tolerant Networking",
+        start: "2025-11-06T19:30:00Z",
+        duration: "2:00:00",
+        location: "Agora",
+        is_bof: false,
+      },
+    ],
+  };
+  function mockMeeting(
+    meeting = "124",
+    payload: unknown = agenda124,
+    timeZone = "America/New_York",
+  ) {
+    const dt = fetchMock.get("https://datatracker.ietf.org");
+    dt.intercept({ path: `/meeting/${meeting}/agenda.json` }).reply(
+      200,
+      JSON.stringify(payload),
+    );
+    dt.intercept({
+      path: `/api/v1/meeting/meeting/?limit=100&number=${meeting}`,
+    }).reply(
+      200,
+      JSON.stringify({
+        meta: { next: null },
+        objects: [{ number: meeting, time_zone: timeZone }],
+      }),
+    );
+  }
+  it("filters by case-insensitive groups, reports notFound, maps venue-local date across UTC midnight, and drops canceled/non-session rows", async () => {
+    mockMeeting();
+    const byGroup = (await invoke(definitions(env), "meeting_agenda", {
+      meeting: "124",
+      groups: ["HTTPBIS", "tls", "missingwg"],
+    })) as any;
+    expect(byGroup.meeting).toBe("124");
+    expect(byGroup.timeZone).toBe("America/New_York");
+    expect(byGroup.notFound).toEqual(["missingwg"]);
+    expect(byGroup.sessions.map((s: any) => s.group)).toEqual([
+      "httpbis",
+      "tls",
+    ]);
+    expect(Object.keys(byGroup.sessions[0]).sort()).toEqual([
+      "agenda",
+      "bof",
+      "duration",
+      "group",
+      "name",
+      "room",
+      "start",
+    ]);
+    expect(byGroup.sessions[0]).not.toHaveProperty("presentations");
+
+    // Second call hits shared cache (no additional upstream fetches mocked).
+    const onMonday = (await invoke(definitions(env), "meeting_agenda", {
+      meeting: "124",
+      date: "2025-11-03",
+    })) as any;
+    // Evening QUIC session (2025-11-04T00:30:00Z) falls on 2025-11-03 in America/New_York.
+    expect(onMonday.sessions.map((s: any) => s.group)).toEqual([
+      "httpbis",
+      "ace",
+      "ietf-trust",
+      "quic",
+    ]);
+    // Unfiltered live sessions exclude canceled, resched, parent, and location, while keeping schedw, no-status, and BoFs.
+    const all = (await invoke(definitions(env), "meeting_agenda", {
+      meeting: "124",
+    })) as any;
+    const groups = all.sessions.map((s: any) => s.group);
+    expect(groups).not.toContain("icnrg");
+    expect(groups).not.toContain("lsvr");
+    expect(groups).toContain("ietf-trust");
+    expect(groups).toContain("ietf");
+    expect(all.sessions.find((s: any) => s.group === "plants")).toMatchObject({
+      bof: true,
+      room: "Place du Canada",
+    });
+  });
+  it("validates meeting format and group count, and turns 404 into a clear UserError", async () => {
+    const defs = definitions(env);
+    await expect(
+      invoke(defs, "meeting_agenda", { meeting: "../x" }),
+    ).rejects.toThrow();
+    await expect(
+      invoke(defs, "meeting_agenda", { meeting: "127a" }),
+    ).rejects.toThrow();
+    await expect(
+      invoke(defs, "meeting_agenda", {
+        meeting: "124",
+        groups: Array.from({ length: 51 }, (_, i) => `wg${i}`),
+      }),
+    ).rejects.toThrow();
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({ path: "/meeting/9999/agenda.json" })
+      .reply(404, "Not Found");
+    await expect(
+      invoke(defs, "meeting_agenda", { meeting: "9999" }),
+    ).rejects.toThrow(UserError);
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({ path: "/meeting/9998/agenda.json" })
+      .reply(404, "Not Found");
+    await expect(
+      invoke(defs, "meeting_agenda", { meeting: "9998" }),
+    ).rejects.toThrow(/no published agenda for IETF 9998/i);
+  });
+  it("caps output at 100 sessions with truncated metadata and reuses one upstream fetch across calls", async () => {
+    const synthetic = {
+      "127": Array.from({ length: 250 }, (_, i) => ({
+        objtype: "session",
+        status: "sched",
+        group: { acronym: `wg${i}`, name: `WG ${i}` },
+        name: `Working Group ${i}`,
+        start: `2026-11-0${(i % 5) + 1}T10:00:00Z`,
+        duration: "1:00:00",
+        location: "Hall A",
+        is_bof: false,
+      })),
+    };
+    mockMeeting("127", synthetic, "UTC");
+    const capped = (await invoke(definitions(env), "meeting_agenda", {
+      meeting: "127",
+    })) as any;
+    expect(capped.sessions).toHaveLength(100);
+    expect(capped.truncated).toBe(true);
+    expect(capped.reason).toContain("100");
+    // A 50-group call followed by a second call reuses the single cached agenda.json fetch.
+    const fifty = Array.from({ length: 50 }, (_, i) => `wg${i}`);
+    const first = (await invoke(definitions(env), "meeting_agenda", {
+      meeting: "127",
+      groups: fifty,
+    })) as any;
+    const second = (await invoke(definitions(env), "meeting_agenda", {
+      meeting: "127",
+      groups: ["wg0", "wg1"],
+    })) as any;
+    expect(first.sessions).toHaveLength(50);
+    expect(second.sessions).toHaveLength(2);
+  });
+  it("runs meeting_agenda inside code mode execute", async () => {
+    mockMeeting();
+    const response = await rpc("tools/call", {
+      name: "execute",
+      arguments: {
+        code: 'async () => ietf.call("meeting_agenda", { meeting: "124", groups: ["ace"] })',
+      },
+    });
+    expect(response.body.result.isError).not.toBe(true);
+    const parsed = JSON.parse(response.body.result.content[0].text);
+    expect(parsed.sessions).toEqual([
+      {
+        group: "ace",
+        name: "Authentication and Authorization for Constrained Environments",
+        start: "2025-11-03T17:00:00Z",
+        duration: "1:00:00",
+        room: "Notre Dame",
+        bof: false,
+        agenda:
+          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
+      },
+    ]);
   });
 });

@@ -11,7 +11,7 @@ import {
 } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
-import { api, parsePage } from "./sources";
+import { api, DT, parsePage } from "./sources";
 import skillFiles from "./skills.json";
 import { embed } from "./embeddings";
 
@@ -88,6 +88,29 @@ export type Definition = {
 };
 
 const stripDraftRev = (draft: string) => draft.replace(/-\d{2}$/, "");
+function localDate(iso: string, timeZone: string): string | undefined {
+  const d = new Date(iso);
+  if (Number.isNaN(d.valueOf())) return undefined;
+  let fmt: Intl.DateTimeFormat;
+  try {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+  } catch {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone: "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    });
+  }
+  const parts = fmt.formatToParts(d);
+  const get = (t: string) => parts.find((p) => p.type === t)?.value;
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
 function renderDocument(
   d: { id: string; url: string; version?: string; text: string } & Record<
     string,
@@ -496,6 +519,117 @@ export function definitions(
             ...(a.since ? { meeting__date__gte: a.since } : {}),
           }),
         ),
+    },
+    meeting_agenda: {
+      description:
+        "Live sessions at one IETF meeting (or interim) from Datatracker, filtered by group acronyms and/or venue-local date. Times are UTC plus the venue timeZone.",
+      schema: z.object({
+        meeting: z.string().regex(/^(\d{1,4}|interim-\d{4}-[a-z0-9-]+-\d{2})$/),
+        groups: z
+          .array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/))
+          .max(50)
+          .optional(),
+        date: DateString.optional(),
+      }),
+      openWorld: true,
+      run: async (a) => {
+        const source = `${DT}/meeting/${a.meeting}/agenda.json`;
+        let agendaRes;
+        try {
+          agendaRes = await sharedFetch(env, source, "application/json", 300);
+        } catch (error) {
+          if (/\breturned 404\b/.test(String(error))) {
+            const label = /^\d+$/.test(a.meeting)
+              ? `IETF ${a.meeting}`
+              : a.meeting;
+            throw new UserError(`No published agenda for ${label}`);
+          }
+          throw error;
+        }
+        const metaRes = await sharedFetch(
+          env,
+          api("meeting/meeting", { number: a.meeting }),
+          "application/json",
+          86400,
+        );
+        const metaObj = parsePage(metaRes.body).rows[0] as
+          { time_zone?: string } | undefined;
+        const timeZone = metaObj?.time_zone || "UTC";
+        type AgendaRow = {
+          objtype?: string;
+          status?: string;
+          group?: { acronym?: string } | string;
+          name?: string;
+          start?: string;
+          duration?: string;
+          location?: string | null;
+          is_bof?: boolean;
+          bof?: boolean;
+          agenda?: string | null;
+        };
+        const raw = JSON.parse(agendaRes.body) as
+          AgendaRow[] | Record<string, AgendaRow[]>;
+        const rows: AgendaRow[] = Array.isArray(raw)
+          ? raw
+          : Array.isArray(raw?.[a.meeting])
+            ? raw[a.meeting]
+            : ((Object.values(raw ?? {}).find(Array.isArray) as
+                AgendaRow[] | undefined) ?? []);
+        const liveRows = rows.filter(
+          (r) =>
+            r.objtype === "session" &&
+            r.status !== "canceled" &&
+            r.status !== "resched",
+        );
+        const acronymOf = (r: AgendaRow) =>
+          (typeof r.group === "string"
+            ? r.group
+            : (r.group?.acronym ?? "")
+          ).toLowerCase();
+        const wanted: string[] | undefined = a.groups?.length
+          ? [...new Set<string>(a.groups.map((g: string) => g.toLowerCase()))]
+          : undefined;
+        const wantedSet = wanted ? new Set(wanted) : undefined;
+        const present = new Set(liveRows.map(acronymOf).filter(Boolean));
+        const notFound = wanted ? wanted.filter((g) => !present.has(g)) : [];
+        const matched = liveRows
+          .filter((r) => {
+            if (wantedSet && !wantedSet.has(acronymOf(r))) return false;
+            if (a.date && (!r.start || localDate(r.start, timeZone) !== a.date))
+              return false;
+            return true;
+          })
+          .map((r) => ({
+            group: acronymOf(r),
+            name: String(r.name ?? ""),
+            start: typeof r.start === "string" ? r.start : null,
+            duration: typeof r.duration === "string" ? r.duration : null,
+            room: typeof r.location === "string" ? r.location : null,
+            bof: Boolean(r.is_bof ?? r.bof),
+            agenda: typeof r.agenda === "string" ? r.agenda : null,
+          }))
+          .sort(
+            (x, y) =>
+              (x.start ?? "").localeCompare(y.start ?? "") ||
+              x.group.localeCompare(y.group),
+          );
+        const MAX_SESSIONS = 100;
+        const truncated = matched.length > MAX_SESSIONS;
+        return {
+          meeting: a.meeting,
+          timeZone,
+          sessions: truncated ? matched.slice(0, MAX_SESSIONS) : matched,
+          notFound,
+          fetchedAt: new Date(agendaRes.fetchedAt).toISOString(),
+          source,
+          ...(truncated
+            ? {
+                truncated: true,
+                reason: `Returned first ${MAX_SESSIONS} of ${matched.length} matching sessions; filter by groups or date to narrow results.`,
+              }
+            : {}),
+        };
+      },
     },
     get_group_info: {
       description:
