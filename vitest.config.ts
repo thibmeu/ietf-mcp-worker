@@ -6,7 +6,6 @@ export default defineConfig({
       wrangler: { configPath: "./wrangler.jsonc" },
       // Workers AI is remote-only; tests inject their own AI stub.
       remoteBindings: false,
-      miniflare: { bindings: { ADMIN_TOKEN: "test-operator-token" } },
     }),
   ],
   test: {

@@ -1,11 +1,19 @@
 import { z } from "zod";
-import { sections, windowText, grounding } from "./domain";
+import {
+  CorpusConfig,
+  DateString,
+  grounding,
+  hash,
+  Name,
+  sections,
+  UserError,
+  windowText,
+} from "./domain";
 import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
-import { api, DT, parsePage } from "./sources";
+import { api, parsePage } from "./sources";
 import skillFiles from "./skills.json";
 import { embed } from "./embeddings";
-import { hash } from "./domain";
 
 export const SUMMARY_MODEL = "@cf/zai-org/glm-4.7-flash";
 const SUMMARY_PROMPT = `You summarise a record from an IETF working group for a researcher.
@@ -15,19 +23,41 @@ message numbers like [3]. Do not infer consensus, support counts or decisions th
 not state; if the outcome is unclear, say so. Never invent names, dates or document references.`;
 
 type Refs = Record<string, { normative?: string[]; informative?: string[] }>;
-let rfcGraph: { at: number; refs: Refs } | undefined;
-const name = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/);
-const date = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}$/)
-  .refine((v) => !Number.isNaN(Date.parse(v)));
+type RfcGraph = {
+  at: number;
+  refs: Refs;
+  citedNormative: Map<string, number[]>;
+  citedInformative: Map<string, number[]>;
+};
+let rfcGraph: RfcGraph | undefined;
+function buildRfcGraph(refs: Refs): RfcGraph {
+  const citedNormative = new Map<string, number[]>();
+  const citedInformative = new Map<string, number[]>();
+  for (const [from, entry] of Object.entries(refs)) {
+    const num = Number(from);
+    for (const target of entry.normative ?? []) {
+      const list = citedNormative.get(target);
+      if (list) list.push(num);
+      else citedNormative.set(target, [num]);
+    }
+    for (const target of entry.informative ?? []) {
+      const list = citedInformative.get(target);
+      if (list) list.push(num);
+      else citedInformative.set(target, [num]);
+    }
+  }
+  for (const list of citedNormative.values()) list.sort((a, b) => a - b);
+  for (const list of citedInformative.values()) list.sort((a, b) => a - b);
+  return { at: Date.now(), refs, citedNormative, citedInformative };
+}
+
 const filters = z.object({
   replyTo: z.string().max(1000).optional(),
   thread: z.string().max(1000).optional(),
   kind: z.string().max(50).optional(),
   file: z.string().max(200).optional(),
-  since: date.optional(),
-  until: date.optional(),
+  since: DateString.optional(),
+  until: DateString.optional(),
   author: z.string().max(200).optional(),
   contains: z.string().max(500).optional(),
   state: z.string().max(100).optional(),
@@ -40,7 +70,7 @@ const filters = z.object({
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).max(100000).default(0),
 });
-const corpus = z.object({ corpus: name });
+const corpus = z.object({ corpus: Name });
 const selection = corpus.extend(filters.shape);
 const text = z.string().min(1).max(1000);
 const read = corpus.extend({
@@ -49,9 +79,11 @@ const read = corpus.extend({
   lines: z.number().int().min(1).max(500).default(200),
   section: z.string().max(80).optional(),
 });
-type Definition = {
+export type Definition = {
   description: string;
   schema: z.ZodType;
+  readOnly?: boolean;
+  openWorld?: boolean;
   run: (args: any) => Promise<unknown>;
 };
 
@@ -109,6 +141,22 @@ export function definitions(
         warning:
           "Semantic search is disabled; this result uses lexical ranking.",
       };
+    let personAliases: Set<string> | undefined;
+    if (a.person) {
+      const record = await stub(a.corpus).get(a.person);
+      const aliases = Array.isArray(record?.metadata?.aliases)
+        ? (record.metadata.aliases as string[])
+        : [];
+      personAliases = new Set(aliases);
+      if (!personAliases.size)
+        return {
+          items: [],
+          mode: "semantic",
+          exhaustive: false,
+          warning:
+            "Vector search is eventually consistent and ranks passages; a miss is not evidence of absence.",
+        };
+    }
     const [vector] = await embed(env, [a.query]);
     const matches = await env.VECTORS.query(vector, {
       namespace: a.corpus,
@@ -124,6 +172,10 @@ export function definitions(
       if (!d || d.hash !== match.metadata?.hash) continue;
       if (
         (a.kind && d.kind !== a.kind) ||
+        (a.file && d.id !== a.file) ||
+        (a.thread && d.thread !== a.thread) ||
+        (a.replyTo && d.replyTo !== a.replyTo) ||
+        (personAliases && !personAliases.has(d.author)) ||
         (a.author &&
           !d.author.toLowerCase().includes(a.author.toLowerCase())) ||
         (a.since && d.date < a.since) ||
@@ -189,12 +241,6 @@ export function definitions(
         "Exact count over published records matching filters; no model invocation.",
       schema: selection,
       run: async (a) => stub(a.corpus).count(a),
-    },
-    search_corpus: {
-      description:
-        "Rank published documents using lexical full-text search. An empty result does not establish absence.",
-      schema: selection.extend({ query: text }),
-      run: async (a) => stub(a.corpus).search(a.query, a),
     },
     list_files: {
       description:
@@ -341,12 +387,14 @@ export function definitions(
       description:
         "Current Datatracker document metadata, revision and state URIs; shared for five minutes.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
+      openWorld: true,
       run: async (a) => live(api("doc/document", { name: a.name })),
     },
     draft_authors: {
       description:
         "Datatracker authors for a draft, preserving person identifiers.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
+      openWorld: true,
       run: async (a) =>
         live(api("doc/documentauthor", { document__name: a.name })),
     },
@@ -354,6 +402,7 @@ export function definitions(
       description:
         "Live reviews and ballot records including reviewed revisions. Pagination and outages are explicit.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
+      openWorld: true,
       run: async (a) => ({
         document: await live(api("doc/document", { name: a.name })),
         reviews: await live(
@@ -367,7 +416,8 @@ export function definitions(
     meeting_schedule: {
       description:
         "Live sessions for a group; follow next pages for complete schedules.",
-      schema: z.object({ group: name, since: date.optional() }),
+      schema: z.object({ group: Name, since: DateString.optional() }),
+      openWorld: true,
       run: async (a) =>
         live(
           api("meeting/session", {
@@ -379,19 +429,22 @@ export function definitions(
     get_group_info: {
       description:
         "Current chartered group metadata from Datatracker, not evidence of discussion or consensus.",
-      schema: z.object({ group: name }),
+      schema: z.object({ group: Name }),
+      openWorld: true,
       run: async (a) => live(api("group/group", { acronym: a.group })),
     },
     list_milestones: {
       description:
         "Live group milestones; dates are targets, not completed work.",
-      schema: z.object({ group: name }),
+      schema: z.object({ group: Name }),
+      openWorld: true,
       run: async (a) =>
         live(api("group/milestone", { group__acronym: a.group })),
     },
     group_timeline: {
       description: "Recorded Datatracker group lifecycle events.",
-      schema: z.object({ group: name }),
+      schema: z.object({ group: Name }),
+      openWorld: true,
       run: async (a) =>
         live(api("group/groupevent", { group__acronym: a.group })),
     },
@@ -408,12 +461,13 @@ export function definitions(
       description:
         "RFC Editor metadata (status, updates, obsoletes) plus the full reference graph from rfc.fyi: this RFC's normative and informative references and every RFC citing it. Does not return RFC text.",
       schema: z.object({ rfc: z.number().int().positive().max(99999) }),
+      openWorld: true,
       run: async (a) => {
         const r = await sharedFetch(
           env,
           `https://www.rfc-editor.org/rfc/rfc${a.rfc}.json`,
         );
-        // The graph is 1.8 MB; keep the parsed copy per isolate for an hour.
+        // The graph is 1.8 MB; keep the parsed copy and reverse index per isolate for an hour.
         if (!rfcGraph || Date.now() - rfcGraph.at > 3600_000) {
           const g = await sharedFetch(
             env,
@@ -421,18 +475,12 @@ export function definitions(
             "application/json",
             86400,
           );
-          rfcGraph = { at: Date.now(), refs: JSON.parse(g.body) };
+          rfcGraph = buildRfcGraph(JSON.parse(g.body));
         }
         const key = String(a.rfc);
         const own = rfcGraph.refs[key] ?? {};
-        const citedBy = {
-          normative: [] as number[],
-          informative: [] as number[],
-        };
-        for (const [from, refs] of Object.entries(rfcGraph.refs)) {
-          if (refs.normative?.includes(key)) citedBy.normative.push(+from);
-          if (refs.informative?.includes(key)) citedBy.informative.push(+from);
-        }
+        const citedNormative = rfcGraph.citedNormative.get(key) ?? [];
+        const citedInformative = rfcGraph.citedInformative.get(key) ?? [];
         const numbers = (x?: string[]) =>
           (x ?? []).map(Number).sort((p, q) => p - q);
         return {
@@ -442,9 +490,9 @@ export function definitions(
             informative: numbers(own.informative),
           },
           citedBy: {
-            normative: citedBy.normative.sort((p, q) => p - q),
-            informative: citedBy.informative.sort((p, q) => p - q),
-            count: citedBy.normative.length + citedBy.informative.length,
+            normative: citedNormative,
+            informative: citedInformative,
+            count: citedNormative.length + citedInformative.length,
           },
           graphSource: "https://rfc.fyi/var/refs.json",
           fetchedAt: r.fetchedAt,
@@ -459,19 +507,30 @@ export function definitions(
     },
     get_rfc_section: {
       description:
-        "Verbatim published RFC section or outline from the gathered RFC corpus.",
+        "Verbatim published RFC section or outline from the gathered RFC corpus, with obsoleted/updated status guards when present.",
       schema: z.object({
         rfc: z.number().int().positive().max(99999),
         section: z.string().default("outline"),
         lines: z.number().int().min(1).max(500).default(200),
       }),
-      run: async (a) =>
-        readDocument({
+      run: async (a) => {
+        const id = `rfcs/rfc${a.rfc}`;
+        const doc = await stub("rfcs").get(id);
+        const body = await readDocument({
           ...a,
           corpus: "rfcs",
-          id: `rfcs/rfc${a.rfc}`,
+          id,
           start: 1,
-        }),
+        });
+        const meta = doc?.metadata as
+          { obsoleted_by?: string[]; updated_by?: string[] } | undefined;
+        const statusNotes: string[] = [];
+        if (meta?.obsoleted_by?.length)
+          statusNotes.push(`Obsoleted by: ${meta.obsoleted_by.join(", ")}`);
+        if (meta?.updated_by?.length)
+          statusNotes.push(`Updated by: ${meta.updated_by.join(", ")}`);
+        return statusNotes.length ? { ...body, statusNotes } : body;
+      },
     },
     read_ietf_interpretation_norms: {
       description:
@@ -487,14 +546,31 @@ export function definitions(
     },
     read_skill: {
       description:
-        "Read a bundled IETF skill or reference by path. Lists paths if omitted.",
-      schema: z.object({ path: z.string().max(300).optional() }),
-      run: async (a) =>
-        a.path
-          ? ((skillFiles as Record<string, string>)[a.path] ?? {
-              error: "Unknown skill path",
-            })
-          : Object.keys(skillFiles),
+        "Read a bundled IETF skill or reference by path (supports start/lines pagination for large files). Lists paths if omitted.",
+      schema: z.object({
+        path: z.string().max(300).optional(),
+        start: z.number().int().min(1).optional(),
+        lines: z.number().int().min(1).max(500).optional(),
+      }),
+      run: async (a) => {
+        if (!a.path) return Object.keys(skillFiles).sort();
+        const content = Object.hasOwn(skillFiles, a.path)
+          ? (skillFiles as Record<string, string>)[a.path]
+          : undefined;
+        if (content === undefined) throw new UserError("Unknown skill path");
+        if (a.start !== undefined || a.lines !== undefined)
+          return {
+            path: a.path,
+            ...windowText(content, a.start ?? 1, a.lines ?? 250),
+          };
+        if (content.length > 24000)
+          return {
+            path: a.path,
+            ...windowText(content, 1, 250),
+            note: "Large skill/reference file; pass start and lines to read subsequent pages.",
+          };
+        return content;
+      },
     },
     gather_status: {
       description:
@@ -518,12 +594,20 @@ export function definitions(
   };
   defs.search_rfc_text = {
     description:
-      "Search what RFCs say, semantically when AI is configured. Does not establish absence.",
+      "Search what RFCs say, semantically when AI is configured. Optionally scope to one RFC number. Does not establish absence.",
     schema: z.object({
       query: text,
+      rfc: z.number().int().positive().max(99999).optional(),
       limit: z.number().int().min(1).max(30).default(10),
     }),
-    run: (a) => semantic({ ...a, corpus: "rfcs", offset: 0 }),
+    run: (a) =>
+      semantic({
+        query: a.query,
+        limit: a.limit,
+        corpus: "rfcs",
+        file: a.rfc ? `rfcs/rfc${a.rfc}` : undefined,
+        offset: 0,
+      }),
   };
   defs.find_related = {
     description:
@@ -542,7 +626,7 @@ export function definitions(
     description:
       "Search up to ten named corpora and retain per-corpus failures and ranking modes.",
     schema: z.object({
-      corpora: z.array(name).min(1).max(10),
+      corpora: z.array(Name).min(1).max(10),
       query: text,
       limit: z.number().int().min(1).max(20).default(5),
     }),
@@ -666,8 +750,9 @@ export function definitions(
   defs.summarize = {
     description: `Machine-generated summary (${SUMMARY_MODEL}) of one record and everything threaded under it: a mail thread, or an issue/PR with its comments. Shared and cached per content. Cite the numbered sources, not the summary; it never establishes consensus.`,
     schema: corpus.extend({ id: text }),
+    openWorld: true,
     run: async (a) => {
-      if (!env.AI) throw new Error("Summaries need the Workers AI binding");
+      if (!env.AI) throw new UserError("Summaries need the Workers AI binding");
       const c = stub(a.corpus);
       const root = await c.get(a.id);
       const thread = root?.thread || a.id;
@@ -675,7 +760,7 @@ export function definitions(
       const records = [...(root ? [root] : []), ...page.items]
         .filter((d, i, all) => all.findIndex((x) => x.id === d.id) === i)
         .sort((x, y) => x.date.localeCompare(y.date));
-      if (!records.length) throw new Error("Record not found");
+      if (!records.length) throw new UserError("Record not found");
       let transcript = "";
       const sources = [];
       for (const [i, d] of records.entries()) {
@@ -698,8 +783,12 @@ export function definitions(
           partial: sources.length < records.length,
         };
       const daily = Number(env.DAILY_SUMMARIES ?? "200");
-      if (!(await registry.reserveExecution(daily, "summary")))
-        throw new Error("Daily shared summary budget reached");
+      if (
+        !Number.isSafeInteger(daily) ||
+        daily < 1 ||
+        !(await registry.reserveExecution(daily, "summary"))
+      )
+        throw new UserError("Daily shared summary budget reached");
       const output = (await env.AI.run(
         SUMMARY_MODEL as keyof AiModels,
         {
@@ -718,7 +807,7 @@ export function definitions(
         output.choices?.[0]?.message?.content ??
         ""
       ).trim();
-      if (!summary) throw new Error("Model returned no summary");
+      if (!summary) throw new UserError("Model returned no summary");
       await c.saveSummary(key, SUMMARY_MODEL, summary);
       return {
         summary,
@@ -733,30 +822,17 @@ export function definitions(
   defs.start_gather = {
     description: operator
       ? "Operator shared gather. Duplicate requests join the active job."
-      : "Gather a corpus that is missing or more than a day old, e.g. {name:'httpbis'} for a working group. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups start from a prebuilt snapshot within minutes; the full gather replaces it later. Poll gather_status.",
-    schema: z.object({
-      name,
-      ...(operator
-        ? { refreshHours: z.number().int().min(1).max(8760).optional() }
-        : {}),
-      group: name.optional(),
-      lists: z.array(name).max(20).optional(),
-      drafts: z
-        .array(z.string().regex(/^draft-[a-z0-9-]+$/))
-        .max(100)
-        .optional(),
-      repos: z
-        .array(z.string().regex(/^[\w.-]+\/[\w.-]+$/))
-        .max(20)
-        .optional(),
-      rfcs: z.array(z.number().int().positive()).max(1000).optional(),
-      since: date.optional(),
-    }),
+      : "Gather a chartered IETF/IRTF group corpus that is missing or more than a day old, e.g. {name:'httpbis'}. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups bootstrap from verified prebuilt snapshots within minutes. Poll gather_status.",
+    schema: operator
+      ? CorpusConfig
+      : z.object({ name: Name, since: DateString.optional() }),
+    readOnly: false,
+    openWorld: true,
     run: async (a) => {
       const target = stub(a.name);
       if (!operator) {
         if (["rfcs", "groups"].includes(a.name))
-          throw new Error(
+          throw new UserError(
             "The RFC series and groups mirrors are operator-managed",
           );
         const status = await target.status();
@@ -771,10 +847,28 @@ export function definitions(
           return { reused: true, ...status };
         // Public callers cannot rewrite a corpus the operator configured.
         const known = (await registry.list()).find((c) => c.name === a.name);
-        if (known) a = known.config;
+        if (known) {
+          a = known.config;
+        } else {
+          // Verify the requested acronym is a real IETF/IRTF group before allocating storage.
+          const check = await live(api("group/group", { acronym: a.name }));
+          if (!check.items.length)
+            throw new UserError(
+              `Unknown IETF/IRTF group "${a.name}". Custom corpora require operator authorization.`,
+            );
+          a = {
+            name: a.name,
+            group: a.name,
+            ...(a.since ? { since: a.since } : {}),
+          };
+        }
         const daily = Number(env.DAILY_GATHERS ?? "20");
-        if (!(await registry.reserveExecution(daily, "gather")))
-          throw new Error(
+        if (
+          !Number.isSafeInteger(daily) ||
+          daily < 1 ||
+          !(await registry.reserveExecution(daily, "gather"))
+        )
+          throw new UserError(
             "Daily shared gather budget reached; existing corpora remain readable.",
           );
       }
@@ -788,6 +882,7 @@ export function definitions(
     defs.stop_gather = {
       description: "Cancel a shared gather; preserve the published snapshot.",
       schema: corpus,
+      readOnly: false,
       run: async (a) => stub(a.corpus).stop(),
     };
   }

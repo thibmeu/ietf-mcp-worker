@@ -183,12 +183,27 @@ describe("shared storage and publication", () => {
     expect((await c.status()).job?.state).toBe("cancelled");
     expect((await c.status()).publication).toEqual([]);
   });
-  it("enforces an atomic global execution budget across simultaneous clients", async () => {
+  it("enforces an atomic global execution budget across simultaneous clients and blocks zero budgets", async () => {
     const registry = corpusClient(env, "_registry");
+    expect(await registry.reserveExecution(0, "zero")).toBe(false);
     const accepted = await Promise.all(
       Array.from({ length: 20 }, () => registry.reserveExecution(3)),
     );
     expect(accepted.filter(Boolean)).toHaveLength(3);
+  });
+  it("fails an initial gather that produces no documents", async () => {
+    fetchMock
+      .get("https://www.rfc-editor.org")
+      .intercept({ path: "/rfc/rfc99998.json" })
+      .reply(404, "Not found");
+    const c = corpusClient(env, "empty-first");
+    await c.start({ name: "empty-first", rfcs: [99998] });
+    for (let i = 0; i < 3; i++) await alarm("empty-first");
+    expect((await c.status()).job).toMatchObject({
+      state: "failed",
+      error: expect.stringContaining("no documents"),
+    });
+    expect((await c.status()).publication).toEqual([]);
   });
 });
 
@@ -207,13 +222,20 @@ async function rpc(method: string, params: unknown, runtime = env) {
   return { status: response.status, body: (await response.json()) as any };
 }
 describe("public MCP", () => {
-  it("advertises code mode and bundled resources without operator mutations", async () => {
+  it("advertises code mode, direct norms/skills with annotations, and bundled resources without operator mutations", async () => {
     const response = await rpc("tools/list", {});
     expect(response.status).toBe(200);
     expect(response.body.result.tools.map((t: any) => t.name)).toEqual([
       "search",
       "execute",
+      "read_ietf_interpretation_norms",
+      "read_ietf_participation_norms",
+      "read_skill",
     ]);
+    const searchTool = response.body.result.tools.find(
+      (t: any) => t.name === "search",
+    );
+    expect(searchTool.annotations?.readOnlyHint).toBe(true);
     expect(definitions(env)).toHaveProperty("start_gather");
     expect(definitions(env)).not.toHaveProperty("stop_gather");
     const resources = await rpc("resources/list", {});
@@ -222,12 +244,24 @@ describe("public MCP", () => {
         r.uri.includes("ietf-reviewing/SKILL.md"),
       ),
     ).toBe(true);
+    const largeSkill = await rpc("tools/call", {
+      name: "read_skill",
+      arguments: { path: "ietf-http/SKILL.md", start: 1, lines: 20 },
+    });
+    expect(largeSkill.body.result.isError).not.toBe(true);
+    expect(JSON.parse(largeSkill.body.result.content[0].text)).toMatchObject({
+      path: "ietf-http/SKILL.md",
+      start: 1,
+      end: 20,
+      partial: true,
+    });
   });
-  it("exposes direct tools when the paid Worker Loader is unavailable", async () => {
+  it("exposes direct tools without code-mode search when Worker Loader is unavailable", async () => {
     const response = await rpc("tools/list", {}, { ...env, LOADER: undefined });
     const names = response.body.result.tools.map((t: any) => t.name);
     expect(names).toContain("search_corpus");
     expect(names).not.toContain("execute");
+    expect(names).not.toContain("search");
     expect(names).toContain("start_gather");
     expect(names).not.toContain("stop_gather");
   });
@@ -248,7 +282,35 @@ describe("public MCP", () => {
     });
     expect(network.body.result.isError).toBe(true);
   });
-  it("rejects unauthenticated mutation, cross-origin requests and oversized bodies", async () => {
+  it("handles CORS for MCP clients while rejecting unauthenticated/cross-origin admin mutations and oversized bodies", async () => {
+    const preflight = await worker.fetch(
+      new Request("https://test/mcp", {
+        method: "OPTIONS",
+        headers: { origin: "https://claude.ai" },
+      }),
+      env,
+    );
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+    const crossMcp = await worker.fetch(
+      new Request("https://test/mcp", {
+        method: "POST",
+        headers: {
+          origin: "https://chatgpt.com",
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {},
+        }),
+      }),
+      env,
+    );
+    expect(crossMcp.status).toBe(200);
+    expect(crossMcp.headers.get("access-control-allow-origin")).toBe("*");
     expect(
       (
         await worker.fetch(
@@ -263,8 +325,10 @@ describe("public MCP", () => {
     expect(
       (
         await worker.fetch(
-          new Request("https://test/mcp", {
+          new Request("https://test/admin/gather", {
+            method: "POST",
             headers: { origin: "https://attacker.example" },
+            body: "{}",
           }),
           env,
         )
@@ -282,43 +346,115 @@ describe("public MCP", () => {
       ).status,
     ).toBe(413);
   });
+  it("authorizes operator routes via native ctx.access.getIdentity() and fails closed", async () => {
+    const accessEnv: Env = {
+      ...env,
+      CF_ACCESS_AUD: "expected-aud",
+      OPERATOR_EMAIL: "owner@example.com",
+    };
+    const makeCtx = (
+      aud: string,
+      identity: Record<string, unknown> | undefined,
+    ) =>
+      ({
+        access: { aud, getIdentity: async () => identity },
+      }) as unknown as ExecutionContext;
+    const postStop = (ctx?: ExecutionContext) =>
+      worker.fetch(
+        new Request("https://test/admin/stop", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ corpus: "none" }),
+        }),
+        accessEnv,
+        ctx,
+      );
+    expect(
+      (await postStop(makeCtx("expected-aud", { email: "owner@example.com" })))
+        .status,
+    ).toBe(200);
+    expect(
+      (await postStop(makeCtx("expected-aud", { service_token_status: true })))
+        .status,
+    ).toBe(200);
+    expect(
+      (await postStop(makeCtx("expected-aud", { email: "other@example.com" })))
+        .status,
+    ).toBe(401);
+    expect(
+      (await postStop(makeCtx("wrong-aud", { email: "owner@example.com" })))
+        .status,
+    ).toBe(401);
+    expect((await postStop(makeCtx("expected-aud", undefined))).status).toBe(
+      401,
+    );
+    expect((await postStop(undefined)).status).toBe(401);
+  });
 });
 
 const alarm = (name: string) =>
   runDurableObjectAlarm(env.CORPUS.get(env.CORPUS.idFromName(name)));
 
 describe("public gathering and derived records", () => {
-  it("lets anyone gather a missing corpus, reuses a fresh one, and enforces the daily budget", async () => {
-    const remote = fetchMock.get("https://www.rfc-editor.org");
-    remote
-      .intercept({ path: "/rfc/rfc9111.json" })
-      .reply(200, JSON.stringify({ title: "HTTP Caching" }));
-    remote.intercept({ path: "/rfc/rfc9111.txt" }).reply(200, "1. Intro\nx");
+  it("lets anyone gather a verified IETF group, reuses a fresh one, rejects unknown groups, and enforces the daily budget", async () => {
+    const dt = fetchMock.get("https://datatracker.ietf.org");
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=boguswg&limit=100",
+    }).reply(200, JSON.stringify({ objects: [] }));
+    await expect(
+      invoke(definitions(env), "start_gather", { name: "boguswg" }),
+    ).rejects.toThrow("Unknown IETF/IRTF group");
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=pubwg&limit=100",
+    }).reply(
+      200,
+      JSON.stringify({ objects: [{ acronym: "pubwg", name: "Public WG" }] }),
+    );
+    const store = fetchMock.get("https://seed-store.mnot.net");
+    const seedBytes = await gzip(
+      tar([["files/drafts/draft-ietf-pubwg-00.txt", "Draft text"]]),
+    );
+    store
+      .intercept({ path: "/v11/index.json" })
+      .reply(
+        200,
+        JSON.stringify({ schema_version: 11, corpora: [{ name: "pubwg" }] }),
+      );
+    store.intercept({ path: "/v11/pubwg/manifest.json" }).reply(
+      200,
+      JSON.stringify({
+        version: "1",
+        bundle: "pubwg/pubwg-1.tar.gz",
+        bundle_sha256: await sha256(seedBytes),
+      }),
+    );
+    store
+      .intercept({ path: "/v11/pubwg/pubwg-1.tar.gz" })
+      .reply(200, seedBytes);
     const limited = { ...env, DAILY_GATHERS: "1" };
     const job = (await invoke(definitions(limited), "start_gather", {
-      name: "public-rfc",
-      rfcs: [9111],
+      name: "pubwg",
     })) as { state: string };
     expect(job.state).toBe("running");
-    for (let i = 0; i < 4; i++) await alarm("public-rfc");
+    for (let i = 0; i < 3; i++) await alarm("pubwg");
     expect(
-      await invoke(definitions(limited), "start_gather", {
-        name: "public-rfc",
-        rfcs: [9111],
-      }),
+      await invoke(definitions(limited), "start_gather", { name: "pubwg" }),
     ).toMatchObject({ reused: true });
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=otherwg&limit=100",
+    }).reply(
+      200,
+      JSON.stringify({ objects: [{ acronym: "otherwg", name: "Other WG" }] }),
+    );
     await expect(
-      invoke(definitions(limited), "start_gather", {
-        name: "other-rfc",
-        rfcs: [1],
-      }),
+      invoke(definitions(limited), "start_gather", { name: "otherwg" }),
     ).rejects.toThrow("budget");
     await expect(
       invoke(definitions(env), "start_gather", { name: "rfcs" }),
     ).rejects.toThrow("operator");
     expect(
       (await corpusClient(env, "_registry").list()).map((c) => c.name),
-    ).toContain("public-rfc");
+    ).toContain("pubwg");
   });
   it("searches with linear-time regex and reports what was scanned", async () => {
     await gather();
@@ -478,20 +614,18 @@ describe("seed snapshots", () => {
         ],
       ]),
     );
-  it("publishes a verified seed first, then starts the full gather", async () => {
+  it("publishes a verified seed cleanly without starting an immediate cold gather", async () => {
     await seedStore("seedwg", await bundle());
     const c = corpusClient(env, "seedwg");
     expect(await c.start({ name: "seedwg" })).toMatchObject({ seed: true });
     await alarm("seedwg"); // import pass
-    await alarm("seedwg"); // publish, then queue the full gather
+    await alarm("seedwg"); // publish
     expect((await c.count({ kind: "threads" })).count).toBe(2);
     expect((await c.count({ kind: "topics" })).count).toBe(1);
     expect((await c.get("drafts/draft-ietf-x-00"))?.text).toBe("Draft text");
     const status = await c.status();
     expect(status.publication).toHaveLength(1);
-    expect(status.job).toMatchObject({ state: "running" });
-    expect(status.job?.seed).toBeUndefined();
-    await c.stop();
+    expect(status.job).toMatchObject({ state: "done", seed: true });
   });
   it("rejects a bundle whose checksum does not match the manifest", async () => {
     await seedStore("badseed", await bundle(), "0".repeat(64));

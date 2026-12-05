@@ -63,7 +63,10 @@ export class SharedFetch extends DurableObject<Env> {
       key TEXT PRIMARY KEY, body TEXT, type TEXT, fetchedAt INTEGER, status INTEGER,
       etag TEXT, modified TEXT, expires INTEGER)`);
     ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS embeddings (hash TEXT PRIMARY KEY, vector TEXT)",
+      "CREATE INDEX IF NOT EXISTS cache_expires ON cache(expires)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS embeddings (hash TEXT PRIMARY KEY, vector BLOB)",
     );
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS cache_parts (key TEXT, part INTEGER, body TEXT, PRIMARY KEY(key,part))",
@@ -138,13 +141,17 @@ export class SharedFetch extends DurableObject<Env> {
     for (let i = 0; i < texts.length; i++) {
       const key = keys[i];
       const row = this.ctx.storage.sql
-        .exec<{ vector: string }>(
+        .exec<{ vector: ArrayBuffer | string }>(
           "SELECT vector FROM embeddings WHERE hash=?",
           key,
         )
         .toArray()[0];
       if (row) {
-        promises.push(Promise.resolve(JSON.parse(row.vector)));
+        const vector =
+          typeof row.vector === "string"
+            ? (JSON.parse(row.vector) as number[])
+            : Array.from(new Float32Array(row.vector));
+        promises.push(Promise.resolve(vector));
         continue;
       }
       const pending = this.embeddingInflight.get(key);
@@ -178,7 +185,7 @@ export class SharedFetch extends DurableObject<Env> {
           this.ctx.storage.sql.exec(
             "INSERT OR REPLACE INTO embeddings VALUES (?,?)",
             missing[i].key,
-            JSON.stringify(values),
+            new Float32Array(values).buffer,
           );
           missing[i].resolve(values);
         }
@@ -253,27 +260,56 @@ export class SharedFetch extends DurableObject<Env> {
             redirect: "manual",
           });
           if (![301, 302, 303, 307, 308].includes(response.status)) break;
-          const next = publicUrl(
-            new URL(response.headers.get("location") ?? "", current).href,
-          );
+          const location = response.headers.get("location");
+          await response.body?.cancel();
+          if (!location)
+            throw new Failure({
+              message: `Upstream ${current.hostname} returned redirect without location`,
+            });
+          const next = publicUrl(new URL(location, current).href);
           if (next.origin !== current.origin) delete headers.Authorization;
           current = next;
         }
         if (!response) throw new Error("No upstream response");
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          await response.body?.cancel();
+          throw new Failure({ message: "Too many upstream redirects" });
+        }
         if (response.status === 304 && cached) {
+          await response.body?.cancel();
+          const now = Date.now();
+          const etag = response.headers.get("etag") ?? cached.etag;
+          const modified =
+            response.headers.get("last-modified") ?? cached.modified;
           this.ctx.storage.sql.exec(
-            "UPDATE cache SET fetchedAt=?, expires=? WHERE key=?",
-            Date.now(),
-            Date.now() + ttl * 1000,
+            "UPDATE cache SET fetchedAt=?, expires=?, etag=?, modified=? WHERE key=?",
+            now,
+            now + ttl * 1000,
+            etag,
+            modified,
             key,
           );
-          return { ...cached, fetchedAt: Date.now() };
+          return { ...cached, fetchedAt: now };
         }
-        if (response.status === 429 || response.headers.has("retry-after")) {
-          const value = response.headers.get("retry-after") ?? "60";
-          const seconds = /^\d+$/.test(value)
-            ? Number(value)
-            : Math.max(1, (Date.parse(value) - Date.now()) / 1000);
+        const githubRateLimited =
+          response.status === 403 &&
+          response.headers.get("x-ratelimit-remaining") === "0";
+        if (
+          !response.ok &&
+          (response.status === 429 ||
+            githubRateLimited ||
+            response.headers.has("retry-after"))
+        ) {
+          let seconds = 60;
+          const retryAfter = response.headers.get("retry-after");
+          const reset = response.headers.get("x-ratelimit-reset");
+          if (retryAfter) {
+            seconds = /^\d+$/.test(retryAfter)
+              ? Number(retryAfter)
+              : Math.max(1, (Date.parse(retryAfter) - Date.now()) / 1000);
+          } else if (githubRateLimited && reset && /^\d+$/.test(reset)) {
+            seconds = Math.max(1, Number(reset) - Date.now() / 1000);
+          }
           this.ctx.storage.sql.exec("DELETE FROM backoff");
           this.ctx.storage.sql.exec(
             "INSERT INTO backoff VALUES (?)",
@@ -281,37 +317,41 @@ export class SharedFetch extends DurableObject<Env> {
               Math.min(86400, Number.isFinite(seconds) ? seconds : 60) * 1000,
           );
         }
-        if (!response.ok)
+        if (!response.ok) {
+          await response.body?.cancel();
           throw new Failure({
             message: `Upstream ${url.hostname} returned ${response.status}`,
             retryable:
               response.status >= 500 && !response.headers.has("retry-after"),
           });
+        }
         // Bound decoded bodies too: compressed Content-Length is not a memory limit.
-        const reader = response.body!.getReader();
-        const decoder = new TextDecoder();
         let body = "",
           bytes = 0;
         const binary = (response.headers.get("content-type") ?? "").includes(
           "pdf",
         );
-        const parts: Uint8Array[] = [];
-        try {
-          while (true) {
-            const item = await reader.read();
-            if (item.done) break;
-            bytes += item.value.byteLength;
-            if (bytes > 8 * 1024 * 1024)
-              throw new Error(
-                "Source exceeds 8 MiB; narrow the page or date window",
-              );
-            if (binary) parts.push(item.value);
-            else body += decoder.decode(item.value, { stream: true });
+        if (response.body) {
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          const parts: Uint8Array[] = [];
+          try {
+            while (true) {
+              const item = await reader.read();
+              if (item.done) break;
+              bytes += item.value.byteLength;
+              if (bytes > 8 * 1024 * 1024)
+                throw new Error(
+                  "Source exceeds 8 MiB; narrow the page or date window",
+                );
+              if (binary) parts.push(item.value);
+              else body += decoder.decode(item.value, { stream: true });
+            }
+            body += decoder.decode();
+            if (binary) body = Buffer.concat(parts).toString("base64");
+          } finally {
+            await reader.cancel();
           }
-          body += decoder.decode();
-          if (binary) body = Buffer.concat(parts).toString("base64");
-        } finally {
-          await reader.cancel();
         }
         const result = {
           body,
@@ -333,9 +373,11 @@ export class SharedFetch extends DurableObject<Env> {
           ? cause
           : new Failure({ message: String(cause) }),
     }).pipe(Effect.timeout("30 seconds"));
+    // Acquire origin slot per attempt so retry backoff never starves other requests.
     const pending = Effect.runPromise(
-      this.slots.withPermits(1)(
-        work.pipe(
+      this.slots
+        .withPermits(1)(work)
+        .pipe(
           Effect.retry({
             times: 2,
             schedule: Schedule.exponential("1 second"),
@@ -343,19 +385,73 @@ export class SharedFetch extends DurableObject<Env> {
               error instanceof Failure && error.retryable === true,
           }),
         ),
-      ),
     ).finally(() => this.inflight.delete(key));
     this.inflight.set(key, pending);
     return pending;
   }
 }
 
-export function sharedFetch(
+function edgeCacheKey(url: string, accept: string) {
+  const key = new URL("https://edge-cache.ietf-mcp.internal/fetch");
+  key.searchParams.set("u", url);
+  key.searchParams.set("a", accept);
+  return new Request(key.href, { method: "GET" });
+}
+
+export async function sharedFetch(
   env: Env,
   url: string,
-  accept?: string,
-  ttl?: number,
-) {
+  accept = "application/json",
+  ttl = 900,
+): Promise<CachedResponse> {
   const parsed = publicUrl(url);
-  return fetchClient(env, parsed.origin).get(parsed.href, accept, ttl);
+  const edge =
+    typeof caches !== "undefined"
+      ? (caches as unknown as { default?: Cache }).default
+      : undefined;
+  const cacheKey = edge && ttl > 0 ? edgeCacheKey(parsed.href, accept) : null;
+  if (edge && cacheKey) {
+    try {
+      const hit = await edge.match(cacheKey);
+      if (hit) {
+        return {
+          body: await hit.text(),
+          type: hit.headers.get("x-upstream-type") ?? "text/plain",
+          fetchedAt: Number(hit.headers.get("x-fetched-at") ?? Date.now()),
+          status: Number(hit.headers.get("x-upstream-status") ?? 200),
+        };
+      }
+    } catch {
+      // Fall through to durable shared cache on edge cache errors.
+    }
+  }
+  const result = await fetchClient(env, parsed.origin).get(
+    parsed.href,
+    accept,
+    ttl,
+  );
+  if (edge && cacheKey && result.status === 200) {
+    const remaining = Math.max(
+      1,
+      Math.floor(ttl - (Date.now() - result.fetchedAt) / 1000),
+    );
+    try {
+      await edge.put(
+        cacheKey,
+        new Response(result.body, {
+          status: 200,
+          headers: {
+            "Cache-Control": `public, max-age=${remaining}`,
+            "Content-Type": "text/plain; charset=utf-8",
+            "X-Upstream-Type": result.type,
+            "X-Fetched-At": String(result.fetchedAt),
+            "X-Upstream-Status": String(result.status),
+          },
+        }),
+      );
+    } catch {
+      // Edge caching is best-effort; DO SQLite holds the durable copy.
+    }
+  }
+  return result;
 }

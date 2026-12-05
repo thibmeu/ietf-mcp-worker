@@ -22,7 +22,8 @@ Validated on 2026-11-14 with Node 24 and Wrangler 4.162.0.
   deployment uses the explicit direct-tools preview configuration.
 
 Run the deployed smoke test with `IETF_MCP_URL` set to its `/mcp` endpoint and
-`IETF_MCP_TOKEN` set to the operator secret. Without a token it only checks reads
+`CF_ACCESS_JWT` (or `CF_ACCESS_CLIENT_ID` + `CF_ACCESS_CLIENT_SECRET`) for
+Cloudflare Access operator auth. Without Access credentials it only checks reads
 against the already published `http-caching` corpus. It detects whether code
 mode is available and reports that separately.
 

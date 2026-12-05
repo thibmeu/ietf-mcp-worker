@@ -24,13 +24,14 @@ snapshot until publication. Exact scans check that their count and page came
 from the same generation; clients must likewise inspect returned versions when
 combining multiple calls over time.
 
-Each upstream origin maps to one `SharedFetch` object. Its per-URL promises
-coalesce simultaneous misses; a two-permit Effect semaphore caps origin work.
-Requests use canonical URLs, allowlisted HTTPS origins, manual validated
-redirects, conditional validators, body limits, retry deadlines, and a shared
-upstream cooldown. Text bodies are split into SQLite cache rows to stay under
-the platform row-size limit. Expired cache bodies are removed after seven days
-when that origin is used again.
+Each upstream origin maps to one `SharedFetch` object behind Cloudflare's edge
+cache (`caches.default`). Hot public reads hit the local PoP cache without a
+Durable Object hop; misses coalesce in `SharedFetch`, where a two-permit Effect
+semaphore caps origin concurrency per attempt. Requests use canonical URLs,
+allowlisted HTTPS origins, manual validated redirects, conditional validators,
+body limits, retry deadlines, and a shared upstream cooldown (including GitHub
+`403` rate-limit resets). Text bodies are split into SQLite cache rows to stay
+under the platform row-size limit, and expired rows are indexed for cleanup.
 
 Mail uses anonymous TLS IMAP, read-only mailbox selection and bounded UID
 batches. MIME parsing retains sender, message ID, references and reply parent.
@@ -47,14 +48,14 @@ it does not make fresh semantic results immediately complete.
 
 ## Seeds and derived records
 
-A bare group gather with no published snapshot first checks the ietf-llm seed
-store (schema v11). The bundle is a gzipped tar of about 100 MB, so a pass
-streams it, skips entries already imported, and stops after 16 MB of text. The
-next alarm starts a fresh stream. The SHA-256 from the manifest is checked on
-the pass that reaches the end. A mismatch fails the job before publication. The
-seed's files map to the same record kinds as a cold gather. Thread files split
-into one record per message, but reply parents are not recoverable. Once the
-seed publishes, the full gather starts and replaces it.
+A bare group gather (or `groups` via `_groups`) with no published snapshot
+first checks the ietf-llm seed store (schema v11). The bundle is a gzipped tar
+of up to ~120 MB, so a pass streams it, skips entries already imported, and
+stops after 16 MB of text. The next alarm starts a fresh stream. The SHA-256
+from the manifest is checked on the pass that reaches the end. A mismatch fails
+the job before publication and removes staging rows. The seed's files map to
+the same record kinds as a cold gather. Once verified, the seeded snapshot
+publishes cleanly; subsequent refreshes run a full cold gather.
 
 After the sources are drained, a full gather runs two derived phases before
 publication. People: each mail address is looked up with Datatracker's

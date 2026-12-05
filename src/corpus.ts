@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { Effect, Schema, Semaphore } from "effect";
+import { Effect, Semaphore } from "effect";
 import {
   CorpusConfig,
   attempt,
@@ -74,7 +74,7 @@ export function where(filters: Filters, prefix = "") {
     bindings.push(filters.since);
   }
   if (filters.until) {
-    clauses.push(`${prefix}date<?`);
+    clauses.push(`${prefix}date<=?`);
     bindings.push(filters.until.slice(0, 10) + "T23:59:59.999Z");
   }
   if (filters.person) {
@@ -111,6 +111,15 @@ export class Corpus extends DurableObject<Env> {
       "CREATE INDEX IF NOT EXISTS by_url ON documents(version,url)",
     );
     ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS by_thread ON documents(version,thread)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS by_reply ON documents(version,replyTo)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS by_author ON documents(version,author)",
+    );
+    ctx.storage.sql.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(version UNINDEXED,id UNINDEXED,title,text)",
     );
     ctx.storage.sql.exec(
@@ -134,9 +143,13 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS unit_vectors (job TEXT, unit TEXT, title TEXT, date TEXT, vector BLOB, PRIMARY KEY(job,unit))",
     );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS identity_links (version TEXT, alias TEXT, personId TEXT, PRIMARY KEY(version,alias))",
+    );
   }
   /** Atomic shared daily budget per kind (execute, gather, summary). */
   reserveExecution(limit: number, kind = "execute") {
+    if (!Number.isSafeInteger(limit) || limit < 1) return false;
     const day = new Date().toISOString().slice(0, 10);
     const rows = this.ctx.storage.sql
       .exec<{ used: number }>(
@@ -179,7 +192,7 @@ export class Corpus extends DurableObject<Env> {
     );
   }
   async register(config: CorpusConfig) {
-    const value = Schema.decodeUnknownSync(CorpusConfig)(config);
+    const value = CorpusConfig.parse(config);
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO registry VALUES (?,?)",
       value.name,
@@ -194,13 +207,29 @@ export class Corpus extends DurableObject<Env> {
       .toArray()
       .map((r) => ({ name: r.name, config: JSON.parse(r.config) }));
   }
+  private cleanStaging(keep?: string) {
+    const active = keep ?? this.active() ?? "";
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM tasks");
+      this.ctx.storage.sql.exec(
+        "DELETE FROM documents WHERE version != ?",
+        active,
+      );
+      this.ctx.storage.sql.exec(
+        "DELETE FROM search WHERE version != ?",
+        active,
+      );
+      this.ctx.storage.sql.exec("DELETE FROM unit_vectors");
+      this.ctx.storage.sql.exec("DELETE FROM identity_links");
+    });
+  }
   async start(input: unknown) {
     return Effect.runPromise(
       this.writer.withPermits(1)(attempt(() => this.startJob(input))),
     );
   }
   private async startJob(input: unknown) {
-    let config = Schema.decodeUnknownSync(CorpusConfig)(input);
+    let config = CorpusConfig.parse(input);
     if (
       !config.group &&
       !config.lists?.length &&
@@ -219,8 +248,13 @@ export class Corpus extends DurableObject<Env> {
       !config.repos?.length &&
       !config.drafts?.length &&
       !config.rfcs?.length;
-    const seed =
-      bare && !this.active() ? await this.seedTask(config.name) : undefined;
+    const seedName =
+      !this.active() && (bare || config.name === "groups")
+        ? config.name === "groups"
+          ? "_groups"
+          : config.name
+        : undefined;
+    const seed = seedName ? await this.seedTask(seedName) : undefined;
     const job: Job = {
       id: crypto.randomUUID(),
       config,
@@ -231,17 +265,8 @@ export class Corpus extends DurableObject<Env> {
     };
     const tasks = seed ? [seed] : initialTasks(config);
     if (!tasks.length) throw new Error("No sources configured");
+    this.cleanStaging();
     this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec("DELETE FROM tasks");
-      this.ctx.storage.sql.exec(
-        "DELETE FROM documents WHERE version != ?",
-        this.active() ?? "",
-      );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM search WHERE version != ?",
-        this.active() ?? "",
-      );
-      this.ctx.storage.sql.exec("DELETE FROM unit_vectors");
       for (const task of tasks) this.enqueue(job.id, task);
     });
     await this.ctx.storage.put("job", job);
@@ -351,7 +376,7 @@ export class Corpus extends DurableObject<Env> {
       this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", taskId);
     }
     await this.ctx.storage.put("job", { ...job, completed: job.completed + 1 });
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
+    await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private insert(version: string, docs: (Document & { hash: string })[]) {
     for (const d of docs) {
@@ -421,7 +446,7 @@ export class Corpus extends DurableObject<Env> {
     });
     await this.ctx.storage.put("job", { ...job, phase });
     if (!tasks.length) return false;
-    await this.ctx.storage.setAlarm(Date.now() + 1000);
+    await this.ctx.storage.setAlarm(Date.now() + 50);
     return true;
   }
   private peopleTasks(version: string): Task[] {
@@ -463,25 +488,23 @@ export class Corpus extends DurableObject<Env> {
         version,
       )
       .toArray();
+    const byLower = new Map(
+      identities.map((i) => [i.alias.toLowerCase(), i.alias]),
+    );
     const links = this.ctx.storage.sql
-      .exec<{ metadata: string }>(
-        "SELECT metadata FROM documents WHERE version=? AND kind='identity-links'",
+      .exec<{ alias: string; personId: string }>(
+        "SELECT alias, personId FROM identity_links WHERE version=?",
         version,
       )
       .toArray()
-      .map(
-        (r) => JSON.parse(r.metadata) as { alias: string; personId: string },
-      );
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        "DELETE FROM search WHERE version=? AND id LIKE 'identity-links/%'",
-        version,
-      );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM documents WHERE version=? AND kind='identity-links'",
-        version,
-      );
-    });
+      .flatMap((r) => {
+        const matched = byLower.get(r.alias.toLowerCase());
+        return matched ? [{ alias: matched, personId: r.personId }] : [];
+      });
+    this.ctx.storage.sql.exec(
+      "DELETE FROM identity_links WHERE version=?",
+      version,
+    );
     if (identities.length)
       await this.writeDocs(
         version,
@@ -585,12 +608,15 @@ export class Corpus extends DurableObject<Env> {
   }
   async stop() {
     const job = await this.ctx.storage.get<Job>("job");
-    if (job?.state === "running")
+    if (job?.state === "running") {
       await this.ctx.storage.put("job", {
         ...job,
         state: "cancelled",
         finished: new Date().toISOString(),
       });
+      this.ensurePublication();
+      this.cleanStaging();
+    }
     await this.ctx.storage.deleteAlarm();
     return this.status();
   }
@@ -600,9 +626,9 @@ export class Corpus extends DurableObject<Env> {
     );
   }
   private async tick() {
-    const job = await this.ctx.storage.get<Job>("job");
-    if (!job || job.state !== "running") {
-      if (this.env.VECTORS && job) {
+    const initial = await this.ctx.storage.get<Job>("job");
+    if (!initial || initial.state !== "running") {
+      if (this.env.VECTORS && initial) {
         this.ensurePublication();
         const stale = this.ctx.storage.sql
           .exec<{ id: string; hash: string; size: number; corpus: string }>(
@@ -623,143 +649,188 @@ export class Corpus extends DurableObject<Env> {
             stale.id,
             stale.hash,
           );
-          await this.ctx.storage.setAlarm(Date.now() + 1000);
+          await this.ctx.storage.setAlarm(Date.now() + 250);
         }
       }
       return;
     }
-    const next = this.ctx.storage.sql
-      .exec<{ id: number; task: string }>(
-        "SELECT id,task FROM tasks WHERE job=? AND done=0 ORDER BY id LIMIT 1",
-        job.id,
-      )
-      .toArray()[0];
-    try {
-      if (!next) {
-        if (!job.seed && (await this.advancePhase(job))) return;
-        const staged = this.ctx.storage.sql
-          .exec<{ n: number }>(
-            "SELECT count(*) n FROM documents WHERE version=?",
+    let job: Job = initial;
+    const startedAt = Date.now();
+    for (let processed = 0; processed < 12; processed++) {
+      if (processed > 0 && Date.now() - startedAt > 3500) {
+        await this.ctx.storage.setAlarm(Date.now() + 50);
+        return;
+      }
+      const next: { id: number; task: string } | undefined =
+        this.ctx.storage.sql
+          .exec<{ id: number; task: string }>(
+            "SELECT id,task FROM tasks WHERE job=? AND done=0 ORDER BY id LIMIT 1",
             job.id,
           )
-          .one().n;
-        if (!staged && this.active())
-          throw new Error(
-            "Refresh produced no documents; kept the old snapshot",
-          );
+          .toArray()[0];
+      try {
+        if (!next) {
+          if (!job.seed && (await this.advancePhase(job))) return;
+          const staged = this.ctx.storage.sql
+            .exec<{ n: number }>(
+              "SELECT count(*) n FROM documents WHERE version=?",
+              job.id,
+            )
+            .one().n;
+          if (!staged)
+            throw new Error(
+              this.active()
+                ? "Refresh produced no documents; kept the old snapshot"
+                : "Gather produced no documents",
+            );
+          this.ctx.storage.transactionSync(() => {
+            this.ensurePublication();
+            this.ctx.storage.sql.exec("DELETE FROM publication");
+            this.ctx.storage.sql.exec(
+              "INSERT INTO publication VALUES (?,?)",
+              job!.id,
+              new Date().toISOString(),
+            );
+            this.ctx.storage.sql.exec(
+              "DELETE FROM search WHERE version != ?",
+              job!.id,
+            );
+            this.ctx.storage.sql.exec(
+              "DELETE FROM documents WHERE version != ?",
+              job!.id,
+            );
+            this.ctx.storage.sql.exec("DELETE FROM identity_links");
+          });
+          await this.ctx.storage.put("job", {
+            ...job,
+            state: "done",
+            finished: new Date().toISOString(),
+          });
+          if (this.env.VECTORS)
+            await this.ctx.storage.setAlarm(Date.now() + 250);
+          return;
+        }
+        const task: Task = JSON.parse(next.task);
+        if (task.type === "seed")
+          return await this.seedPass(job, next.id, task);
+        const result =
+          task.type === "mail"
+            ? await fetchMail(task, this.env)
+            : task.type === "topic-embed"
+              ? await this.embedUnits(job.id, task)
+              : await Effect.runPromise(
+                  processTask(task).pipe(
+                    Effect.provideService(Upstream, {
+                      get: (url, accept, ttl) =>
+                        attempt(() => sharedFetch(this.env, url, accept, ttl)),
+                    }),
+                  ),
+                );
+        const identityLinks: { alias: string; personId: string }[] = [];
+        const regularDocs: Document[] = [];
+        for (const d of result.docs) {
+          if (d.kind === "identity-links") {
+            const meta = d.metadata as { alias?: string; personId?: string };
+            if (meta?.alias && meta?.personId)
+              identityLinks.push({
+                alias: meta.alias,
+                personId: meta.personId,
+              });
+          } else {
+            regularDocs.push(d);
+          }
+        }
+        const docs = await Promise.all(
+          regularDocs.map(async (d) => ({ ...d, hash: await hash(d.text) })),
+        );
+        for (const d of docs) {
+          if (
+            new TextEncoder().encode(JSON.stringify(d)).byteLength > 1_900_000
+          )
+            throw new Error(
+              `Document ${d.id} exceeds SQLite row limit; narrow the source`,
+            );
+          const indexed = this.ctx.storage.sql
+            .exec("SELECT 1 FROM indexed WHERE id=? AND hash=?", d.id, d.hash)
+            .toArray().length;
+          if (
+            !indexed &&
+            this.env.EMBEDDINGS === "on" &&
+            this.env.AI &&
+            this.env.VECTORS
+          ) {
+            await indexDocument(
+              this.env,
+              job.config.name,
+              d.id,
+              d.text,
+              d.hash,
+            );
+            this.ctx.storage.sql.exec(
+              "INSERT OR REPLACE INTO indexed VALUES (?,?,?,?)",
+              d.id,
+              d.hash,
+              d.text.length,
+              job.config.name,
+            );
+          }
+        }
+        const current = await this.ctx.storage.get<Job>("job");
+        if (current?.id !== job.id || current.state !== "running") return;
         this.ctx.storage.transactionSync(() => {
-          this.ensurePublication();
-          this.ctx.storage.sql.exec("DELETE FROM publication");
+          this.insert(job!.id, docs);
+          for (const link of identityLinks)
+            this.ctx.storage.sql.exec(
+              "INSERT OR REPLACE INTO identity_links VALUES (?,?,?)",
+              job!.id,
+              link.alias,
+              link.personId,
+            );
+          for (const t of result.tasks) this.enqueue(job!.id, t);
           this.ctx.storage.sql.exec(
-            "INSERT INTO publication VALUES (?,?)",
-            job.id,
-            new Date().toISOString(),
-          );
-          this.ctx.storage.sql.exec(
-            "DELETE FROM search WHERE version != ?",
-            job.id,
-          );
-          this.ctx.storage.sql.exec(
-            "DELETE FROM documents WHERE version != ?",
-            job.id,
+            "UPDATE tasks SET done=1 WHERE id=?",
+            next.id,
           );
         });
+        job = { ...job, completed: job.completed + 1 };
+        await this.ctx.storage.put("job", job);
+      } catch (error) {
+        const current = await this.ctx.storage.get<Job>("job");
+        if (current?.id !== job.id || current.state !== "running") return;
+        const message = String(error);
+        const taskUrl = next ? (JSON.parse(next.task) as Task).url : "";
+        // Skip gone sources (404/410) and Cloudflare-challenged Datatracker materials (403); anything else fails the job.
+        const skippable =
+          next &&
+          (/returned (404|410)\b/.test(message) ||
+            (/returned 403\b/.test(message) &&
+              /\/meeting\/[^/]+\/materials\//.test(taskUrl)));
+        if (skippable) {
+          this.ctx.storage.sql.exec(
+            "UPDATE tasks SET done=1 WHERE id=?",
+            next.id,
+          );
+          job = {
+            ...job,
+            completed: job.completed + 1,
+            // Capped at 100 URLs to keep the job record small.
+            skipped: [...(job.skipped ?? []), taskUrl].slice(0, 100),
+          };
+          await this.ctx.storage.put("job", job);
+          continue;
+        }
+        this.ensurePublication();
+        this.cleanStaging();
         await this.ctx.storage.put("job", {
           ...job,
-          state: "done",
+          state: "failed",
+          error: `${taskUrl || "publication"}: ${message}`,
           finished: new Date().toISOString(),
         });
-        // A seeded snapshot is a fast start; the full gather replaces it when done.
-        if (job.seed) await this.startJob(job.config);
-        else if (this.env.VECTORS)
-          await this.ctx.storage.setAlarm(Date.now() + 1000);
         return;
       }
-      const task: Task = JSON.parse(next.task);
-      if (task.type === "seed") return await this.seedPass(job, next.id, task);
-      const result =
-        task.type === "mail"
-          ? await fetchMail(task, this.env)
-          : task.type === "topic-embed"
-            ? await this.embedUnits(job.id, task)
-            : await Effect.runPromise(
-                processTask(task).pipe(
-                  Effect.provideService(Upstream, {
-                    get: (url, accept, ttl) =>
-                      attempt(() => sharedFetch(this.env, url, accept, ttl)),
-                  }),
-                ),
-              );
-      const docs = await Promise.all(
-        result.docs.map(async (d) => ({ ...d, hash: await hash(d.text) })),
-      );
-      for (const d of docs) {
-        if (new TextEncoder().encode(JSON.stringify(d)).byteLength > 1_900_000)
-          throw new Error(
-            `Document ${d.id} exceeds SQLite row limit; narrow the source`,
-          );
-        const indexed = this.ctx.storage.sql
-          .exec("SELECT 1 FROM indexed WHERE id=? AND hash=?", d.id, d.hash)
-          .toArray().length;
-        if (
-          !indexed &&
-          this.env.EMBEDDINGS === "on" &&
-          this.env.AI &&
-          this.env.VECTORS
-        ) {
-          await indexDocument(this.env, job.config.name, d.id, d.text, d.hash);
-          this.ctx.storage.sql.exec(
-            "INSERT OR REPLACE INTO indexed VALUES (?,?,?,?)",
-            d.id,
-            d.hash,
-            d.text.length,
-            job.config.name,
-          );
-        }
-      }
-      const current = await this.ctx.storage.get<Job>("job");
-      if (current?.id !== job.id || current.state !== "running") return;
-      this.ctx.storage.transactionSync(() => {
-        this.insert(job.id, docs);
-        for (const task of result.tasks) this.enqueue(job.id, task);
-        this.ctx.storage.sql.exec(
-          "UPDATE tasks SET done=1 WHERE id=?",
-          next.id,
-        );
-      });
-      await this.ctx.storage.put("job", {
-        ...job,
-        completed: job.completed + 1,
-      });
-      await this.ctx.storage.setAlarm(Date.now() + 1000);
-    } catch (error) {
-      const current = await this.ctx.storage.get<Job>("job");
-      if (current?.id !== job.id || current.state !== "running") return;
-      // A missing source (gone draft, unknown RFC) is skipped; anything else fails the job.
-      if (next && /returned (404|410)\b/.test(String(error))) {
-        this.ctx.storage.sql.exec(
-          "UPDATE tasks SET done=1 WHERE id=?",
-          next.id,
-        );
-        await this.ctx.storage.put("job", {
-          ...job,
-          completed: job.completed + 1,
-          // Capped at 100 URLs to keep the job record small.
-          skipped: [...(job.skipped ?? []), JSON.parse(next.task).url].slice(
-            0,
-            100,
-          ),
-        });
-        await this.ctx.storage.setAlarm(Date.now() + 1000);
-        return;
-      }
-      await this.ctx.storage.put("job", {
-        ...job,
-        state: "failed",
-        error: `${next ? JSON.parse(next.task).url : "publication"}: ${String(error)}`,
-        finished: new Date().toISOString(),
-      });
     }
+    await this.ctx.storage.setAlarm(Date.now() + 50);
   }
   query(filters: Filters = {}) {
     this.ensurePublication();
@@ -883,21 +954,39 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const tokens = query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 30) ?? [];
     if (!tokens.length) return { items: [], mode: "lexical" };
-    const match = tokens.map((t) => `"${t}"`).join(" OR ");
+    const version = this.active() ?? "";
     const clause = where(filters, "documents.");
-    const rows = this.ctx.storage.sql
-      .exec<Stored & { score: number }>(
-        `SELECT documents.*, rank score FROM search JOIN documents USING(version,id)
-      WHERE search MATCH ? AND documents.version=?${clause.sql} ORDER BY rank LIMIT ?`,
-        match,
-        this.active() ?? "",
-        ...clause.bindings,
-        Math.min(100, filters.limit ?? 20),
-      )
-      .toArray();
+    const limit = Math.min(100, filters.limit ?? 20);
+    const runFts = (expr: string, cap: number) =>
+      this.ctx.storage.sql
+        .exec<Stored & { score: number }>(
+          `SELECT documents.*, bm25(search, 0, 0, 5.0, 1.0) score FROM search JOIN documents USING(version,id)
+      WHERE search MATCH ? AND documents.version=?${clause.sql} ORDER BY score LIMIT ?`,
+          expr,
+          version,
+          ...clause.bindings,
+          cap,
+        )
+        .toArray();
+    // Prefer documents matching all tokens; fall back to OR if sparse.
+    let rows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), limit);
+    if (tokens.length > 1 && rows.length < limit) {
+      const seen = new Set(rows.map((r) => r.id));
+      for (const row of runFts(
+        tokens.map((t) => `"${t}"`).join(" OR "),
+        limit,
+      )) {
+        if (!seen.has(row.id)) {
+          seen.add(row.id);
+          rows.push(row);
+          if (rows.length >= limit) break;
+        }
+      }
+    }
     return {
       items: rows.map((row) => ({
         ...unpack(row),
+        score: -row.score,
         text: row.text.slice(0, 1200),
         partial: row.text.length > 1200,
       })),

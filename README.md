@@ -6,7 +6,7 @@ Code mode is the default: discover an operation, compose calls in JavaScript,
 and return only the evidence the model needs.
 
 Based on [mnot/ietf-llm](https://github.com/mnot/ietf-llm) at
-`63b61f4f289db7b53201d9153760924a04890114` and its
+`10465d5f` and its
 [code-mode proposal](https://github.com/mnot/ietf-llm/pull/356).
 This is a new storage and execution design, not a Python compatibility layer.
 See [coverage](docs/coverage.md) for differences and remaining limitations.
@@ -17,20 +17,25 @@ Requires Node 24 or newer.
 
 ```sh
 npm ci
-printf 'ADMIN_TOKEN=replace-with-a-local-secret\n' > .dev.vars
 npm run dev
 ```
 
-Connect an MCP client to `http://localhost:8787/mcp`. Reads are public, and
-anyone can gather a missing corpus with `start_gather` (for example
-`{"name":"httpbis"}`). Public gathers draw on a shared daily budget
-(`DAILY_GATHERS`), and a corpus finished in the last 24 hours is returned as is.
-The operator token is required to cancel jobs, set refresh schedules, change an
-operator-registered corpus, and gather the `rfcs` and `groups` mirrors.
+Connect an MCP client (including ChatGPT and Claude custom connectors) to
+`https://ietf-mcp.thibmeu.com/mcp` (or `http://localhost:8787/mcp` locally).
+Reads are public with CORS enabled for Streamable HTTP clients, and anyone can
+gather a missing chartered IETF/IRTF group with `start_gather` (for example
+`{"name":"httpbis"}`). Public gathers verify the group against Datatracker,
+draw on a shared daily budget (`DAILY_GATHERS`), and return a corpus finished
+in the last 24 hours as is. Cloudflare Access (`ctx.access.getIdentity()`,
+optionally pinned with `OPERATOR_EMAIL` and `CF_ACCESS_AUD`) is required for
+custom corpora (`rfcs`, `repos`, `drafts`, `lists`), cancelling jobs, setting
+refresh schedules, changing operator-registered corpora, and gathering the
+`rfcs` and `groups` mirrors.
 
-A group covered by the [ietf-llm seed store](https://seed-store.mnot.net/v11/index.json)
-starts from its verified prebuilt snapshot, readable within minutes. The full
-gather starts automatically afterwards and replaces it when it publishes.
+A group (or the `groups` mirror via `_groups`) covered by the
+[ietf-llm seed store](https://seed-store.mnot.net/v11/index.json) bootstraps
+from its verified prebuilt snapshot and publishes directly when verified;
+subsequent scheduled or operator refreshes run a full cold gather.
 
 Each full gather then derives two record kinds. `people` merges author aliases
 using Datatracker person ids (from email addresses and GitHub usernames), then
@@ -40,8 +45,8 @@ summary of a thread or issue. `grep_corpus` also accepts RE2 regular
 expressions. `get_rfc_info` returns the full RFC reference graph from rfc.fyi.
 
 ```sh
-export IETF_MCP_URL=http://localhost:8787/mcp
-export IETF_MCP_TOKEN=replace-with-a-local-secret
+export IETF_MCP_URL=https://ietf-mcp.thibmeu.com/mcp
+export CF_ACCESS_JWT=$(cloudflared access token -app=https://ietf-mcp.thibmeu.com/admin/gather)
 node scripts/client.ts gather '{"name":"httpbis","group":"httpbis","since":"2026-01-01","refreshHours":24}'
 node scripts/client.ts status httpbis
 node scripts/client.ts search httpbis 'cache invalidation'
@@ -101,7 +106,7 @@ Installation and export refuse to overwrite existing files.
 ```sh
 npm run check
 npx wrangler login
-npx wrangler secret put ADMIN_TOKEN
+# Protect ietf-mcp.thibmeu.com/admin/* with Cloudflare Access (ctx.access.getIdentity())
 npm run deploy
 ```
 
@@ -109,10 +114,9 @@ For a free temporary preview, use `npm run deploy:temporary`. This uses
 `wrangler.preview.jsonc`, which omits Worker Loader and scheduled refresh.
 The preview exposes direct tools at `/mcp`; production keeps code mode as the
 default. Cloudflare rejected native code mode on the temporary account with
-error 10195: Dynamic Workers require a paid plan. Set the preview's operator
-secret with `npx wrangler secret put ADMIN_TOKEN --temporary --config
-wrangler.preview.jsonc`. Temporary credentials and claim URLs belong outside
-this repository; unclaimed previews expire after 60 minutes.
+error 10195: Dynamic Workers require a paid plan. Temporary credentials and
+claim URLs belong outside this repository; unclaimed previews expire after 60
+minutes.
 
 The default configuration has no model calls or Vectorize dependency. Search
 explicitly reports lexical ranking until semantic search is configured:
@@ -139,8 +143,9 @@ An optional `GITHUB_TOKEN` secret increases GitHub's upstream rate allowance.
 
 ## Bounds and costs
 
-- Public requests: 30/minute per client IP, enforced by Cloudflare's regional
-  rate limiter. This is not a globally exact per-IP quota.
+- Public requests: 120/minute per client IP, enforced by Cloudflare's regional
+  rate limiter (authenticated operators bypass the IP limit). This is not a
+  globally exact per-IP quota.
 - Code mode: **100 executions/day globally** by default; set `DAILY_EXECUTIONS`
   to change it. The counter is atomic across users. Classic reads still work
   when the budget is exhausted.

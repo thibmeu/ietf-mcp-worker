@@ -1,16 +1,48 @@
-import { timingSafeEqual } from "node:crypto";
 import { DynamicWorkerExecutor } from "@cloudflare/codemode";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { grounding } from "./domain";
+import { mcpInstructions, UserError } from "./domain";
 import { corpusClient, type Env } from "./env";
-import { definitions, discover, invoke } from "./tools";
+import { definitions, discover, invoke, type Definition } from "./tools";
 import skills from "./skills.json";
 export { Corpus } from "./corpus";
 export { SharedFetch } from "./fetch";
 
+const MCP_CORS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Content-Type, Accept, Authorization, Cf-Access-Jwt-Assertion, Mcp-Session-Id, Mcp-Protocol-Version",
+  "Access-Control-Expose-Headers": "Mcp-Session-Id, Mcp-Protocol-Version",
+  "Access-Control-Max-Age": "86400",
+};
+const DIRECT_IN_CODE_MODE = [
+  "read_ietf_interpretation_norms",
+  "read_ietf_participation_norms",
+  "read_skill",
+] as const;
+
+function withCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(MCP_CORS)) headers.set(key, value);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export function bounded(value: unknown) {
+  if (typeof value === "string")
+    return value.length <= 24000
+      ? value
+      : JSON.stringify({
+          partial: true,
+          reason:
+            "Output exceeded 24,000 characters; request a smaller line window (start/lines).",
+          excerpt: value.slice(0, 23000),
+        });
   const json = JSON.stringify(value ?? null);
   return json.length <= 24000
     ? (value ?? null)
@@ -21,46 +53,116 @@ export function bounded(value: unknown) {
         excerpt: json.slice(0, 23000),
       };
 }
-const result = (value: unknown) => ({
-  content: [{ type: "text" as const, text: JSON.stringify(bounded(value)) }],
-});
-
-async function authorized(request: Request, env: Env) {
-  if (!env.ADMIN_TOKEN) return false;
-  const value = request.headers.get("authorization") ?? "";
-  const encoder = new TextEncoder();
-  const actual = await crypto.subtle.digest("SHA-256", encoder.encode(value));
-  const expected = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(`Bearer ${env.ADMIN_TOKEN}`),
-  );
-  return timingSafeEqual(new Uint8Array(actual), new Uint8Array(expected));
+const result = (value: unknown) => {
+  const out = bounded(value);
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: typeof out === "string" ? out : JSON.stringify(out),
+      },
+    ],
+  };
+};
+function publicError(error: unknown, operator: boolean) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (operator || error instanceof UserError || error instanceof z.ZodError)
+    return message;
+  // Pass through concise domain errors from DO RPC, hide internal/runtime faults.
+  if (
+    /SQLITE_|TypeError|RangeError|ReferenceError|SyntaxError|\bat\s+\S+:\d+/i.test(
+      message,
+    )
+  )
+    return "Operation failed";
+  return message.slice(0, 300);
 }
+function toolAnnotations(def: Definition) {
+  const readOnly = def.readOnly ?? true;
+  return {
+    readOnlyHint: readOnly,
+    destructiveHint: false,
+    idempotentHint: readOnly,
+    openWorldHint: def.openWorld ?? false,
+  };
+}
+
+async function isOperator(env: Env, ctx?: ExecutionContext): Promise<boolean> {
+  const access = ctx?.access;
+  if (!access) return false;
+  if (env.CF_ACCESS_AUD && access.aud !== env.CF_ACCESS_AUD) return false;
+  try {
+    const identity = await access.getIdentity();
+    if (!identity) return false;
+    if (identity.service_token_status === true) return true;
+    if (!identity.email) return false;
+    if (
+      env.OPERATOR_EMAIL &&
+      identity.email.toLowerCase() !== env.OPERATOR_EMAIL.toLowerCase()
+    )
+      return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function mcp(request: Request, env: Env, operator: boolean) {
   const defs = definitions(env, operator);
-  const server = new McpServer(
-    { name: "ietf-mcp-worker", version: "0.1.0" },
-    {
-      instructions: `${grounding}\n${env.LOADER ? "Code mode is the default. Discover operations with search, then execute JavaScript against ietf.call(name,args)." : "This preview provides direct tools. Code execution is unavailable without Worker Loader."} Return only the evidence needed. All corpora and refresh jobs are shared. Every paginated result must be checked for nextOffset or next. Use read_skill to discover the bundled reviewing, interpreting, contributing, and HTTP skills.`,
-    },
-  );
-  server.registerTool(
-    "search",
-    {
-      description:
-        "Discover IETF operations and their input schemas by keyword. Empty query lists available operations.",
-      inputSchema: { query: z.string().max(200).default("") },
-    },
-    async ({ query }) => result(discover(defs, query)),
-  );
   const workerLoader = env.LOADER;
-  if (workerLoader)
+  const classic =
+    !workerLoader || new URL(request.url).pathname.endsWith("/classic");
+  const server = new McpServer(
+    { name: "ietf-mcp-worker", version: "0.2.0" },
+    { instructions: mcpInstructions(!classic) },
+  );
+  const registerDirect = (name: string, def: Definition) =>
+    server.registerTool(
+      name,
+      {
+        description: def.description,
+        inputSchema: def.schema as z.ZodObject,
+        annotations: toolAnnotations(def),
+      },
+      async (args) => {
+        try {
+          return result(await invoke(defs, name, args));
+        } catch (error) {
+          return {
+            ...result({ error: publicError(error, operator) }),
+            isError: true,
+          };
+        }
+      },
+    );
+  if (!classic && workerLoader) {
+    server.registerTool(
+      "search",
+      {
+        description:
+          "Discover IETF operations and their input schemas by keyword. Empty query lists available operations.",
+        inputSchema: { query: z.string().max(200).default("") },
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      },
+      async ({ query }) => result(discover(defs, query)),
+    );
     server.registerTool(
       "execute",
       {
         description:
           "Run an async JavaScript function in an isolated Worker. Only API: await ietf.call(operationName, args). Discover schemas with search. Example: async () => { const p = await ietf.call('list_corpora', {}); return p.map(x => x.name); }. No network, filesystem, secrets or imports. At most 40 host calls, 10 seconds and 24,000 output characters. Filter and aggregate before returning.",
         inputSchema: { code: z.string().min(1).max(16000) },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: true,
+        },
       },
       async ({ code }) => {
         const daily = Number(env.DAILY_EXECUTIONS ?? "100");
@@ -96,35 +198,28 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
             name: "ietf",
             fns: {
               call: async (name, args) => {
-                if (++calls > 40) throw new Error("Host call budget exhausted");
+                if (++calls > 40)
+                  throw new UserError("Host call budget exhausted");
                 if (typeof name !== "string")
-                  throw new Error("Operation name must be a string");
+                  throw new UserError("Operation name must be a string");
                 return invoke(defs, name, args);
               },
             },
           },
         ]);
         return execution.error
-          ? { ...result({ error: execution.error }), isError: true }
+          ? {
+              ...result({ error: publicError(execution.error, operator) }),
+              isError: true,
+            }
           : result(execution.result);
       },
     );
-  if (!workerLoader || new URL(request.url).pathname.endsWith("/classic")) {
-    for (const [name, def] of Object.entries(defs))
-      server.registerTool(
-        name,
-        {
-          description: def.description,
-          inputSchema: def.schema as z.ZodObject,
-        },
-        async (args) => {
-          try {
-            return result(await invoke(defs, name, args));
-          } catch (error) {
-            return { ...result({ error: String(error) }), isError: true };
-          }
-        },
-      );
+    // Zero-cost static norms and skills stay directly callable without spawning a Dynamic Worker.
+    for (const name of DIRECT_IN_CODE_MODE)
+      if (defs[name]) registerDirect(name, defs[name]);
+  } else {
+    for (const [name, def] of Object.entries(defs)) registerDirect(name, def);
   }
   for (const [path, text] of Object.entries(skills)) {
     server.registerResource(
@@ -169,43 +264,73 @@ export default {
         for (const item of all) {
           const hours = item.config.refreshHours;
           if (!hours) continue;
-          const c = corpusClient(env, item.name),
-            status = await c.status();
-          if (status.job?.state === "running") continue;
-          const last = status.job?.finished ?? status.job?.started;
-          if (!last || Date.now() - Date.parse(last) > hours * 3600_000)
-            await c.start(item.config);
+          try {
+            const c = corpusClient(env, item.name),
+              status = await c.status();
+            if (status.job?.state === "running") continue;
+            const last = status.job?.finished ?? status.job?.started;
+            if (!last || Date.now() - Date.parse(last) > hours * 3600_000)
+              await c.start(item.config);
+          } catch (error) {
+            console.error(
+              JSON.stringify({
+                event: "scheduled_refresh_failed",
+                corpus: item.name,
+                error: String(error),
+              }),
+            );
+          }
         }
       })(),
     );
   },
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx?: ExecutionContext,
+  ): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health")
       return Response.json({ status: "ok", service: "ietf-mcp-worker" });
-    if (
-      !["/mcp", "/mcp/classic", "/admin/gather", "/admin/stop"].includes(
-        url.pathname,
-      )
-    )
-      return new Response("IETF MCP: connect at /mcp", {
-        status: url.pathname === "/" ? 200 : 404,
-      });
+    const isMcp = url.pathname === "/mcp" || url.pathname === "/mcp/classic";
+    const isAdmin =
+      url.pathname === "/admin/gather" || url.pathname === "/admin/stop";
+    if (!isMcp && !isAdmin)
+      return new Response(
+        "IETF MCP server: connect via Streamable HTTP at /mcp (code mode) or /mcp/classic (direct tools).\n",
+        { status: url.pathname === "/" ? 200 : 404 },
+      );
+    if (isMcp && request.method === "OPTIONS")
+      return new Response(null, { status: 204, headers: MCP_CORS });
     const origin = request.headers.get("origin");
-    if (origin && origin !== url.origin)
+    if (isAdmin && origin && origin !== url.origin)
       return new Response("Origin not allowed", { status: 403 });
-    const key = request.headers.get("CF-Connecting-IP") ?? "local";
-    if (!(await env.RATE_LIMIT.limit({ key })).success)
-      return new Response("Rate limit exceeded", {
-        status: 429,
-        headers: { "Retry-After": "60" },
+    const operator = await isOperator(env, ctx);
+    if (isAdmin && !operator)
+      return new Response("Cloudflare Access authentication required", {
+        status: 401,
       });
-    const operator = await authorized(request, env);
-    if (url.pathname.startsWith("/admin/") && !operator)
-      return new Response("Operator token required", { status: 401 });
+    if (!operator) {
+      const key = request.headers.get("CF-Connecting-IP") ?? "local";
+      if (!(await env.RATE_LIMIT.limit({ key })).success) {
+        const limited = new Response("Rate limit exceeded", {
+          status: 429,
+          headers: { "Retry-After": "60" },
+        });
+        return isMcp ? withCors(limited) : limited;
+      }
+    }
     if (request.method === "POST") {
+      const declared = Number(request.headers.get("content-length") ?? "0");
+      if (Number.isFinite(declared) && declared > 64000) {
+        const tooLarge = new Response("Request exceeds 64 KB", { status: 413 });
+        return isMcp ? withCors(tooLarge) : tooLarge;
+      }
       const reader = request.body?.getReader();
-      if (!reader) return new Response("Body required", { status: 400 });
+      if (!reader) {
+        const missing = new Response("Body required", { status: 400 });
+        return isMcp ? withCors(missing) : missing;
+      }
       const chunks: Uint8Array[] = [];
       let size = 0;
       while (true) {
@@ -214,7 +339,10 @@ export default {
         size += part.value.byteLength;
         if (size > 64000) {
           await reader.cancel();
-          return new Response("Request exceeds 64 KB", { status: 413 });
+          const tooLarge = new Response("Request exceeds 64 KB", {
+            status: 413,
+          });
+          return isMcp ? withCors(tooLarge) : tooLarge;
         }
         chunks.push(part.value);
       }
@@ -227,7 +355,7 @@ export default {
       request = new Request(request, { body });
     }
     try {
-      if (url.pathname.startsWith("/admin/")) {
+      if (isAdmin) {
         if (request.method !== "POST")
           return new Response("POST required", { status: 405 });
         const defs = definitions(env, true);
@@ -239,7 +367,7 @@ export default {
           ),
         );
       }
-      return await mcp(request, env, operator);
+      return withCors(await mcp(request, env, operator));
     } catch (error) {
       console.error(
         JSON.stringify({
@@ -248,12 +376,13 @@ export default {
           error: String(error),
         }),
       );
-      return Response.json(
+      const response = Response.json(
         operator
           ? { error: "Request failed", detail: String(error) }
           : { error: "Request failed" },
         { status: 400 },
       );
+      return isMcp ? withCors(response) : response;
     }
   },
 } satisfies ExportedHandler<Env>;

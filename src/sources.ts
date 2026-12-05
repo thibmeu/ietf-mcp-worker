@@ -21,6 +21,12 @@ export const api = (path: string, params: Record<string, string> = {}) => {
     url.searchParams.set(key, value);
   return url.href;
 };
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const defaultSince = () => {
+  const d = new Date();
+  d.setUTCFullYear(d.getUTCFullYear() - 1);
+  return d.toISOString().slice(0, 10);
+};
 export function initialTasks(config: CorpusConfig): Task[] {
   const tasks: Task[] = [];
   if (config.group)
@@ -28,7 +34,7 @@ export function initialTasks(config: CorpusConfig): Task[] {
       {
         type: "group",
         url: api("group/group", { acronym: config.group }),
-        data: { since: config.since ?? "2025-01-01" },
+        data: { since: config.since ?? defaultSince() },
       },
       {
         type: "documents",
@@ -179,7 +185,7 @@ export function processTask(
       if (tree.truncated)
         throw new Error("Transcript repository tree is incomplete");
       const pattern = new RegExp(
-        `^transcripts/IETF(\\d*)-${String(task.data!.group).toUpperCase()}-(\\d{8})-(\\d{4})\\.md$`,
+        `^transcripts/IETF(\\d*)-${escapeRegex(String(task.data!.group).toUpperCase())}-(\\d{8})-(\\d{4})\\.md$`,
         "i",
       );
       for (const row of tree.tree ?? []) {
@@ -277,7 +283,9 @@ export function processTask(
         });
       } else if (task.type === "documents") {
         const states = (row.states ?? []).map(slug);
-        for (let revision = 0; revision <= Number(row.rev); revision++) {
+        const maxRev = Number.parseInt(String(row.rev ?? "0"), 10);
+        const endRev = Number.isInteger(maxRev) && maxRev >= 0 ? maxRev : 0;
+        for (let revision = 0; revision <= endRev; revision++) {
           const rev = String(revision).padStart(2, "0");
           const url = `https://www.ietf.org/archive/id/${row.name}-${rev}.txt`;
           tasks.push({
@@ -329,15 +337,31 @@ export function processTask(
           url: row.value ?? row.url ?? task.url,
           metadata: row,
         });
-        const link = String(row.value ?? row.url ?? "");
-        const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/.exec(
+        const link = String(row.value ?? row.url ?? "")
+          .trim()
+          .replace(/\.git$/, "");
+        const repoMatch = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/.exec(
           link,
         );
-        if (match)
+        const orgMatch = /^https:\/\/github\.com\/([\w.-]+)\/?$/.exec(link);
+        if (repoMatch)
           tasks.push({
             type: "github",
-            url: `https://api.github.com/repos/${match[1]}/issues?state=all&per_page=100&page=1`,
-            data: { repo: match[1] },
+            url: `https://api.github.com/repos/${repoMatch[1]}/issues?state=all&per_page=100&page=1`,
+            data: { repo: repoMatch[1] },
+          });
+        else if (orgMatch)
+          tasks.push({
+            type: "github-org",
+            url: `https://api.github.com/orgs/${orgMatch[1]}/repos?per_page=100&type=public&page=1`,
+            data: { org: orgMatch[1] },
+          });
+      } else if (task.type === "github-org") {
+        if (!row.fork && row.full_name)
+          tasks.push({
+            type: "github",
+            url: `https://api.github.com/repos/${row.full_name}/issues?state=all&per_page=100&page=1`,
+            data: { repo: row.full_name },
           });
       } else if (task.type === "poll-list") {
         const match = /^polls-(\d+)-/.exec(row.name);
@@ -424,13 +448,14 @@ export function processTask(
         if (row.pull_request)
           tasks.push({ type: "pull", url: row.pull_request.url, data: { id } });
       } else if (task.type === "comments") {
+        const sub = String(task.data!.sub ?? "comments");
         docs.push({
-          id: `${task.data!.parent}/comments/${row.id}`,
+          id: `${task.data!.parent}/${sub}/${row.id}`,
           kind: String(task.data!.kind),
-          title: `Comment on ${task.data!.parent}`,
-          text: row.body ?? "",
+          title: `${sub === "reviews" ? "Review" : "Comment"} on ${task.data!.parent}`,
+          text: row.body || (row.state ? `[${row.state}]` : ""),
           url: row.html_url,
-          date: row.created_at,
+          date: row.submitted_at ?? row.created_at,
           author: row.user?.login,
           thread: String(task.data!.parent),
           metadata: row,
@@ -447,11 +472,22 @@ export function processTask(
           state: row.state,
           metadata: row,
         });
-        tasks.push({
-          type: "comments",
-          url: `${row.url}/reviews?per_page=100&page=1`,
-          data: { parent: task.data!.id, kind: "pulls" },
-        });
+        tasks.push(
+          {
+            type: "comments",
+            url: `${row.url}/reviews?per_page=100&page=1`,
+            data: { parent: task.data!.id, kind: "pulls", sub: "reviews" },
+          },
+          {
+            type: "comments",
+            url: `${row.url}/comments?per_page=100&page=1`,
+            data: {
+              parent: task.data!.id,
+              kind: "pulls",
+              sub: "review-comments",
+            },
+          },
+        );
       } else if (task.type === "rfc") {
         const url = `https://www.rfc-editor.org/rfc/rfc${task.data!.rfc}.txt`;
         tasks.push({

@@ -183,7 +183,7 @@ export function seedDocuments(
   const parts = rel.split("/");
   const title = /^# (.+)$/m.exec(text)?.[1] ?? rel;
   if (parts[0] === "threads") {
-    const thread = `threads/seed/${rel.replace(/\.md$/, "")}`;
+    const thread = `threads/seed/${rel.slice("threads/".length).replace(/\.md$/, "")}`;
     return text
       .split(/^### (?=\[\d+\] )/m)
       .slice(1)
@@ -251,7 +251,7 @@ export function seedDocuments(
         : file === "minutes"
           ? "minutes"
           : file === "agenda"
-            ? "agendas"
+            ? "agenda"
             : file;
     return [
       {

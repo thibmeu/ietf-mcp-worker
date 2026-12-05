@@ -18,7 +18,7 @@ import { join, resolve } from "node:path";
 const [command = "help", ...args] = process.argv.slice(2);
 if (command === "help") {
   console.log(
-    "IETF_MCP_URL=http://localhost:8787/mcp node scripts/client.ts <command>\nCommands: stdio | call <operation> '<JSON>' | search <corpus> <query> | gather '<JSON>' | status <corpus> | export <corpus> <directory> | install-skills <directory>\nIETF_MCP_TOKEN supplies operator authorization; it is never placed in the URL.",
+    "IETF_MCP_URL=http://localhost:8787/mcp node scripts/client.ts <command>\nCommands: stdio | call <operation> '<JSON>' | search <corpus> <query> | gather '<JSON>' | stop <corpus> | status <corpus> | export <corpus> <directory> | install-skills <directory>\nCF_ACCESS_JWT (or CF_ACCESS_CLIENT_ID + CF_ACCESS_CLIENT_SECRET) supplies Cloudflare Access auth for /admin/*.",
   );
 } else if (command === "install-skills") {
   const destination = resolve(args[0] ?? ".agents/skills");
@@ -40,8 +40,16 @@ if (command === "help") {
 } else {
   const base = new URL(process.env.IETF_MCP_URL ?? "http://localhost:8787/mcp");
   const headers: Record<string, string> = {};
-  if (process.env.IETF_MCP_TOKEN)
-    headers.Authorization = `Bearer ${process.env.IETF_MCP_TOKEN}`;
+  if (process.env.CF_ACCESS_JWT)
+    headers["Cf-Access-Jwt-Assertion"] = process.env.CF_ACCESS_JWT;
+  if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {
+    headers["CF-Access-Client-Id"] = process.env.CF_ACCESS_CLIENT_ID;
+    headers["CF-Access-Client-Secret"] = process.env.CF_ACCESS_CLIENT_SECRET;
+  }
+  const hasAccess = Boolean(
+    process.env.CF_ACCESS_JWT ||
+    (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET),
+  );
   const client = new Client({ name: "ietf-mcp-cli", version: "0.1.0" });
   const classic = new URL(base);
   classic.pathname = "/mcp/classic";
@@ -51,18 +59,47 @@ if (command === "help") {
     }),
   );
   async function call(name: string, input: Record<string, unknown>) {
-    if (command === "export")
-      await new Promise((resolve) => setTimeout(resolve, 2200));
+    if (command === "export" && !hasAccess)
+      await new Promise((resolve) => setTimeout(resolve, 600));
     const response = await client.callTool({ name, arguments: input });
     const content = response.content as { type: string; text?: string }[];
     const text = content
       .filter((x) => x.type === "text")
       .map((x) => x.text)
       .join("\n");
-    const parsed = JSON.parse(text);
+    let parsed: any;
+    async function admin(path: string, body: unknown) {
+      const target = new URL(base);
+      target.pathname = path;
+      const response = await fetch(target, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      if (!response.ok) throw new Error(`${response.status}: ${text}`);
+      return JSON.parse(text);
+    }
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
     if (response.isError || (parsed?.partial && parsed.reason))
       throw new Error(text);
     return parsed;
+  }
+  async function admin(path: string, body: unknown) {
+    const target = new URL(base);
+    target.pathname = path;
+    const response = await fetch(target, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`${response.status}: ${text}`);
+    return JSON.parse(text);
   }
   try {
     if (command === "stdio") {
@@ -154,12 +191,16 @@ if (command === "help") {
                 query: args.slice(1).join(" "),
               })
             : command === "gather"
-              ? await call("start_gather", JSON.parse(args[0]))
-              : command === "status"
-                ? await call("gather_status", { corpus: args[0] })
-                : (() => {
-                    throw new Error(`Unknown command ${command}`);
-                  })();
+              ? hasAccess
+                ? await admin("/admin/gather", JSON.parse(args[0]))
+                : await call("start_gather", JSON.parse(args[0]))
+              : command === "stop"
+                ? await admin("/admin/stop", { corpus: args[0] })
+                : command === "status"
+                  ? await call("gather_status", { corpus: args[0] })
+                  : (() => {
+                      throw new Error(`Unknown command ${command}`);
+                    })();
       console.log(JSON.stringify(value, null, 2));
     }
   } finally {

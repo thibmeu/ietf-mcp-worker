@@ -1,11 +1,11 @@
 import { expect, it } from "vitest";
-import { Schema } from "effect";
 import { CorpusConfig, sections, windowText } from "../src/domain";
 import { publicUrl } from "../src/fetch";
 import { where } from "../src/corpus";
+import { cleanMailBody } from "../src/mail";
 it("rejects traversal and untrusted upstream destinations", () => {
   for (const name of ["../tls", "/tls", "tls?x=1", "_registry"])
-    expect(() => Schema.decodeUnknownSync(CorpusConfig)({ name })).toThrow();
+    expect(() => CorpusConfig.parse({ name })).toThrow();
   for (const url of [
     "http://datatracker.ietf.org/",
     "https://datatracker.ietf.org.attacker.test/",
@@ -30,4 +30,14 @@ it("marks bounded reads and ignores table-of-contents entries", () => {
     { section: "1", title: "Intro", line: 2 },
     { section: "2", title: "End", line: 4 },
   ]);
+});
+it("strips mail list footers and short signatures while keeping inline replies below signatures", () => {
+  const withFooter =
+    "Agreed.\n-- \nAlice\nhttps://example.org\n_______________________________________________\nhttpbis mailing list\nhttps://mailarchive.ietf.org\n";
+  expect(cleanMailBody(withFooter)).toBe("Agreed.");
+  const withInlineReply =
+    "See below.\n-- \nAlice\n> Quoted point\nMy inline reply below the signature.\n";
+  expect(cleanMailBody(withInlineReply)).toContain(
+    "My inline reply below the signature.",
+  );
 });

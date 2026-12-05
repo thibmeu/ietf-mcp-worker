@@ -1,7 +1,7 @@
 # Feature coverage and differences
 
-The behavioral reference is upstream commit
-`63b61f4f289db7b53201d9153760924a04890114` and PR #356. The implementation changes
+The behavioral reference is upstream commit `10465d5f` and PR #356, with
+vendored skills from `mnot/ietf-skill` `v0.6.1`. The implementation changes
 response formats to structured, bounded records. It is not a claim that every
 upstream CLI flag, heuristic, or integration has identical behavior.
 
@@ -34,11 +34,13 @@ upstream CLI flag, heuristic, or integration has identical behavior.
   the returned page. Source reads use structured APIs where available.
 - The hosted client does not write private per-user data. All gathered records
   are public and shared. Operator credentials stay outside code-mode execution.
-- A covered group's first gather imports the seed store's text files and topic
-  map. The seed's `embeddings.db` is skipped, because vectors are rebuilt with
-  Workers AI. Seeded threads have no reply parents. The full gather that follows
-  restores them. Repeated source reads are shared and conditional; mail-window scans
-  currently reuse whole cached batches rather than a permanent IMAP UID mirror.
+- A covered group's first gather (and `groups` via `_groups`) imports the seed
+  store's text files and topic map and publishes once SHA-256 verification
+  passes. The seed's `embeddings.db` is skipped, because vectors are rebuilt
+  with Workers AI. Seeded threads have no reply parents; subsequent full
+  refreshes restore them. Repeated source reads use Cloudflare's edge cache in
+  front of the shared conditional-GET Durable Object cache; mail-window scans
+  strip list footers and short signatures while keeping inline replies.
 
 ## Not implemented as upstream equivalents
 

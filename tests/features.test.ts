@@ -60,12 +60,12 @@ describe("seed import", () => {
     );
     expect(messages).toHaveLength(2);
     expect(messages[0]).toMatchObject({
-      id: "threads/seed/threads/2025-09-11-next/1",
+      id: "threads/seed/2025-09-11-next/1",
       kind: "threads",
       author: "Christopher Patton",
       date: "2025-09-11T23:01:00Z",
       url: "https://mailarchive.ietf.org/arch/msg/ppm/abc",
-      thread: "threads/seed/threads/2025-09-11-next",
+      thread: "threads/seed/2025-09-11-next",
     });
     const [issue] = seedDocuments(
       "httpbis",

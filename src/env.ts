@@ -7,7 +7,8 @@ export interface Env {
   RATE_LIMIT: RateLimit;
   AI?: Ai;
   VECTORS?: VectorizeIndex;
-  ADMIN_TOKEN?: string;
+  CF_ACCESS_AUD?: string;
+  OPERATOR_EMAIL?: string;
   GITHUB_TOKEN?: string;
   EMBEDDINGS?: string;
   DAILY_EXECUTIONS?: string;

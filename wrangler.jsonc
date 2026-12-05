@@ -4,11 +4,14 @@
   "main": "src/worker.ts",
   "compatibility_date": "2026-11-14",
   "compatibility_flags": ["nodejs_compat"],
-  "workers_dev": true,
+  "workers_dev": false,
+  "routes": [{ "pattern": "ietf-mcp.thibmeu.com", "custom_domain": true }],
   "vars": {
     "DAILY_EXECUTIONS": "100",
     "DAILY_GATHERS": "20",
     "DAILY_SUMMARIES": "200",
+    // Protect ietf-mcp.thibmeu.com/admin/* with Cloudflare Access; optionally set
+    // CF_ACCESS_AUD or OPERATOR_EMAIL to further restrict which Access identity is accepted.
   },
   // Topic clustering and summaries use Workers AI; vector search also needs VECTORS and EMBEDDINGS=on.
   "ai": { "binding": "AI", "remote": true },
@@ -27,7 +30,7 @@
     {
       "name": "RATE_LIMIT",
       "namespace_id": "1001",
-      "simple": { "limit": 30, "period": 60 },
+      "simple": { "limit": 120, "period": 60 },
     },
   ],
   "observability": { "enabled": true, "head_sampling_rate": 0.01 },
