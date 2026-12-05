@@ -122,7 +122,7 @@ export function sections(text: string) {
       /^(?:#{1,6}\s+)?((?:\d+\.)*\d+|Appendix [A-Z])\.?\s{1,3}(\S.*)$/.exec(
         line,
       );
-    return match && !/\.{3}|\s\d+$/.test(match[2])
+    return match && !/\.{2,}|\s{2,}\d+$/.test(match[2])
       ? [{ section: match[1], title: match[2], line: index + 1 }]
       : [];
   });
@@ -146,4 +146,4 @@ Routing:
 - Prefer gathered primary records over web search. Missing coverage in overview is not evidence of no discussion; inspect gather_status (including skipped sources) before claiming absence.
 - After start_gather, poll gather_status until state is "done" before querying; covered groups bootstrap from verified seed snapshots quickly.
 - Check nextOffset / next on every paginated response and never infer totals from a capped page; use count for exact totals.
-${codeMode ? "Code mode is active: discover operations with search, then run async JavaScript via execute calling await ietf.call(name, args). Norms and skill tools are also directly available without execute." : "Direct tools are active on this endpoint."}`;
+${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, get_draft, get_rfc_info, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and reserve execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;

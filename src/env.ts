@@ -35,6 +35,7 @@ export type CorpusClient = Client<
   | "overview"
   | "reserveExecution"
   | "scan"
+  | "grep"
   | "summary"
   | "saveSummary"
 >;

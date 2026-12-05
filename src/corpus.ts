@@ -995,6 +995,71 @@ export class Corpus extends DurableObject<Env> {
     };
   }
   /**
+   * Single-RPC case-insensitive literal substring search: computes total scanned
+   * denominator, total match count, and bounded excerpts inside SQLite without
+   * shipping full document bodies over DO RPC.
+   */
+  grep(pattern: string, filters: Filters = {}) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
+    const base = where({ ...filters, contains: undefined });
+    const scanned = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) n FROM documents WHERE version=?${base.sql}`,
+        version,
+        ...base.bindings,
+      )
+      .one().n;
+    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
+    const offset = Math.max(0, Math.min(100_000, filters.offset ?? 0));
+    const needle = pattern.toLowerCase();
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; url: string; excerpt: string; hits: number }>(
+        `SELECT id, url, substr(text, max(1, pos - 150), ?) excerpt, count(*) OVER() hits
+         FROM (
+           SELECT id, url, text, date, instr(lower(text), ?) pos
+           FROM documents
+           WHERE version=?${base.sql}
+         )
+         WHERE pos > 0
+         ORDER BY date, id
+         LIMIT ? OFFSET ?`,
+        needle.length + 450,
+        needle,
+        version,
+        ...base.bindings,
+        limit + 1,
+        offset,
+      )
+      .toArray();
+    const matches =
+      rows.length > 0
+        ? rows[0].hits
+        : offset === 0
+          ? 0
+          : this.ctx.storage.sql
+              .exec<{ n: number }>(
+                `SELECT count(*) n FROM documents WHERE version=?${base.sql} AND instr(lower(text), ?)>0`,
+                version,
+                ...base.bindings,
+                needle,
+              )
+              .one().n;
+    return {
+      scanned,
+      matches,
+      version,
+      nextOffset: rows.length > limit ? offset + limit : null,
+      items: rows.slice(0, limit).map(({ id, url, excerpt }) => ({
+        id,
+        url,
+        excerpt,
+      })),
+    };
+  }
+  /**
    * Linear-time (RE2) regex scan over one page of published records. Stops early
    * at a byte budget; nextOffset resumes exactly where scanning stopped.
    */
@@ -1008,12 +1073,20 @@ export class Corpus extends DurableObject<Env> {
     } catch (error) {
       throw new Error(`Invalid regex: ${(error as Error).message}`);
     }
+    const base = where({ ...filters, contains: undefined });
     const offset = filters.offset ?? 0;
     const page = this.query({
       ...filters,
       contains: undefined,
       limit: Math.min(50, filters.limit ?? 50),
     });
+    const total = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) n FROM documents WHERE version=?${base.sql}`,
+        page.version,
+        ...base.bindings,
+      )
+      .one().n;
     const items = [];
     let scanned = 0,
       bytes = 0;
@@ -1057,6 +1130,7 @@ export class Corpus extends DurableObject<Env> {
     return {
       items,
       scanned,
+      total,
       nextOffset:
         scanned < page.items.length ? offset + scanned : page.nextOffset,
       version: page.version,

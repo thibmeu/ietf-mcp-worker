@@ -18,6 +18,16 @@ const MCP_CORS: Record<string, string> = {
   "Access-Control-Max-Age": "86400",
 };
 const DIRECT_IN_CODE_MODE = [
+  "list_corpora",
+  "overview",
+  "find_efforts",
+  "search_corpus",
+  "grep_corpus",
+  "read_file_section",
+  "get_draft",
+  "get_rfc_info",
+  "gather_status",
+  "start_gather",
   "read_ietf_interpretation_norms",
   "read_ietf_participation_norms",
   "read_skill",
@@ -155,7 +165,7 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
       "execute",
       {
         description:
-          "Run an async JavaScript function in an isolated Worker. Only API: await ietf.call(operationName, args). Discover schemas with search. Example: async () => { const p = await ietf.call('list_corpora', {}); return p.map(x => x.name); }. No network, filesystem, secrets or imports. At most 40 host calls, 10 seconds and 24,000 output characters. Filter and aggregate before returning.",
+          "Run an async JavaScript function in an isolated Worker for multi-step joins, loops, filtering, or specialized operations discovered via search. Prefer the direct tools for single lookups. Only API: await ietf.call(operationName, args). Example: async () => { const p = await ietf.call('list_corpora', {}); return p.map(x => x.name); }. No network, filesystem, secrets or imports. At most 40 host calls, 10 seconds and 24,000 output characters.",
         inputSchema: { code: z.string().min(1).max(16000) },
         annotations: {
           readOnlyHint: false,
@@ -174,7 +184,7 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
           return {
             ...result({
               error:
-                "Daily shared code-execution budget reached. Ordinary read tools remain available at /mcp/classic.",
+                "Daily shared code-execution safety budget reached. Direct tools remain available.",
             }),
             isError: true,
           };

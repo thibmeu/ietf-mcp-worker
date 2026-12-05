@@ -222,12 +222,22 @@ async function rpc(method: string, params: unknown, runtime = env) {
   return { status: response.status, body: (await response.json()) as any };
 }
 describe("public MCP", () => {
-  it("advertises code mode, direct norms/skills with annotations, and bundled resources without operator mutations", async () => {
+  it("advertises hybrid mode (core direct tools + search/execute) with annotations and bundled resources", async () => {
     const response = await rpc("tools/list", {});
     expect(response.status).toBe(200);
     expect(response.body.result.tools.map((t: any) => t.name)).toEqual([
       "search",
       "execute",
+      "list_corpora",
+      "overview",
+      "find_efforts",
+      "search_corpus",
+      "grep_corpus",
+      "read_file_section",
+      "get_draft",
+      "get_rfc_info",
+      "gather_status",
+      "start_gather",
       "read_ietf_interpretation_norms",
       "read_ietf_participation_norms",
       "read_skill",

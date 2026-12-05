@@ -356,41 +356,15 @@ export function definitions(
       }),
       run: async (a) => {
         if (a.regex) {
-          const total = await stub(a.corpus).count({
-            ...a,
-            contains: undefined,
-          });
           const page = await stub(a.corpus).scan(a.pattern, a.ignoreCase, a);
-          if (total.version !== page.version)
-            throw new Error("Snapshot changed during scan; retry");
           return {
             ...page,
-            total: total.count,
             scope:
               "Matches cover only the records scanned in this page; follow nextOffset until null before claiming absence.",
           };
         }
-        const total = await stub(a.corpus).count({ ...a, contains: undefined });
-        const hits = await stub(a.corpus).count({ ...a, contains: a.pattern });
-        const page = await stub(a.corpus).query({ ...a, contains: a.pattern });
-        if (total.version !== hits.version || total.version !== page.version)
-          throw new Error("Snapshot changed during scan; retry");
         return {
-          scanned: total.count,
-          matches: hits.count,
-          version: total.version,
-          nextOffset: page.nextOffset,
-          items: page.items.map((d) => {
-            const at = d.text.toLowerCase().indexOf(a.pattern.toLowerCase());
-            return {
-              id: d.id,
-              url: d.url,
-              excerpt: d.text.slice(
-                Math.max(0, at - 150),
-                at + a.pattern.length + 300,
-              ),
-            };
-          }),
+          ...(await stub(a.corpus).grep(a.pattern, a)),
           scope:
             "Published snapshot and supplied filters only; a zero is not a claim about ungathered sources.",
         };

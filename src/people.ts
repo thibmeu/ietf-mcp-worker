@@ -65,7 +65,12 @@ export function consolidate(identities: Identity[], links: Link[]) {
   const groups = new Map<string, Identity[]>();
   for (const identity of identities) {
     const root = find(identity.alias);
-    groups.set(root, [...(groups.get(root) ?? []), identity]);
+    let list = groups.get(root);
+    if (!list) {
+      list = [];
+      groups.set(root, list);
+    }
+    list.push(identity);
   }
   return [...groups.values()].map((members) => {
     members.sort((a, b) => b.count - a.count || a.alias.localeCompare(b.alias));
