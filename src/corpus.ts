@@ -302,7 +302,8 @@ export class Corpus extends DurableObject<Env> {
         ).body,
       );
       if (
-        !/^[a-z0-9._-]+\/[a-z0-9._-]+\.tar\.gz$/.test(manifest.bundle) ||
+        !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\.tar\.gz$/.test(manifest.bundle) ||
+        manifest.bundle.includes("..") ||
         !/^[0-9a-f]{64}$/.test(manifest.bundle_sha256)
       )
         return;

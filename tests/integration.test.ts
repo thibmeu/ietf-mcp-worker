@@ -589,13 +589,13 @@ describe("seed snapshots", () => {
     store.intercept({ path: `/v11/${name}/manifest.json` }).reply(
       200,
       JSON.stringify({
-        version: "1",
-        bundle: `${name}/${name}-1.tar.gz`,
+        version: "20261122T234039Z",
+        bundle: `${name}/${name}-20261122T234039Z.tar.gz`,
         bundle_sha256: checksum ?? (await sha256(bundle)),
       }),
     );
     store
-      .intercept({ path: `/v11/${name}/${name}-1.tar.gz` })
+      .intercept({ path: `/v11/${name}/${name}-20261122T234039Z.tar.gz` })
       .reply(200, bundle);
   }
   const bundle = () =>
