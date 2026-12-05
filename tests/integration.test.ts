@@ -499,6 +499,38 @@ describe("public gathering and derived records", () => {
       citedBy: { normative: [9110], informative: [9112], count: 2 },
     });
   });
+  it("resolves get_draft flexibly (without prefix/rev and live fallback) and strips rev on draft_status", async () => {
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({
+        path: "/api/v1/doc/document/?limit=100&name=draft-example-thing",
+      })
+      .reply(
+        200,
+        JSON.stringify({
+          objects: [{ name: "draft-example-thing", rev: "02" }],
+        }),
+      );
+    fetchMock
+      .get("https://www.ietf.org")
+      .intercept({ path: "/archive/id/draft-example-thing-02.txt" })
+      .reply(200, "1. Overview\nHello draft");
+    const liveDraft = (await invoke(definitions(env), "get_draft", {
+      id: "draft-example-thing",
+    })) as any;
+    expect(liveDraft).toMatchObject({
+      id: "drafts/draft-example-thing-02",
+      live: true,
+      text: "1. Overview\nHello draft",
+    });
+    const status = (await invoke(definitions(env), "draft_status", {
+      name: "draft-example-thing-02",
+    })) as any;
+    expect(status.items[0]).toMatchObject({
+      name: "draft-example-thing",
+      rev: "02",
+    });
+  });
   it("caches summaries per content and charges the budget once", async () => {
     await gather();
     let calls = 0;

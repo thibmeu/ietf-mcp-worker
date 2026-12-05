@@ -320,6 +320,42 @@ export class Corpus extends DurableObject<Env> {
       return; // Seed store unavailable: gather cold.
     }
   }
+  /** After publishing a seed snapshot, fetch only newer mailing-list messages via IMAP. */
+  private async mailDeltaTask(
+    version: string,
+    group: string,
+  ): Promise<Task | undefined> {
+    try {
+      const res = await sharedFetch(
+        this.env,
+        api("group/group", { acronym: group }),
+        "application/json",
+        300,
+      );
+      const data = JSON.parse(res.body) as {
+        objects?: { list_email?: string }[];
+      };
+      const email = data.objects?.[0]?.list_email;
+      const list = email ? String(email).split("@")[0] : "";
+      if (!/^[a-z0-9][a-z0-9._-]+$/.test(list)) return;
+      const latest = this.ctx.storage.sql
+        .exec<{ d: string | null }>(
+          "SELECT max(date) d FROM documents WHERE version=? AND kind='threads' AND date!=''",
+          version,
+        )
+        .one().d;
+      const since =
+        latest?.slice(0, 10) ??
+        new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
+      return {
+        type: "mail",
+        url: list,
+        data: { since, append: true },
+      };
+    } catch {
+      return;
+    }
+  }
   /**
    * Import one pass of a seed bundle. The gzip stream cannot be resumed, so each
    * pass re-reads the archive and skips entries already imported; the checksum is
@@ -673,6 +709,16 @@ export class Corpus extends DurableObject<Env> {
           .toArray()[0];
       try {
         if (!next) {
+          if (job.phase === "delta") {
+            await this.ctx.storage.put("job", {
+              ...job,
+              state: "done",
+              finished: new Date().toISOString(),
+            });
+            if (this.env.VECTORS)
+              await this.ctx.storage.setAlarm(Date.now() + 250);
+            return;
+          }
           if (!job.seed && (await this.advancePhase(job))) return;
           const staged = this.ctx.storage.sql
             .exec<{ n: number }>(
@@ -686,24 +732,36 @@ export class Corpus extends DurableObject<Env> {
                 ? "Refresh produced no documents; kept the old snapshot"
                 : "Gather produced no documents",
             );
+          const version = job.id;
           this.ctx.storage.transactionSync(() => {
             this.ensurePublication();
             this.ctx.storage.sql.exec("DELETE FROM publication");
             this.ctx.storage.sql.exec(
               "INSERT INTO publication VALUES (?,?)",
-              job!.id,
+              version,
               new Date().toISOString(),
             );
             this.ctx.storage.sql.exec(
               "DELETE FROM search WHERE version != ?",
-              job!.id,
+              version,
             );
             this.ctx.storage.sql.exec(
               "DELETE FROM documents WHERE version != ?",
-              job!.id,
+              version,
             );
             this.ctx.storage.sql.exec("DELETE FROM identity_links");
           });
+          if (job.seed && job.config.group) {
+            const delta = await this.mailDeltaTask(version, job.config.group);
+            if (delta) {
+              this.ctx.storage.transactionSync(() =>
+                this.enqueue(version, delta),
+              );
+              await this.ctx.storage.put("job", { ...job, phase: "delta" });
+              await this.ctx.storage.setAlarm(Date.now() + 50);
+              return;
+            }
+          }
           await this.ctx.storage.put("job", {
             ...job,
             state: "done",
@@ -821,6 +879,24 @@ export class Corpus extends DurableObject<Env> {
           };
           await this.ctx.storage.put("job", job);
           continue;
+        }
+        // Mail delta after a published seed is best-effort: preserve the seed on IMAP errors.
+        if (job.phase === "delta") {
+          if (next)
+            this.ctx.storage.sql.exec(
+              "UPDATE tasks SET done=1 WHERE id=?",
+              next.id,
+            );
+          await this.ctx.storage.put("job", {
+            ...job,
+            state: "done",
+            skipped: [
+              ...(job.skipped ?? []),
+              `mail-delta(${taskUrl}): ${message}`,
+            ].slice(0, 100),
+            finished: new Date().toISOString(),
+          });
+          return;
         }
         this.ensurePublication();
         this.cleanStaging();

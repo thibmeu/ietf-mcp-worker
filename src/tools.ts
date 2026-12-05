@@ -87,6 +87,42 @@ export type Definition = {
   run: (args: any) => Promise<unknown>;
 };
 
+const stripDraftRev = (draft: string) => draft.replace(/-\d{2}$/, "");
+function renderDocument(
+  d: { id: string; url: string; version?: string; text: string } & Record<
+    string,
+    unknown
+  >,
+  args: { start: number; lines: number; section?: string },
+) {
+  const outline = sections(d.text);
+  if (args.section === "outline")
+    return { id: d.id, url: d.url, version: d.version, outline };
+  if (args.section) {
+    const heading = outline.find((h) => h.section === args.section);
+    if (!heading)
+      return { id: d.id, url: d.url, error: "Section not found", outline };
+    const next = outline.find(
+      (h) =>
+        h.line > heading.line && !h.section.startsWith(heading.section + "."),
+    );
+    return {
+      id: d.id,
+      url: d.url,
+      version: d.version,
+      ...windowText(
+        d.text,
+        heading.line,
+        Math.min(
+          args.lines,
+          (next?.line ?? d.text.split("\n").length + 1) - heading.line,
+        ),
+      ),
+    };
+  }
+  return { ...d, ...windowText(d.text, args.start, args.lines) };
+}
+
 export function definitions(
   env: Env,
   operator = false,
@@ -106,33 +142,62 @@ export function definitions(
   }
   async function readDocument(args: z.infer<typeof read>) {
     const d = await stub(args.corpus).get(args.id);
-    if (!d) throw new Error("Document not in the published snapshot");
-    const outline = sections(d.text);
-    if (args.section === "outline")
-      return { id: d.id, url: d.url, version: d.version, outline };
-    if (args.section) {
-      const heading = outline.find((h) => h.section === args.section);
-      if (!heading)
-        return { id: d.id, url: d.url, error: "Section not found", outline };
-      const next = outline.find(
-        (h) =>
-          h.line > heading.line && !h.section.startsWith(heading.section + "."),
-      );
-      return {
-        id: d.id,
-        url: d.url,
-        version: d.version,
-        ...windowText(
-          d.text,
-          heading.line,
-          Math.min(
-            args.lines,
-            (next?.line ?? d.text.split("\n").length + 1) - heading.line,
-          ),
-        ),
-      };
+    if (!d) throw new UserError("Document not in the published snapshot");
+    return renderDocument(d, args);
+  }
+  async function readDraft(args: {
+    corpus?: string;
+    id: string;
+    start: number;
+    lines: number;
+    section?: string;
+  }) {
+    const clean = args.id
+      .trim()
+      .replace(/^drafts\//, "")
+      .replace(/\.txt$/, "");
+    if (args.corpus) {
+      try {
+        const c = stub(args.corpus);
+        let doc = (await c.get(args.id)) ?? (await c.get(`drafts/${clean}`));
+        if (!doc && !/-\d{2}$/.test(clean)) {
+          const matches = await c.query({
+            kind: "drafts",
+            file: `drafts/${clean}-*`,
+            limit: 200,
+          });
+          doc =
+            matches.items.sort((a, b) => b.id.localeCompare(a.id))[0] ?? null;
+        }
+        if (doc) return renderDocument(doc, args);
+      } catch {
+        // Corpus not published yet; fall through to live IETF archive.
+      }
     }
-    return { ...d, ...windowText(d.text, args.start, args.lines) };
+    if (!/^draft-[a-z0-9-]+$/.test(clean))
+      throw new UserError(
+        "Draft not found in snapshot and not a valid draft name",
+      );
+    let revName = clean;
+    if (!/-\d{2}$/.test(clean)) {
+      const meta = await live(api("doc/document", { name: clean }));
+      const row = meta.items[0] as { name?: string; rev?: string } | undefined;
+      if (!row?.rev)
+        throw new UserError(`Draft "${clean}" not found in Datatracker`);
+      revName = `${row.name ?? clean}-${row.rev}`;
+    }
+    const url = `https://www.ietf.org/archive/id/${revName}.txt`;
+    const fetched = await sharedFetch(env, url, "text/plain", 3600);
+    return renderDocument(
+      {
+        id: `drafts/${revName}`,
+        url,
+        text: fetched.body,
+        live: true,
+        fetchedAt: new Date(fetched.fetchedAt).toISOString(),
+      },
+      args,
+    );
   }
   async function semantic(a: z.infer<typeof selection> & { query: string }) {
     if (!env.AI || !env.VECTORS || env.EMBEDDINGS !== "on")
@@ -362,9 +427,16 @@ export function definitions(
     },
     get_draft: {
       description:
-        "Read a gathered draft revision by ID. Use list_drafts to find IDs.",
-      schema: read,
-      run: readDocument,
+        "Read an Internet-Draft by gathered ID or draft name (e.g. 'draft-ietf-httpbis-...' with or without revision). Reads from the corpus snapshot first, falling back to live IETF archive if not gathered yet.",
+      schema: z.object({
+        corpus: Name.optional(),
+        id: text,
+        start: z.number().int().min(1).default(1),
+        lines: z.number().int().min(1).max(500).default(200),
+        section: z.string().max(80).optional(),
+      }),
+      openWorld: true,
+      run: readDraft,
     },
     get_issue: {
       description: "Read a GitHub issue or pull request by gathered record ID.",
@@ -385,10 +457,11 @@ export function definitions(
     },
     draft_status: {
       description:
-        "Current Datatracker document metadata, revision and state URIs; shared for five minutes.",
+        "Current Datatracker document metadata, revision and state URIs; shared for five minutes. Trailing -NN revision suffix is stripped automatically.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
       openWorld: true,
-      run: async (a) => live(api("doc/document", { name: a.name })),
+      run: async (a) =>
+        live(api("doc/document", { name: stripDraftRev(a.name) })),
     },
     draft_authors: {
       description:
@@ -396,22 +469,29 @@ export function definitions(
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
       openWorld: true,
       run: async (a) =>
-        live(api("doc/documentauthor", { document__name: a.name })),
+        live(
+          api("doc/documentauthor", { document__name: stripDraftRev(a.name) }),
+        ),
     },
     review_record: {
       description:
         "Live reviews and ballot records including reviewed revisions. Pagination and outages are explicit.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
       openWorld: true,
-      run: async (a) => ({
-        document: await live(api("doc/document", { name: a.name })),
-        reviews: await live(
-          api("review/reviewassignment", { review_request__doc__name: a.name }),
-        ),
-        ballots: await live(
-          api("doc/ballotpositiondocevent", { doc__name: a.name }),
-        ),
-      }),
+      run: async (a) => {
+        const draft = stripDraftRev(a.name);
+        return {
+          document: await live(api("doc/document", { name: draft })),
+          reviews: await live(
+            api("review/reviewassignment", {
+              review_request__doc__name: draft,
+            }),
+          ),
+          ballots: await live(
+            api("doc/ballotpositiondocevent", { doc__name: draft }),
+          ),
+        };
+      },
     },
     meeting_schedule: {
       description:
