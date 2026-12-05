@@ -289,17 +289,7 @@ export function definitions(
       schema: selection.extend({
         chars: z.number().int().min(0).max(20000).default(2000),
       }),
-      run: async (a) => {
-        const result = await stub(a.corpus).query(a);
-        return {
-          ...result,
-          items: result.items.map((d) => ({
-            ...d,
-            text: d.text.slice(0, a.chars),
-            partial: d.text.length > a.chars,
-          })),
-        };
-      },
+      run: async (a) => stub(a.corpus).query(a, a.chars),
     },
     count: {
       description:
@@ -312,7 +302,7 @@ export function definitions(
         "Page through record identifiers and citation URLs without bodies.",
       schema: selection,
       run: async (a) => {
-        const result = await stub(a.corpus).query(a);
+        const result = await stub(a.corpus).query(a, 0);
         return {
           ...result,
           items: result.items.map(({ id, kind, title, url, date }) => ({
@@ -375,8 +365,20 @@ export function definitions(
         "Structured catalogue of issues, pulls, threads, people, meetings, ballots or timeline. Paginated and filterable.",
       schema: selection,
       run: async (a) => {
-        const page = await stub(a.corpus).query(a);
-        return { ...page, items: page.items.map(({ text, ...d }) => d) };
+        const page = await stub(a.corpus).query(a, 0);
+        return {
+          ...page,
+          items: page.items.map((item) => {
+            const {
+              text: _t,
+              partial: _p,
+              ...d
+            } = item as typeof item & {
+              partial?: boolean;
+            };
+            return d;
+          }),
+        };
       },
     },
     list_labels: {
@@ -384,10 +386,13 @@ export function definitions(
         "Labels on a page of issue records; page through to exhaust the catalogue.",
       schema: selection,
       run: async (a) => {
-        const page = await stub(a.corpus).query({ ...a, kind: "issues" });
+        const page = await stub(a.corpus).query({ ...a, kind: "issues" }, 0);
         return {
           labels: [...new Set(page.items.flatMap((d) => d.labels as string[]))],
           nextOffset: page.nextOffset,
+          ...("truncated" in page && page.truncated
+            ? { truncated: true, reason: page.reason }
+            : {}),
         };
       },
     },
@@ -395,8 +400,20 @@ export function definitions(
       description: "Gathered draft revisions and lifecycle metadata.",
       schema: selection,
       run: async (a) => {
-        const page = await stub(a.corpus).query({ ...a, kind: "drafts" });
-        return { ...page, items: page.items.map(({ text, ...d }) => d) };
+        const page = await stub(a.corpus).query({ ...a, kind: "drafts" }, 0);
+        return {
+          ...page,
+          items: page.items.map((item) => {
+            const {
+              text: _t,
+              partial: _p,
+              ...d
+            } = item as typeof item & {
+              partial?: boolean;
+            };
+            return d;
+          }),
+        };
       },
     },
     get_draft: {
@@ -884,21 +901,12 @@ export function definitions(
     openWorld: true,
     run: async (a) => {
       const target = stub(a.name);
+      let publicBudget: number | undefined;
       if (!operator) {
         if (["rfcs", "groups"].includes(a.name))
           throw new UserError(
             "The RFC series and groups mirrors are operator-managed",
           );
-        const status = await target.status();
-        if (status.job?.state === "running")
-          return { ...status.job, joined: true };
-        const finished = Date.parse(status.job?.finished ?? "");
-        if (
-          status.publication.length &&
-          status.job?.state === "done" &&
-          Date.now() - finished < 86400_000
-        )
-          return { reused: true, ...status };
         // Public callers cannot rewrite a corpus the operator configured.
         const known = (await registry.list()).find((c) => c.name === a.name);
         if (known) {
@@ -916,19 +924,14 @@ export function definitions(
             ...(a.since ? { since: a.since } : {}),
           };
         }
-        const daily = Number(env.DAILY_GATHERS ?? "20");
-        if (
-          !Number.isSafeInteger(daily) ||
-          daily < 1 ||
-          !(await registry.reserveExecution(daily, "gather"))
-        )
-          throw new UserError(
-            "Daily shared gather budget reached; existing corpora remain readable.",
-          );
+        publicBudget = Number(env.DAILY_GATHERS ?? "20");
       }
-      // Register only configs that start, so cron never retries a bad one.
-      const job = await target.start(a);
-      await registry.register(a);
+      // Reuse check and quota reservation happen atomically inside target.start()'s writer mutex.
+      const job = await target.start(
+        a,
+        publicBudget !== undefined ? { publicBudget } : undefined,
+      );
+      if (!("reused" in job) && !("joined" in job)) await registry.register(a);
       return job;
     },
   };

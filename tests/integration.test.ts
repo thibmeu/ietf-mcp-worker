@@ -18,7 +18,7 @@ const responses = new Map<
   string,
   {
     status: number;
-    body: string | Uint8Array<ArrayBuffer>;
+    body: string | Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>;
     headers?: Record<string, string>;
   }[]
 >();
@@ -27,7 +27,7 @@ const fetchMock = {
     intercept: ({ path }: { path: string }) => ({
       reply: (
         status: number,
-        body: string | Uint8Array<ArrayBuffer>,
+        body: string | Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>,
         options?: { headers: Record<string, string> },
       ) => {
         const key = origin + path;
@@ -148,7 +148,9 @@ describe("shared storage and publication", () => {
   it("joins a running job and retains the old publication after a failed refresh", async () => {
     const c = await gather();
     const old = (await c.overview()).version;
-    const started = await c.start({ name: "test-rfc", rfcs: [99999] });
+    const started = (await c.start({ name: "test-rfc", rfcs: [99999] })) as {
+      id: string;
+    };
     expect(await c.start({ name: "test-rfc", rfcs: [99999] })).toMatchObject({
       id: started.id,
       joined: true,
@@ -656,18 +658,207 @@ describe("seed snapshots", () => {
         ],
       ]),
     );
-  it("publishes a verified seed cleanly without starting an immediate cold gather", async () => {
-    await seedStore("seedwg", await bundle());
+  it("verifies a single seed download across checkpoints, stages mail delta before publication, and keeps published versions immutable", async () => {
+    const many = Array.from(
+      { length: 1502 },
+      (_, i) =>
+        `### [${i + 1}] 2026-01-01 10:00 — Ann Author\n\nmsg ${i + 1}\n`,
+    ).join("\n");
+    const bigBundle = await gzip(
+      tar([
+        ["documents.json", "{}"],
+        ["files/threads/2026-01-01-hello.md", `# Hello\n\n${many}`],
+        ["files/drafts/draft-ietf-x-00.txt", "Draft text"],
+        [
+          "topics.json",
+          JSON.stringify({ clusters: [{ label: "hello", size: 1 }] }),
+        ],
+      ]),
+    );
+    await seedStore("seedwg", bigBundle);
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({ path: "/api/v1/group/group/?acronym=seedwg&limit=100" })
+      .reply(
+        200,
+        JSON.stringify({ objects: [{ list_email: "seedwg@ietf.org" }] }),
+      );
+    vi.spyOn(SharedFetch.prototype, "mail")
+      .mockResolvedValueOnce({
+        epoch: "42",
+        next: 10,
+        docs: [
+          {
+            id: "mail/seedwg/10",
+            kind: "threads",
+            title: "Delta 1",
+            text: "first delta message",
+            url: "https://mailarchive.ietf.org/arch/msg/seedwg/10",
+            date: "2026-01-03T00:00:00Z",
+            author: "Ann Author",
+            thread: "Delta 1",
+          },
+        ],
+      })
+      .mockResolvedValueOnce({
+        epoch: "42",
+        next: null,
+        docs: [
+          {
+            id: "mail/seedwg/11",
+            kind: "threads",
+            title: "Delta 2",
+            text: "second delta message",
+            url: "https://mailarchive.ietf.org/arch/msg/seedwg/11",
+            date: "2026-01-04T00:00:00Z",
+            author: "Bob Builder",
+            thread: "Delta 2",
+          },
+        ],
+      });
     const c = corpusClient(env, "seedwg");
     expect(await c.start({ name: "seedwg" })).toMatchObject({ seed: true });
-    await alarm("seedwg"); // import pass
-    await alarm("seedwg"); // publish
-    expect((await c.count({ kind: "threads" })).count).toBe(2);
-    expect((await c.count({ kind: "topics" })).count).toBe(1);
-    expect((await c.get("drafts/draft-ietf-x-00"))?.text).toBe("Draft text");
+    await alarm("seedwg"); // pass 1: download once, verify SHA-256, write 1502 thread msgs & checkpoint
+    expect((await c.status()).publication).toEqual([]);
+    await alarm("seedwg"); // pass 2: unpack remaining draft + topics from local seed_blob (no 2nd download!)
+    expect((await c.status()).publication).toEqual([]);
+    await alarm("seedwg"); // enqueue mail delta into staging (phase = "delta"); still unpublished
+    const mid = await c.status();
+    expect(mid.job).toMatchObject({ state: "running", phase: "delta" });
+    expect(mid.pending).toBe(1);
+    expect(mid.publication).toEqual([]);
+    await alarm("seedwg"); // runs both delta batches and publishes atomically once complete
     const status = await c.status();
     expect(status.publication).toHaveLength(1);
+    expect(status.pending).toBe(0);
     expect(status.job).toMatchObject({ state: "done", seed: true });
+    expect((await c.count({ kind: "threads" })).count).toBe(1504);
+    expect((await c.count({ kind: "topics" })).count).toBe(1);
+    expect((await c.get("drafts/draft-ietf-x-00"))?.text).toBe("Draft text");
+    expect((await c.get("mail/seedwg/11"))?.text).toBe("second delta message");
+  });
+  it("cancelling an in-flight seed read never publishes partial rows", async () => {
+    const bytes = await bundle();
+    const store = fetchMock.get("https://seed-store.mnot.net");
+    store.intercept({ path: "/v11/index.json" }).reply(
+      200,
+      JSON.stringify({
+        schema_version: 11,
+        corpora: [{ name: "cancelseed" }],
+      }),
+    );
+    store.intercept({ path: "/v11/cancelseed/manifest.json" }).reply(
+      200,
+      JSON.stringify({
+        version: "20261122T234039Z",
+        bundle: "cancelseed/cancelseed-20261122T234039Z.tar.gz",
+        bundle_sha256: await sha256(bytes),
+      }),
+    );
+    let step = 0;
+    store
+      .intercept({ path: "/v11/cancelseed/cancelseed-20261122T234039Z.tar.gz" })
+      .reply(
+        200,
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            if (step === 0) {
+              step = 1;
+              controller.enqueue(bytes.subarray(0, 16));
+              return;
+            }
+            // Cancel the job while seedPass is mid-read, then deliver the rest of the archive.
+            await corpusClient(env, "cancelseed").stop();
+            controller.enqueue(bytes.subarray(16));
+            controller.close();
+          },
+        }),
+      );
+    const c = corpusClient(env, "cancelseed");
+    await c.start({ name: "cancelseed" });
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("cancelseed"));
+    await runDurableObjectAlarm(stub);
+    await runDurableObjectAlarm(stub);
+    const status = await c.status();
+    expect(status.job?.state).toBe("cancelled");
+    expect(status.publication).toEqual([]);
+  });
+  it("projects catalogue reads in SQLite without returning bodies and reports offset cap instead of invalid nextOffset", async () => {
+    const c = await gather("proj-test", "A".repeat(5000));
+    const cat = await c.query({}, 0);
+    expect(cat.items[0].text).toBe("");
+    expect((cat.items[0] as any).partial).toBe(true);
+    const sliced = await c.query({}, 10);
+    expect(sliced.items[0].text).toBe("A".repeat(10));
+    expect((sliced.items[0] as any).partial).toBe(true);
+    // Test boundary at MAX_OFFSET (100,000) with one extra matching record.
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("cap-test"));
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
+      );
+      state.storage.transactionSync(() => {
+        state.storage.sql.exec(
+          "INSERT INTO publication VALUES ('v1','2026-01-01')",
+        );
+        for (let i = 0; i < 100_002; i++) {
+          state.storage.sql.exec(
+            "INSERT INTO documents VALUES ('v1',?,'drafts','t','x','u','2026-01-01','','','','','[]','{}','h')",
+            `d/${String(i).padStart(6, "0")}`,
+          );
+        }
+      });
+    });
+    const cap = corpusClient(env, "cap-test");
+    const lastPage = await cap.query({ offset: 100_000, limit: 1 }, 0);
+    expect(lastPage.items).toHaveLength(1);
+    expect(lastPage.nextOffset).toBeNull();
+    expect((lastPage as any).truncated).toBe(true);
+    expect((lastPage as any).reason).toContain("100000");
+    const grepLast = await cap.grep("x", { offset: 100_000, limit: 1 });
+    expect(grepLast.nextOffset).toBeNull();
+    expect((grepLast as any).truncated).toBe(true);
+    const scanLast = await cap.scan("x", true, { offset: 100_000, limit: 1 });
+    expect(scanLast.nextOffset).toBeNull();
+    expect((scanLast as any).truncated).toBe(true);
+  });
+  it("spends only one gather budget reservation when two public callers start the same corpus concurrently", async () => {
+    const dt = fetchMock.get("https://datatracker.ietf.org");
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=racewg&limit=100",
+    }).reply(
+      200,
+      JSON.stringify({ objects: [{ acronym: "racewg", name: "Race WG" }] }),
+    );
+    const store = fetchMock.get("https://seed-store.mnot.net");
+    const bytes = await gzip(
+      tar([["files/drafts/draft-ietf-racewg-00.txt", "Draft text"]]),
+    );
+    store
+      .intercept({ path: "/v11/index.json" })
+      .reply(
+        200,
+        JSON.stringify({ schema_version: 11, corpora: [{ name: "racewg" }] }),
+      );
+    store.intercept({ path: "/v11/racewg/manifest.json" }).reply(
+      200,
+      JSON.stringify({
+        version: "20261122T234039Z",
+        bundle: "racewg/racewg-20261122T234039Z.tar.gz",
+        bundle_sha256: await sha256(bytes),
+      }),
+    );
+    const limited = { ...env, DAILY_GATHERS: "1" };
+    const [a, b] = (await Promise.all([
+      invoke(definitions(limited), "start_gather", { name: "racewg" }),
+      invoke(definitions(limited), "start_gather", { name: "racewg" }),
+    ])) as any[];
+    expect(a.id).toBe(b.id);
+    expect([Boolean(a.joined), Boolean(b.joined)].sort()).toEqual([
+      false,
+      true,
+    ]);
+    await corpusClient(env, "racewg").stop();
   });
   it("rejects a bundle whose checksum does not match the manifest", async () => {
     await seedStore("badseed", await bundle(), "0".repeat(64));
