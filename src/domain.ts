@@ -77,6 +77,7 @@ export type Job = {
   id: string;
   state: "running" | "done" | "failed" | "cancelled";
   started: string;
+  updated?: string;
   finished?: string;
   completed: number;
   error?: string;

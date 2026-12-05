@@ -34,5 +34,5 @@
     },
   ],
   "observability": { "enabled": true, "head_sampling_rate": 0.01 },
-  "limits": { "cpu_ms": 10000 },
+  "limits": { "cpu_ms": 30000 },
 }

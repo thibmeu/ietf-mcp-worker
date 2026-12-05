@@ -239,7 +239,7 @@ export class Corpus extends DurableObject<Env> {
       !["rfcs", "groups"].includes(config.name)
     )
       config = { ...config, group: config.name };
-    const running = await this.ctx.storage.get<Job>("job");
+    const running = await this.reconcileDeadJob();
     if (running?.state === "running") return { ...running, joined: true };
     this.ensurePublication();
     const bare =
@@ -356,10 +356,31 @@ export class Corpus extends DurableObject<Env> {
       return;
     }
   }
+  private async reconcileDeadJob(): Promise<Job | undefined> {
+    const job = await this.ctx.storage.get<Job>("job");
+    if (!job || job.state !== "running") return job;
+    const alarm = await this.ctx.storage.getAlarm();
+    const last = Date.parse(job.updated ?? job.started);
+    if (alarm === null && Date.now() - last > 60_000) {
+      const failed: Job = {
+        ...job,
+        state: "failed",
+        error:
+          "Gather interrupted before completion (worker resource limit); retry.",
+        finished: new Date().toISOString(),
+      };
+      this.ensurePublication();
+      this.cleanStaging();
+      await this.ctx.storage.put("job", failed);
+      return failed;
+    }
+    return job;
+  }
   /**
    * Import one pass of a seed bundle. The gzip stream cannot be resumed, so each
    * pass re-reads the archive and skips entries already imported; the checksum is
-   * verified on the pass that reaches the end.
+   * verified on the pass that reaches the end. Hashes in-line via TransformStream
+   * so backpressure prevents tee() from buffering 120 MB bundles in isolate RAM.
    */
   private async seedPass(job: Job, taskId: number, task: Task) {
     const data = task.data as { sha256: string; done: number };
@@ -371,35 +392,48 @@ export class Corpus extends DurableObject<Env> {
       await response.body?.cancel();
       throw new Error(`Seed store returned ${response.status}`);
     }
-    const [hashing, reading] = response.body.tee();
     const digest = new (
       crypto as unknown as { DigestStream: typeof DigestStream }
     ).DigestStream("SHA-256");
-    const abort = new AbortController();
-    const hashed = hashing.pipeTo(digest, { signal: abort.signal });
-    hashed.catch(() => {});
+    const writer = digest.getWriter();
+    let finishHash!: () => void;
+    const hashed = new Promise<void>((resolve) => {
+      finishHash = resolve;
+    });
+    const metered = response.body.pipeThrough(
+      new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+        async transform(chunk, controller) {
+          await writer.write(chunk);
+          controller.enqueue(chunk);
+        },
+        async flush() {
+          await writer.close();
+          finishHash();
+        },
+      }),
+    );
     let budget = 0,
       resumeAt: number | undefined,
       batch: Document[] = [];
     for await (const entry of tarFiles(
-      reading.pipeThrough(new DecompressionStream("gzip")),
+      metered.pipeThrough(new DecompressionStream("gzip")),
       (index, path, size) => index >= data.done && seedWanted(path, size),
     )) {
       batch.push(...seedDocuments(job.config.name, entry.path, entry.text));
       budget += entry.text.length;
-      if (batch.length >= 200) {
+      if (batch.length >= 100) {
         await this.writeDocs(job.id, batch);
         batch = [];
       }
-      // Bounded work per alarm keeps each pass inside the CPU limit.
-      if (budget > 16_000_000) {
+      // Bounded work per alarm keeps each pass well inside CPU and memory limits.
+      if (budget > 8_000_000) {
         resumeAt = entry.index + 1;
         break;
       }
     }
     await this.writeDocs(job.id, batch);
     if (resumeAt !== undefined) {
-      abort.abort();
+      await writer.abort().catch(() => {});
       this.ctx.storage.sql.exec(
         "UPDATE tasks SET task=? WHERE id=?",
         JSON.stringify({ ...task, data: { ...data, done: resumeAt } }),
@@ -414,7 +448,11 @@ export class Corpus extends DurableObject<Env> {
         throw new Error("Seed bundle checksum mismatch");
       this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", taskId);
     }
-    await this.ctx.storage.put("job", { ...job, completed: job.completed + 1 });
+    await this.ctx.storage.put("job", {
+      ...job,
+      completed: job.completed + 1,
+      updated: new Date().toISOString(),
+    });
     await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private insert(version: string, docs: (Document & { hash: string })[]) {
@@ -636,7 +674,7 @@ export class Corpus extends DurableObject<Env> {
   async status() {
     this.ensurePublication();
     return {
-      job: await this.ctx.storage.get<Job>("job"),
+      job: await this.reconcileDeadJob(),
       publication: this.ctx.storage.sql
         .exec("SELECT * FROM publication")
         .toArray(),
@@ -853,7 +891,11 @@ export class Corpus extends DurableObject<Env> {
             next.id,
           );
         });
-        job = { ...job, completed: job.completed + 1 };
+        job = {
+          ...job,
+          completed: job.completed + 1,
+          updated: new Date().toISOString(),
+        };
         await this.ctx.storage.put("job", job);
       } catch (error) {
         const current = await this.ctx.storage.get<Job>("job");
