@@ -17,10 +17,13 @@ import { api, DT, parsePage } from "./sources";
 import skillFiles from "./skills.json";
 import {
   buildVectorFilter,
+  EMBED_TIMEOUT_MS,
+  EmbedTimeoutError,
   embedPassageQuery,
   embedQuery,
   MAX_TOPK,
   SKIP_INDEX_KINDS,
+  withTimeout,
 } from "./embeddings";
 import type { ChunkHit } from "./corpus";
 
@@ -392,11 +395,14 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       args,
     );
   }
+  const CONSENSUS_NOTE =
+    "Search hits are ranked excerpts, not a measure of group consensus; check chair statements and read_ietf_interpretation_norms before characterizing consensus.";
   async function lexicalFallback(
     a: z.infer<typeof selection> & { query: string },
     reason:
       | "disabled"
       | "embed_failed"
+      | "embedding_timeout"
       | "vectorize_failed"
       | "vectorize_empty"
       | "unindexed_corpus"
@@ -415,7 +421,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       mode: "lexical_fallback" as const,
       reason,
       ...(extra?.indexing ? { indexing: extra.indexing } : {}),
-      warning,
+      warning: `${warning} ${CONSENSUS_NOTE}`,
     };
   }
   async function semantic(
@@ -423,6 +429,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     opts?: {
       vector?: number[];
       embedFailed?: boolean;
+      embedTimedOut?: boolean;
       passage?: boolean;
       excludeId?: string;
     },
@@ -443,6 +450,13 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       );
     let vector = opts?.vector;
     if (!vector) {
+      if (opts?.embedTimedOut)
+        return lexicalFallback(
+          a,
+          "embedding_timeout",
+          "Query embedding timed out; this result uses lexical ranking.",
+          { excludeId: opts?.excludeId },
+        );
       if (opts?.embedFailed)
         return lexicalFallback(
           a,
@@ -454,7 +468,14 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         vector = opts?.passage
           ? await embedPassageQuery(env, a.query)
           : await embedQuery(env, a.query);
-      } catch {
+      } catch (err) {
+        if (err instanceof EmbedTimeoutError)
+          return lexicalFallback(
+            a,
+            "embedding_timeout",
+            "Query embedding timed out; this result uses lexical ranking.",
+            { excludeId: opts?.excludeId },
+          );
         return lexicalFallback(
           a,
           "embed_failed",
@@ -464,15 +485,21 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       }
     }
     const filter = buildVectorFilter(a);
-    const topK = Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+    const hasPostFilter = Boolean(
+      a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
+    );
+    const topK = hasPostFilter ? MAX_TOPK : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
     let matches: VectorizeMatches;
     try {
-      matches = await env.VECTORS.query(vector, {
-        namespace: a.corpus,
-        topK,
-        returnMetadata: "all",
-        ...(filter ? { filter } : {}),
-      });
+      matches = await withTimeout(
+        env.VECTORS.query(vector, {
+          namespace: a.corpus,
+          topK,
+          returnMetadata: "all",
+          ...(filter ? { filter } : {}),
+        }),
+        Math.max(EMBED_TIMEOUT_MS, 4000),
+      );
     } catch {
       return lexicalFallback(
         a,
@@ -497,32 +524,43 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         endLine: Number.isFinite(endLine) && endLine >= 1 ? endLine : 1,
       });
     }
-    // Single DO RPC: DO errors propagate instead of silently falling back.
-    const resolved = await stub(a.corpus).resolveChunks(hits, a);
+    // Single DO RPC: resolves Vectorize hits and fuses with pre-filtered SQLite FTS5 via RRF.
+    const lexQuery = opts?.passage ? undefined : a.query;
+    const resolved = await stub(a.corpus).resolveChunks(hits, a, lexQuery);
     const indexing = {
       indexed: resolved.indexed,
       eligible: resolved.eligible,
     };
+    const fallbackFromResolved = (
+      reason: "unindexed_corpus" | "vectorize_empty",
+      warning: string,
+    ) =>
+      lexQuery
+        ? {
+            items: opts?.excludeId
+              ? resolved.items.filter((x) => x.id !== opts.excludeId)
+              : resolved.items,
+            version: resolved.version,
+            mode: "lexical_fallback" as const,
+            reason,
+            indexing,
+            exhaustive: false,
+            warning: `${warning} ${CONSENSUS_NOTE}`,
+          }
+        : lexicalFallback(a, reason, warning, { excludeId: opts?.excludeId, indexing });
     if (resolved.eligible > 0 && resolved.indexed === 0)
-      return lexicalFallback(
-        a,
+      return fallbackFromResolved(
         "unindexed_corpus",
         "Corpus is not yet vector-indexed; this result uses lexical ranking while background indexing runs.",
-        { excludeId: opts?.excludeId, indexing },
       );
-    const hasPostFilter = Boolean(
-      a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
-    );
     if (
-      resolved.items.length === 0 &&
+      resolved.semanticCount === 0 &&
       resolved.eligible > 0 &&
       (matches.matches.length === 0 || (hits.length > 0 && !hasPostFilter && !opts?.excludeId))
     )
-      return lexicalFallback(
-        a,
+      return fallbackFromResolved(
         "vectorize_empty",
         "Vector search returned no matches for the current snapshot; this result uses lexical ranking.",
-        { excludeId: opts?.excludeId, indexing },
       );
     if (resolved.indexed < resolved.eligible)
       return {
@@ -532,8 +570,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         reason: "partially_indexed" as const,
         indexing,
         exhaustive: false,
-        warning:
-          "Vector indexing is still in progress; results cover only the indexed subset and a miss is not evidence of absence.",
+        warning: `Vector indexing is still in progress (hybrid search fused with lexical index); a miss is not evidence of absence. ${CONSENSUS_NOTE}`,
       };
     return {
       items: resolved.items,
@@ -541,8 +578,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       mode: "semantic" as const,
       indexing,
       exhaustive: false,
-      warning:
-        "Vector search is eventually consistent and ranks passages; a miss is not evidence of absence.",
+      warning: `Hybrid semantic+lexical search is eventually consistent and ranks passages; a miss is not evidence of absence. ${CONSENSUS_NOTE}`,
     };
   }
   const defs: Record<string, Definition> = {
@@ -703,16 +739,36 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     },
     get_issue: {
       description:
-        "Read a GitHub issue or pull request by gathered record ID or issue number (e.g. '16' or 'issues/org-repo/16').",
-      schema: read,
+        "Read a GitHub issue or pull request by record ID or bare number (e.g. id='issues/org/repo/163' or number=163, optionally with repo='org/repo').",
+      schema: corpus.extend({
+        id: text.optional(),
+        number: z.union([z.number().int().positive(), z.string().regex(/^#?\d+$/)]).optional(),
+        repo: z.string().min(1).max(200).optional(),
+        start: z.number().int().min(1).default(1),
+        lines: z.number().int().min(1).max(500).default(200),
+        section: z.string().max(80).optional(),
+      }),
       run: async (a) => {
+        const ref = a.id?.trim() ?? (a.number !== undefined ? String(a.number) : "");
+        if (!ref) throw new UserError("Provide either id or number");
         const c = stub(a.corpus);
-        const direct = await c.get(a.id, /^https?:\/\//i.test(a.id));
-        if (direct) return renderDocument(direct, a);
-        const num = /^#?(\d+)$/.exec(a.id.trim())?.[1];
+        if (a.id) {
+          const direct = await c.get(a.id, /^https?:\/\//i.test(a.id));
+          if (direct) return renderDocument(direct, a);
+        }
+        const num = /^#?(\d+)$/.exec(ref)?.[1];
         if (num) {
+          const repo = a.repo
+            ?.trim()
+            .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
+            .replace(/\/+$/, "");
           for (const kind of ["issues", "pulls"] as const) {
-            const matches = await c.query({ kind, file: `${kind}/*/${num}`, limit: 10 }, 0);
+            if (repo) {
+              const exact = await c.get(`${kind}/${repo}/${num}`);
+              if (exact) return renderDocument(exact, a);
+            }
+            const file = repo ? `${kind}/*${repo}*/${num}` : `${kind}/*/${num}`;
+            const matches = await c.query({ kind, file, limit: 10 }, 0);
             if (matches.items.length === 1) {
               const doc = await c.get(matches.items[0].id);
               if (doc) return renderDocument(doc, a);
@@ -727,7 +783,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
                 if (doc) return renderDocument(doc, a);
               }
               throw new UserError(
-                `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")}`,
+                `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")} (pass repo or full id)`,
               );
             }
           }
@@ -1618,11 +1674,13 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     run: async (a) => {
       let vector: number[] | undefined;
       let embedFailed = false;
+      let embedTimedOut = false;
       if (env.AI && env.VECTORS && env.EMBEDDINGS === "on") {
         try {
           vector = await embedQuery(env, a.query);
-        } catch {
-          embedFailed = true;
+        } catch (err) {
+          if (err instanceof EmbedTimeoutError) embedTimedOut = true;
+          else embedFailed = true;
         }
       }
       return Promise.all(
@@ -1630,7 +1688,10 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
           try {
             return {
               corpus,
-              ...(await semantic({ ...a, corpus, offset: 0 }, { vector, embedFailed })),
+              ...(await semantic(
+                { ...a, corpus, offset: 0 },
+                { vector, embedFailed, embedTimedOut },
+              )),
             };
           } catch (error) {
             return { corpus, error: publicError(error, operator) };

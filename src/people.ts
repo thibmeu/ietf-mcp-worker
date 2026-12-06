@@ -23,6 +23,23 @@ export const normalName = (alias: string) =>
 
 export const mailAddress = address;
 
+const BOT_EMAIL_RE =
+  /^(?:internet-drafts|noreply|no-reply|iesg-secretary|session-request|agenda|datatracker|ietf-secretariat|mailman-owner)@ietf\.org$|^(?:rfc-editor|errata)@rfc-editor\.org$|^iana@iana\.org$|^(?:noreply|no-reply|notifications|dependabot|github-actions)@|-(?:bounces|request|owner)@/i;
+const BOT_NAME_RE = /\[bot\]$|^internet-drafts@ietf\.org$|^ietf[- ]secretariat$/i;
+
+/** Detect IETF/GitHub automated infrastructure accounts so real participants sort first. */
+export function isAutomatedIdentity(
+  name: string,
+  emails: string[] = [],
+  aliases: string[] = [],
+): boolean {
+  if (BOT_NAME_RE.test(name.trim())) return true;
+  if (emails.some((e) => BOT_EMAIL_RE.test(e.trim()))) return true;
+  if (aliases.some((a) => BOT_NAME_RE.test(a.trim()) || BOT_EMAIL_RE.test(address(a) ?? a.trim())))
+    return true;
+  return false;
+}
+
 const ROLE_SLUGS: Record<string, string> = {
   chair: "Chair",
   ad: "Area Director",
@@ -209,6 +226,7 @@ export function peopleDocuments(
       for (const e of p.emails) for (const r of rolesByKey.get(`email:${e}`) ?? []) roleSet.add(r);
     }
     const roles = [...roleSet];
+    const automated = isAutomatedIdentity(p.name, p.emails, p.aliases);
     return {
       id,
       kind: "people",
@@ -230,6 +248,7 @@ export function peopleDocuments(
         github: p.github,
         records: p.records,
         roles,
+        ...(automated ? { automated: true } : {}),
         linkedBy: p.personId ? "datatracker" : "name",
       },
     };

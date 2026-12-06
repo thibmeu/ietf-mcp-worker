@@ -28,7 +28,6 @@ declare const __BUILD_TIME__: string | undefined;
 const LAST_MODIFIED =
   typeof __BUILD_TIME__ === "string" ? __BUILD_TIME__ : new Date().toUTCString();
 const LAST_MODIFIED_MS = Math.floor(Date.parse(LAST_MODIFIED) / 1000) * 1000;
-const NOT_FOUND_BYTES = new TextEncoder().encode("Not found\n");
 const LANDING_BYTES = new TextEncoder().encode(LANDING_HTML);
 const LANDING_MD_BYTES = new TextEncoder().encode(LANDING_MD);
 const STYLE_BYTES = new TextEncoder().encode(LANDING_CSS);
@@ -201,19 +200,44 @@ function isNotModified(request: Request, etag: string, lastModifiedMs: number): 
   return false;
 }
 
-function textResponse(
-  body: string | Uint8Array<ArrayBuffer>,
+const PROBLEM_TITLES: Record<number, string> = {
+  400: "Bad Request",
+  401: "Unauthorized",
+  403: "Forbidden",
+  404: "Not Found",
+  405: "Method Not Allowed",
+  413: "Content Too Large",
+  429: "Too Many Requests",
+  500: "Internal Server Error",
+};
+
+/** RFC 9457 Problem Details response for HTTP-layer errors. */
+function problemResponse(
   status: number,
-  head = false,
-  extraHeaders?: Record<string, string>,
+  detail: string,
+  instance: string,
+  opts: {
+    head?: boolean;
+    headers?: Record<string, string>;
+    ext?: Record<string, unknown>;
+  } = {},
 ): Response {
-  const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
-  return new Response(head ? null : bytes, {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify({
+      type: "about:blank",
+      title: PROBLEM_TITLES[status] ?? "Error",
+      status,
+      detail,
+      instance,
+      ...opts.ext,
+    }),
+  );
+  return new Response(opts.head ? null : bytes, {
     status,
     headers: {
-      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Type": "application/problem+json",
       "Content-Length": String(bytes.byteLength),
-      ...extraHeaders,
+      ...opts.headers,
     },
   });
 }
@@ -344,6 +368,13 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
         const callHost = async (name: unknown, args: unknown) => {
           if (++calls > 40) throw new UserError("Host call budget exhausted");
           if (typeof name !== "string") throw new UserError("Operation name must be a string");
+          if (name === "search") {
+            const parsed = z
+              .object({ query: z.string().max(200).optional() })
+              .strict()
+              .parse(args ?? {});
+            return discover(defs, parsed.query ?? "");
+          }
           return invoke(defs, name, args);
         };
         const daily = Number(env.DAILY_EXECUTIONS ?? "100");
@@ -499,9 +530,12 @@ export default {
           allow: "GET, HEAD, OPTIONS",
         });
       if (method !== "GET" && !isHead)
-        return finalize(textResponse("Method not allowed", 405), {
-          allow: "GET, HEAD, OPTIONS",
-        });
+        return finalize(
+          problemResponse(405, "GET or HEAD required.", url.pathname, { head: isHead }),
+          {
+            allow: "GET, HEAD, OPTIONS",
+          },
+        );
       return finalize(
         new Response(isHead ? null : HEALTH_BYTES, {
           status: 200,
@@ -562,15 +596,21 @@ export default {
                   vary: undefined,
                 }
               : undefined;
-      if (!staticAsset) return finalize(textResponse(NOT_FOUND_BYTES, 404, isHead));
+      if (!staticAsset)
+        return finalize(
+          problemResponse(404, "Resource not found.", url.pathname, { head: isHead }),
+        );
       if (method === "OPTIONS")
         return finalize(new Response(null, { status: 204 }), {
           allow: "GET, HEAD, OPTIONS",
         });
       if (method !== "GET" && !isHead)
-        return finalize(textResponse("Method not allowed", 405), {
-          allow: "GET, HEAD, OPTIONS",
-        });
+        return finalize(
+          problemResponse(405, "GET or HEAD required.", url.pathname, { head: isHead }),
+          {
+            allow: "GET, HEAD, OPTIONS",
+          },
+        );
       const cache = "public, max-age=300, stale-while-revalidate=86400";
       const cdnCache = "public, max-age=3600, stale-while-revalidate=86400";
       const validators: Record<string, string> = {
@@ -607,24 +647,21 @@ export default {
       });
     const origin = request.headers.get("origin");
     if (isAdmin && origin && origin !== url.origin)
-      return finalize(textResponse("Origin not allowed", 403, isHead));
+      return finalize(problemResponse(403, "Origin not allowed.", url.pathname, { head: isHead }));
     const operator = await isOperator(env, ctx);
     if (isAdmin && !operator)
-      return finalize(textResponse("Cloudflare Access authentication required", 401, isHead));
+      return finalize(
+        problemResponse(401, "Cloudflare Access authentication required.", url.pathname, {
+          head: isHead,
+        }),
+      );
     if (isMcp && method !== "POST")
       return finalize(
-        new Response(
-          isHead
-            ? null
-            : JSON.stringify({
-                jsonrpc: "2.0",
-                error: { code: -32000, message: "Method not allowed." },
-                id: null,
-              }),
-          {
-            status: 405,
-            headers: { "Content-Type": "application/json" },
-          },
+        problemResponse(
+          405,
+          "This stateless MCP endpoint accepts POST requests only (no SSE GET stream).",
+          url.pathname,
+          { head: isHead },
         ),
         { cors: true, allow: "POST, OPTIONS" },
       );
@@ -633,7 +670,7 @@ export default {
         allow: "GET, HEAD, OPTIONS",
       });
     if (isAdminDashboard && method !== "GET" && !isHead)
-      return finalize(textResponse("GET required", 405, isHead), {
+      return finalize(problemResponse(405, "GET required.", url.pathname, { head: isHead }), {
         allow: "GET, HEAD, OPTIONS",
       });
     if (adminOp && method === "OPTIONS")
@@ -641,38 +678,37 @@ export default {
         allow: "POST, OPTIONS",
       });
     if (adminOp && method !== "POST")
-      return finalize(textResponse("POST required", 405, isHead), {
+      return finalize(problemResponse(405, "POST required.", url.pathname, { head: isHead }), {
         allow: "POST, OPTIONS",
       });
     if (!operator) {
       const key = request.headers.get("CF-Connecting-IP") ?? "local";
       if (!(await env.RATE_LIMIT.limit({ key })).success) {
-        const limited = isMcp
-          ? Response.json(
-              { error: "Rate limit exceeded" },
-              { status: 429, headers: { "Retry-After": "60" } },
-            )
-          : textResponse("Rate limit exceeded", 429, false, {
-              "Retry-After": "60",
-            });
-        return finalize(limited, { cors: isMcp });
+        return finalize(
+          problemResponse(429, "Rate limit exceeded; retry after 60 seconds.", url.pathname, {
+            headers: { "Retry-After": "60" },
+            ext: { retryAfter: 60 },
+          }),
+          { cors: isMcp },
+        );
       }
     }
     let requestBody: Uint8Array | undefined;
     if (method === "POST") {
       const declared = Number(request.headers.get("content-length") ?? "0");
       if (Number.isFinite(declared) && declared > 64000) {
-        const tooLarge = isMcp
-          ? Response.json({ error: "Request exceeds 64 KB" }, { status: 413 })
-          : textResponse("Request exceeds 64 KB", 413);
-        return finalize(tooLarge, { cors: isMcp });
+        return finalize(
+          problemResponse(413, "Request exceeds 64 KB.", url.pathname, {
+            ext: { maxBytes: 64000 },
+          }),
+          { cors: isMcp },
+        );
       }
       const reader = request.body?.getReader();
       if (!reader) {
-        const missing = isMcp
-          ? Response.json({ error: "Body required" }, { status: 400 })
-          : textResponse("Body required", 400);
-        return finalize(missing, { cors: isMcp });
+        return finalize(problemResponse(400, "Request body required.", url.pathname), {
+          cors: isMcp,
+        });
       }
       const chunks: Uint8Array[] = [];
       let size = 0;
@@ -682,10 +718,12 @@ export default {
         size += part.value.byteLength;
         if (size > 64000) {
           await reader.cancel();
-          const tooLarge = isMcp
-            ? Response.json({ error: "Request exceeds 64 KB" }, { status: 413 })
-            : textResponse("Request exceeds 64 KB", 413);
-          return finalize(tooLarge, { cors: isMcp });
+          return finalize(
+            problemResponse(413, "Request exceeds 64 KB.", url.pathname, {
+              ext: { maxBytes: 64000 },
+            }),
+            { cors: isMcp },
+          );
         }
         chunks.push(part.value);
       }
@@ -752,15 +790,13 @@ export default {
       );
       const clientError =
         error instanceof z.ZodError || error instanceof UserError || error instanceof SyntaxError;
-      const response = Response.json(
-        operator
-          ? { error: "Request failed", detail: String(error) }
-          : {
-              error: clientError ? publicError(error, false) : "Request failed",
-            },
-        { status: clientError ? 400 : 500 },
-      );
-      return finalize(response, { cors: isMcp });
+      const status = clientError ? 400 : 500;
+      const detail = operator
+        ? String(error)
+        : clientError
+          ? publicError(error, false)
+          : "Request failed.";
+      return finalize(problemResponse(status, detail, url.pathname), { cors: isMcp });
     }
   },
 } satisfies ExportedHandler<Env>;

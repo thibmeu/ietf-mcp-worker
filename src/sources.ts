@@ -196,7 +196,8 @@ export function processTask(
     const docs: Document[] = [],
       tasks: Task[] = [];
     if (task.type === "text") {
-      const data = task.data as unknown as Document;
+      const { optional: _optional, ...docData } = task.data as Record<string, unknown>;
+      const data = docData as unknown as Document;
       let text = response.body;
       if (response.type.includes("pdf")) {
         const pdf = yield* attempt(() =>
@@ -266,14 +267,20 @@ export function processTask(
             },
           });
       } else if (task.type === "person-github") {
-        if (row.person && row.value)
+        const login = String(row.value ?? "")
+          .trim()
+          .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
+          .replace(/^@/, "")
+          .replace(/\/.*$/, "")
+          .trim();
+        if (row.person && login)
           docs.push({
-            id: `identity-links/github/${row.value}`,
+            id: `identity-links/github/${login}`,
             kind: "identity-links",
-            title: String(row.value),
+            title: login,
             text: "",
             url: new URL(row.person, DT).href,
-            metadata: { alias: String(row.value), personId: slug(row.person) },
+            metadata: { alias: login, personId: slug(row.person) },
           });
       } else if (task.type === "submissions") {
         if (row.name && row.rev) {
@@ -484,6 +491,7 @@ export function processTask(
             type: "text",
             url: markdownUrl,
             data: {
+              optional: true,
               id: `meetings/${row.number}/auto-minutes-${row.number}-${groupSlug}`,
               kind: "auto-minutes",
               title: `Auto-generated minutes for IETF ${row.number} ${groupSlug} (ietfminutes.org, AI-generated, unofficial)`,
@@ -629,7 +637,7 @@ export function processTask(
         tasks.push({
           type: "github-org",
           url: `https://api.github.com/orgs/${org}/repos?per_page=100&type=public&page=1`,
-          data: { org },
+          data: { org, optional: true },
         });
     }
     // GitHub pages have no JSON next pointer; a full page needs one more request.

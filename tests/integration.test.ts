@@ -2017,7 +2017,13 @@ describe("audit hardening", () => {
     expect(getMcp.status).toBe(405);
     expect(getMcp.headers.get("allow")).toBe("POST, OPTIONS");
     expect(getMcp.headers.get("cache-control")).toBe("no-store");
-    expect(getMcp.headers.get("content-type")).toBe("application/json");
+    expect(getMcp.headers.get("content-type")).toBe("application/problem+json");
+    expect(await getMcp.json()).toMatchObject({
+      type: "about:blank",
+      title: "Method Not Allowed",
+      status: 405,
+      instance: "/mcp",
+    });
     expect(getMcp.headers.get("access-control-allow-origin")).toBe("*");
 
     const optMcp = await worker.fetch(new Request("https://test/mcp", { method: "OPTIONS" }), env);
@@ -3455,12 +3461,12 @@ describe("audit hardening", () => {
         VECTORS: flakyVectors,
         EMBEDDINGS: "on",
       });
-      await expect(c.alarm()).rejects.toThrow("Simulated batch 2 failure");
-      // Pending row must exist with complete=0 so indexingStats reports 0 indexed yet cleanup knows every chunk ID.
+      await c.alarm();
+      // Poison-pill batch failure is isolated (complete=-1) while preserving chunks so cleanup sweeps cleanly.
       const row = s.storage.sql
         .exec<{ chunks: number; complete: number }>("SELECT chunks, complete FROM vectors")
         .toArray()[0];
-      expect(row.complete).toBe(0);
+      expect(row.complete).toBe(-1);
       expect(row.chunks).toBeGreaterThan(32);
       expect(c.overview().indexing.indexed).toBe(0);
       // Replace published version; cleanup sweep must delete ALL upserted batch-1 IDs (zero orphans).
@@ -3551,5 +3557,327 @@ describe("audit hardening", () => {
     })) as any;
     expect(cached.cached).toBe(true);
     expect(cached.partial).toBe(true);
+  });
+
+  it("supports RFC 9457 errors, execute search, hybrid RRF + role pre-filtering, embedding timeout, thread grouping, chronological firstId, bot sorting, get_issue number/repo, and optional probe 404s", async () => {
+    // 1. RFC 9457 application/problem+json on HTTP 404/401/413.
+    const notFound = await worker.fetch(new Request("https://test/missing"), env);
+    expect(notFound.status).toBe(404);
+    expect(notFound.headers.get("content-type")).toBe("application/problem+json");
+    expect(await notFound.json()).toMatchObject({
+      type: "about:blank",
+      title: "Not Found",
+      status: 404,
+      instance: "/missing",
+    });
+    const unauth = await worker.fetch(
+      new Request("https://test/admin/stop", { method: "POST", body: "{}" }),
+      env,
+    );
+    expect(unauth.status).toBe(401);
+    expect(unauth.headers.get("content-type")).toBe("application/problem+json");
+    expect(await unauth.json()).toMatchObject({ status: 401, instance: "/admin/stop" });
+    const tooLarge = await worker.fetch(
+      new Request("https://test/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: "x".repeat(65_000),
+      }),
+      env,
+    );
+    expect(tooLarge.status).toBe(413);
+    expect(tooLarge.headers.get("content-type")).toBe("application/problem+json");
+    expect(await tooLarge.json()).toMatchObject({ status: 413, maxBytes: 64000 });
+
+    // 2. execute supports ietf.call("search", ...).
+    const execRes = await rpc("tools/call", {
+      name: "execute",
+      arguments: {
+        code: `async () => { const found = await ietf.call("search", { query: "draft" }); return found.map(x => x.name); }`,
+      },
+    });
+    expect(execRes.body.result.isError).toBeFalsy();
+    const names = JSON.parse(execRes.body.result.content[0].text) as string[];
+    expect(names).toContain("get_draft");
+
+    // 3. Seed corpus for threads firstId, people bot sorting, get_issue number+repo, and hybrid RRF search.
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("ux-wg"));
+    const docs = [
+      {
+        id: "threads/ux/<zzz-first@example.org>",
+        kind: "threads",
+        title: "Web Bot Auth framing",
+        text: "Original proposal on Signature-Agent and framing.",
+        date: "2026-01-01T10:00:00Z",
+        author: "Alice <alice@example.org>",
+        thread: "<zzz-first@example.org>",
+        url: "https://mailarchive.ietf.org/arch/msg/ux/first",
+      },
+      {
+        id: "threads/ux/<aaa-reply@example.org>",
+        kind: "threads",
+        title: "Re: Web Bot Auth framing",
+        text: "Chair follow-up on Signature-Agent framing.",
+        date: "2026-01-02T10:00:00Z",
+        author: "David Schinazi <dschinazi@example.org>",
+        thread: "<zzz-first@example.org>",
+        url: "https://mailarchive.ietf.org/arch/msg/ux/second",
+      },
+      {
+        id: "issues/ux-wg/spec/14",
+        kind: "issues",
+        title: "Signature-Agent header: URI vs JWKS discovery",
+        text: "Should Signature-Agent carry a URI pointing to a JWKS directory or inline keys?",
+        date: "2026-01-03T10:00:00Z",
+        author: "DavidSchinazi",
+        thread: "",
+        url: "https://github.com/ux-wg/spec/issues/14",
+      },
+      {
+        id: "issues/ux-wg/spec/14/comments/1",
+        kind: "issues",
+        title: "Comment on issues/ux-wg/spec/14",
+        text: "Chair note: URI pointing to JWKS keeps Signature-Agent compact.",
+        date: "2026-01-04T10:00:00Z",
+        author: "DavidSchinazi",
+        thread: "issues/ux-wg/spec/14",
+        url: "https://github.com/ux-wg/spec/issues/14#issuecomment-1",
+      },
+      {
+        id: "issues/other-org/alt/14",
+        kind: "issues",
+        title: "Other repo issue 14",
+        text: "Alternate repo issue.",
+        date: "2026-01-04T12:00:00Z",
+        author: "bob",
+        thread: "",
+        url: "https://github.com/other-org/alt/issues/14",
+      },
+      {
+        id: "issues/ux-wg/spec/99",
+        kind: "issues",
+        title: "Unrelated noise",
+        text: "Signature-Agent unrelated chatter by non-chair.",
+        date: "2026-01-05T10:00:00Z",
+        author: "carol",
+        thread: "",
+        url: "https://github.com/ux-wg/spec/issues/99",
+      },
+    ];
+    let h99 = "";
+    await runInDurableObject(stub, async (_i, s) => {
+      await seedPublished(s, "ux-wg", "v1", docs);
+      for (const d of docs) {
+        s.storage.sql.exec(
+          "UPDATE documents SET title=?, author=?, thread=?, url=? WHERE version='v1' AND id=?",
+          d.title,
+          d.author,
+          d.thread,
+          d.url,
+          d.id,
+        );
+        s.storage.sql.exec("DELETE FROM search WHERE version='v1' AND id=?", d.id);
+        s.storage.sql.exec("INSERT INTO search VALUES ('v1',?,?,?)", d.id, d.title, d.text);
+      }
+      // Insert consolidated people including bot + Chair with linked GitHub login DavidSchinazi.
+      const people = [
+        {
+          id: "people/00001",
+          title: "internet-drafts@ietf.org",
+          meta: {
+            personId: "00001",
+            emails: ["internet-drafts@ietf.org"],
+            aliases: ["internet-drafts@ietf.org"],
+            github: [],
+            records: 500,
+            roles: [],
+          },
+        },
+        {
+          id: "people/119562",
+          title: "David Schinazi",
+          meta: {
+            personId: "119562",
+            emails: ["dschinazi@example.org"],
+            aliases: ["David Schinazi <dschinazi@example.org>", "DavidSchinazi"],
+            github: ["DavidSchinazi"],
+            records: 12,
+            roles: ["Chair"],
+          },
+        },
+        {
+          id: "people/22222",
+          title: "Alice",
+          meta: {
+            personId: "22222",
+            emails: ["alice@example.org"],
+            aliases: ["Alice <alice@example.org>"],
+            github: [],
+            records: 25,
+            roles: [],
+          },
+        },
+      ];
+      for (const p of people) {
+        const ph = await sha256(new TextEncoder().encode(p.title));
+        s.storage.sql.exec(
+          "INSERT INTO documents VALUES ('v1',?,'people',?,'','', '', '', '', '', '', ?, ?, ?)",
+          p.id,
+          p.title,
+          JSON.stringify(p.meta.roles),
+          JSON.stringify(p.meta),
+          ph,
+        );
+      }
+      h99 = s.storage.sql
+        .exec<{ hash: string }>(
+          "SELECT hash FROM documents WHERE version='v1' AND id=?",
+          "issues/ux-wg/spec/99",
+        )
+        .one().hash;
+      s.storage.sql.exec(
+        "INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
+        "issues/ux-wg/spec/99",
+        h99,
+        1,
+        "ux-wg",
+      );
+    });
+
+    const defs = definitions(env);
+    // 4. Thread list picks chronologically earliest message (not lexicographic min(id)).
+    const threads = (await invoke(defs, "read_digest", {
+      corpus: "ux-wg",
+      kind: "threads",
+    })) as any;
+    expect(threads.items[0]).toMatchObject({
+      firstId: "threads/ux/<zzz-first@example.org>",
+      subject: "Web Bot Auth framing",
+      url: "https://mailarchive.ietf.org/arch/msg/ux/first",
+      messages: 2,
+    });
+
+    // 5. People list sorts real humans before internet-drafts@ietf.org bot.
+    const peopleRes = (await invoke(defs, "read_digest", {
+      corpus: "ux-wg",
+      kind: "people",
+    })) as any;
+    expect(peopleRes.items.map((p: any) => p.title)).toEqual([
+      "Alice",
+      "David Schinazi",
+      "internet-drafts@ietf.org",
+    ]);
+
+    // 6. get_issue accepts bare number (int or string) and optional repo.
+    const byNum = (await invoke(defs, "get_issue", { corpus: "ux-wg", number: 14 })) as any;
+    expect(byNum.id).toBe("issues/ux-wg/spec/14");
+    const byRepo = (await invoke(defs, "get_issue", {
+      corpus: "ux-wg",
+      number: "14",
+      repo: "other-org/alt",
+    })) as any;
+    expect(byRepo.id).toBe("issues/other-org/alt/14");
+
+    // 7. Hybrid RRF: Vectorize returns ONLY non-chair issue #99, yet role="Chair" returns Chair's
+    // mail + GitHub hits via pre-filtered FTS5 fusion, grouped 1-per-thread with threadHits + consensus warning.
+    const vec = mockVectorize();
+    await vec.index.upsert([
+      {
+        id: "9".repeat(64),
+        namespace: "ux-wg",
+        values: fakeVec("Signature-Agent"),
+        metadata: {
+          document: "issues/ux-wg/spec/99",
+          hash: h99,
+          kind: "issues",
+          date: 20260105,
+          startLine: 1,
+          endLine: 1,
+        },
+      },
+    ]);
+    const ai = {
+      run: async (_m: string, a: { text: string[] }) => ({ data: a.text.map(fakeVec) }),
+    } as unknown as Ai;
+    const semDefs = definitions({ ...env, AI: ai, VECTORS: vec.index, EMBEDDINGS: "on" });
+    const chairHits = (await invoke(semDefs, "search_corpus", {
+      corpus: "ux-wg",
+      query: "Signature-Agent",
+      role: "Chair",
+    })) as any;
+    expect(chairHits.mode).toBe("semantic");
+    expect(chairHits.items.map((x: any) => x.id).sort()).toEqual([
+      "issues/ux-wg/spec/14",
+      "threads/ux/<aaa-reply@example.org>",
+    ]);
+    // Issue #14 and its comment by Chair collapse into 1 row with threadHits: 2 and Chair role tag.
+    const issue14 = chairHits.items.find((x: any) => x.id === "issues/ux-wg/spec/14");
+    expect(issue14.roles).toContain("Chair");
+    expect(issue14.threadHits).toBe(2);
+    expect(chairHits.warning).toMatch(/consensus/i);
+
+    // 8. Hyphenated plain-language query "Signature-Agent URI-vs-JWKS" ranks issue #14 #1 via RRF.
+    const plainHits = (await invoke(semDefs, "search_corpus", {
+      corpus: "ux-wg",
+      query: "Signature-Agent URI-vs-JWKS",
+    })) as any;
+    expect(plainHits.items[0].id).toBe("issues/ux-wg/spec/14");
+
+    // 9. Embedding timeout falls back cleanly to lexical with reason="embedding_timeout".
+    const { EmbedTimeoutError } = await import("../src/embeddings");
+    const slowAi = {
+      run: async () => {
+        throw new EmbedTimeoutError(2500);
+      },
+    } as unknown as Ai;
+    const timeoutDefs = definitions({ ...env, AI: slowAi, VECTORS: vec.index, EMBEDDINGS: "on" });
+    const timedOut = (await invoke(timeoutDefs, "search_corpus", {
+      corpus: "ux-wg",
+      query: "unique-timeout-query-jwks",
+    })) as any;
+    expect(timedOut).toMatchObject({ mode: "lexical_fallback", reason: "embedding_timeout" });
+    expect(timedOut.items.length).toBeGreaterThan(0);
+
+    // 10. Optional probe 404 does not pollute job.skipped.
+    const probeStub = env.CORPUS.get(env.CORPUS.idFromName("opt-probe-wg"));
+    fetchMock
+      .get("https://ietfminutes.org")
+      .intercept({ path: "/minutes/ietf125/opt-probe-wg.txt" })
+      .reply(404, "Not found");
+    await runInDurableObject(probeStub, async (_i, s) => {
+      const c = new Corpus(s, env);
+      await s.storage.put("job", {
+        id: "j-opt",
+        config: { name: "opt-probe-wg" },
+        state: "running",
+        started: "2026-01-01T00:00:00Z",
+        updated: "2026-01-01T00:00:00Z",
+        completed: 0,
+      });
+      s.storage.sql.exec(
+        "INSERT INTO documents VALUES ('j-opt','drafts/d-00','drafts','D','Draft text','https://example.org/d','2026-01-01','','','','','[]','{}','h1')",
+      );
+      s.storage.sql.exec(
+        "INSERT INTO tasks(job,task) VALUES ('j-opt',?)",
+        JSON.stringify({
+          type: "text",
+          url: "https://ietfminutes.org/minutes/ietf125/opt-probe-wg.txt",
+          data: {
+            optional: true,
+            id: "meetings/125/auto",
+            kind: "auto-minutes",
+            title: "Auto",
+            url: "https://ietfminutes.org/minutes/ietf125/opt-probe-wg.txt",
+          },
+        }),
+      );
+      await c.alarm();
+      const st = await c.status();
+      expect(st.job?.state).toBe("done");
+      expect(st.job?.skipped ?? []).toEqual([]);
+    });
   });
 });

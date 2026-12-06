@@ -214,6 +214,7 @@ it("falls back to probing ietf-wg-<group> and <group> GitHub orgs when groupextr
     ),
   );
   expect(emptyRes.tasks.map((t) => t.data?.org)).toEqual(["ietf-wg-webbotauth", "webbotauth"]);
+  expect(emptyRes.tasks.every((t) => t.data?.optional === true)).toBe(true);
   const orgRepos = await Effect.runPromise(
     processTask(emptyRes.tasks[1]).pipe(
       Effect.provideService(Upstream, {
@@ -392,4 +393,39 @@ it("canonicalizes transferred GitHub repos using repository_url so redirects nev
   expect(res.tasks[0].data?.parent).toBe(
     "issues/webbotauth/draft-ietf-webbotauth-httpsig-protocol/161",
   );
+});
+it("normalizes Datatracker personextresource github_username URLs to plain logins", async () => {
+  const res = await Effect.runPromise(
+    processTask({
+      type: "person-github",
+      url: "https://datatracker.ietf.org/api/v1/person/personextresource/?name=github_username",
+    }).pipe(
+      Effect.provideService(Upstream, {
+        get: () =>
+          Effect.succeed({
+            body: JSON.stringify({
+              objects: [
+                {
+                  person: "/api/v1/person/person/119562/",
+                  value: "https://github.com/DavidSchinazi",
+                },
+                {
+                  person: "/api/v1/person/person/999/",
+                  value: "@octocat/",
+                },
+              ],
+            }),
+            type: "application/json",
+            status: 200,
+            fetchedAt: 0,
+          }),
+      }),
+    ),
+  );
+  expect(
+    res.docs.map((d) => ({ id: d.id, alias: d.metadata?.alias, pid: d.metadata?.personId })),
+  ).toEqual([
+    { id: "identity-links/github/DavidSchinazi", alias: "DavidSchinazi", pid: "119562" },
+    { id: "identity-links/github/octocat", alias: "octocat", pid: "999" },
+  ]);
 });

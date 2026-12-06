@@ -6,7 +6,32 @@ export const POOLING = "cls" as const;
 export const QUERY_PREFIX = "Represent this sentence for searching relevant passages: ";
 export const MAX_CHUNK_CHARS = 1200;
 export const MAX_TOPK = 50;
+export const EMBED_TIMEOUT_MS = 2500;
 export const SKIP_INDEX_KINDS = new Set(["people", "topics", "pulls", "digests"]);
+
+export class EmbedTimeoutError extends Error {
+  constructor(ms: number) {
+    super(`Query embedding timed out after ${ms}ms`);
+    this.name = "EmbedTimeoutError";
+  }
+}
+
+export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => reject(new EmbedTimeoutError(ms)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 export type Chunk = { text: string; startLine: number; endLine: number };
 
@@ -147,7 +172,7 @@ function lruSet(key: string, vec: number[]) {
   queryEmbedCache.set(key, vec);
 }
 
-async function runEmbed(env: Env, text: string): Promise<number[]> {
+async function runEmbed(env: Env, text: string, timeoutMs = EMBED_TIMEOUT_MS): Promise<number[]> {
   if (!env.AI) throw new Error("Workers AI is not configured");
   const cacheKey = `${model}:${POOLING}:${text}`;
   const mem = lruGet(cacheKey);
@@ -174,7 +199,10 @@ async function runEmbed(env: Env, text: string): Promise<number[]> {
       // Edge cache is best-effort; fall through to Workers AI.
     }
   }
-  const result = await env.AI.run(model, { text: [text], pooling: POOLING });
+  const result = await withTimeout(
+    env.AI.run(model, { text: [text], pooling: POOLING }),
+    timeoutMs,
+  );
   const vector = "data" in result ? result.data?.[0] : undefined;
   if (!Array.isArray(vector) || vector.length !== 384 || vector.some((v) => !Number.isFinite(v)))
     throw new Error("Invalid embedding vector");
@@ -199,13 +227,21 @@ async function runEmbed(env: Env, text: string): Promise<number[]> {
 }
 
 /** Direct query embedding (bypasses singleton SharedFetch DO) with BGE prefix + CLS pooling. */
-export function embedQuery(env: Env, query: string): Promise<number[]> {
-  return runEmbed(env, (QUERY_PREFIX + query).slice(0, 1800));
+export function embedQuery(
+  env: Env,
+  query: string,
+  timeoutMs = EMBED_TIMEOUT_MS,
+): Promise<number[]> {
+  return runEmbed(env, (QUERY_PREFIX + query).slice(0, 1800), timeoutMs);
 }
 
 /** Direct passage-to-passage embedding (e.g. find_related): CLS pooling, no query prefix. */
-export function embedPassageQuery(env: Env, passage: string): Promise<number[]> {
-  return runEmbed(env, passage.slice(0, 1500));
+export function embedPassageQuery(
+  env: Env,
+  passage: string,
+  timeoutMs = EMBED_TIMEOUT_MS,
+): Promise<number[]> {
+  return runEmbed(env, passage.slice(0, 1500), timeoutMs);
 }
 
 export type IndexableDoc = {

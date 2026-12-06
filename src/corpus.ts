@@ -22,6 +22,7 @@ import { publicUrl, USER_AGENT } from "./fetch";
 import { SEED, SEED_SCHEMA, seedDocuments, seedWanted, tarFiles } from "./seed";
 import {
   consolidate,
+  isAutomatedIdentity,
   mailAddress,
   parseSeedPeopleDigest,
   peopleDocuments,
@@ -108,6 +109,49 @@ const MAX_OFFSET = 100_000;
 const MAX_SEED_BYTES = 256 * 1024 * 1024;
 const SEED_CHUNK = 1_000_000;
 const SKIP_KINDS_SQL = [...SKIP_INDEX_KINDS].map((k) => `'${k}'`).join(",");
+const SEARCH_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "are",
+  "as",
+  "at",
+  "be",
+  "but",
+  "by",
+  "for",
+  "from",
+  "in",
+  "into",
+  "is",
+  "it",
+  "not",
+  "of",
+  "on",
+  "or",
+  "that",
+  "the",
+  "this",
+  "to",
+  "vs",
+  "was",
+  "were",
+  "with",
+]);
+
+function searchGroupKey(
+  row: { id: string; kind: string; thread?: string },
+  filters: Filters,
+): string {
+  if (!filters.file && row.kind === "drafts") return row.id.replace(/-\d{2}$/, "");
+  if (
+    !filters.thread &&
+    !filters.file &&
+    (row.kind === "threads" || row.kind === "issues" || row.kind === "pulls")
+  )
+    return (row.thread || row.id).replace(/\/details$/, "");
+  return row.id;
+}
 
 export type ChunkHit = {
   id: string;
@@ -130,6 +174,7 @@ function continuation(hasMore: boolean, next: number) {
 
 export class Corpus extends DurableObject<Env> {
   private writer = Semaphore.makeUnsafe(1);
+  private writing = false;
   private cancelled = new Set<string>();
   private cachedIndexing?: {
     version: string;
@@ -638,10 +683,20 @@ export class Corpus extends DurableObject<Env> {
     return true;
   }
   /**
-   * Derived records run after sources: person consolidation, then topic clusters.
-   * Returns true while a phase still has queued work.
+   * Explicit phase state machine run after primary tasks drain:
+   * - seed jobs: undefined -> delta (optional IMAP tail) -> publish
+   * - cold jobs: undefined -> people -> topics -> final -> publish
+   * Returns true while the newly entered phase has queued work.
    */
   private async advancePhase(job: Job) {
+    if (job.seed) {
+      if (job.config.group && job.phase !== "delta") {
+        const delta = await this.mailDeltaTask(job.id, job.config.group);
+        if (!(await this.jobActive(job.id))) return true;
+        if (delta) return this.enterPhase(job, "delta", [delta]);
+      }
+      return false;
+    }
     let phase = job.phase;
     if (!phase) {
       phase = "people";
@@ -654,7 +709,11 @@ export class Corpus extends DurableObject<Env> {
     }
     if (phase === "topics") {
       await this.clusterTopics(job.id);
-      await this.ctx.storage.put("job", { ...job, phase: "final" });
+      await this.ctx.storage.put("job", {
+        ...job,
+        phase: "final",
+        updated: new Date().toISOString(),
+      });
     }
     return false;
   }
@@ -662,7 +721,7 @@ export class Corpus extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       for (const task of tasks) this.enqueue(job.id, task);
     });
-    await this.ctx.storage.put("job", { ...job, phase });
+    await this.ctx.storage.put("job", { ...job, phase, updated: new Date().toISOString() });
     if (!tasks.length) return false;
     await this.ctx.storage.setAlarm(Date.now() + 50);
     return true;
@@ -844,8 +903,12 @@ export class Corpus extends DurableObject<Env> {
         state: "cancelled",
         finished: new Date().toISOString(),
       });
-      this.ensurePublication();
-      this.cleanStaging();
+      // Clean staging immediately when idle; if an alarm holds the writer lock,
+      // alarm()'s finally block cleans staging once the running pass aborts.
+      if (!this.writing) {
+        this.ensurePublication();
+        this.cleanStaging();
+      }
     }
     await this.ctx.storage.deleteAlarm();
     return this.status();
@@ -886,7 +949,23 @@ export class Corpus extends DurableObject<Env> {
     if (this.env.VECTORS) await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   async alarm() {
-    return Effect.runPromise(this.writer.withPermits(1)(attempt(() => this.tick())));
+    return Effect.runPromise(
+      this.writer.withPermits(1)(
+        attempt(async () => {
+          this.writing = true;
+          try {
+            await this.tick();
+          } finally {
+            this.writing = false;
+            const job = await this.ctx.storage.get<Job>("job");
+            if (job?.state === "cancelled" || (job && this.cancelled.has(job.id))) {
+              this.ensurePublication();
+              this.cleanStaging();
+            }
+          }
+        }),
+      ),
+    );
   }
   private async indexTick(initial: Job | undefined) {
     if (!this.env.VECTORS) return;
@@ -949,7 +1028,7 @@ export class Corpus extends DurableObject<Env> {
              AND d.kind NOT IN (${SKIP_KINDS_SQL})
              ${cursor ? "AND (d.date, d.id) < (?, ?)" : ""}
              AND NOT EXISTS (
-               SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash AND v.complete = 1
+               SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash AND (v.complete = 1 OR v.complete <= -3)
              )
            ORDER BY d.date DESC, d.id DESC
            LIMIT 32`,
@@ -976,15 +1055,10 @@ export class Corpus extends DurableObject<Env> {
       }
       if (current.length) groups.push(current);
 
-      for (const group of groups) {
-        if (
-          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
-          this.active() !== version
-        )
-          return;
-        const counts = await indexDocuments(this.env, corpusName, group, (prepared) => {
+      const indexBatch = async (docs: (IndexableDoc & { date: string })[]) => {
+        const counts = await indexDocuments(this.env, corpusName, docs, (prepared) => {
           // Record pending chunk counts BEFORE the first Vectorize upsert so mid-batch failures still sweep cleanly.
-          for (const doc of group) {
+          for (const doc of docs) {
             this.ctx.storage.sql.exec(
               "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
               doc.id,
@@ -996,7 +1070,7 @@ export class Corpus extends DurableObject<Env> {
           this.cachedIndexing = undefined;
         });
         // Mark complete only after every chunk batch has been upserted to Vectorize.
-        for (const doc of group) {
+        for (const doc of docs) {
           this.ctx.storage.sql.exec(
             "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
             doc.id,
@@ -1006,6 +1080,45 @@ export class Corpus extends DurableObject<Env> {
           );
         }
         this.cachedIndexing = undefined;
+      };
+
+      for (const group of groups) {
+        if (
+          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+          this.active() !== version
+        )
+          return;
+        try {
+          await indexBatch(group);
+        } catch {
+          const markFailed = (doc: IndexableDoc) => {
+            this.ctx.storage.sql.exec(
+              `INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,0,?,-1)
+               ON CONFLICT(id, hash) DO UPDATE SET complete = CASE WHEN complete < 0 THEN complete - 1 ELSE -1 END`,
+              doc.id,
+              doc.hash,
+              corpusName,
+            );
+            this.cachedIndexing = undefined;
+          };
+          if (group.length === 1) {
+            markFailed(group[0]);
+          } else {
+            // Isolate poison-pill documents so one failing doc cannot permanently stall index_cursor.
+            for (const doc of group) {
+              if (
+                (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+                this.active() !== version
+              )
+                return;
+              try {
+                await indexBatch([doc]);
+              } catch {
+                markFailed(doc);
+              }
+            }
+          }
+        }
         const last = group.at(-1)!;
         cursor = { date: last.date, id: last.id };
         if (
@@ -1044,21 +1157,7 @@ export class Corpus extends DurableObject<Env> {
         .toArray()[0];
       try {
         if (!next) {
-          if (job.seed && job.config.group && job.phase !== "delta") {
-            const delta = await this.mailDeltaTask(job.id, job.config.group);
-            if (!(await this.jobActive(job.id))) return;
-            if (delta) {
-              this.ctx.storage.transactionSync(() => this.enqueue(job.id, delta));
-              await this.ctx.storage.put("job", {
-                ...job,
-                phase: "delta",
-                updated: new Date().toISOString(),
-              });
-              await this.ctx.storage.setAlarm(Date.now() + 50);
-              return;
-            }
-          }
-          if (!job.seed && (await this.advancePhase(job))) return;
+          if (await this.advancePhase(job)) return;
           await this.publishJob(job);
           return;
         }
@@ -1132,7 +1231,9 @@ export class Corpus extends DurableObject<Env> {
         const current = await this.ctx.storage.get<Job>("job");
         if (current?.id !== job.id || current.state !== "running") return;
         const message = String(error);
-        const taskUrl = next ? (JSON.parse(next.task) as Task).url : "";
+        const parsedTask = next ? (JSON.parse(next.task) as Task) : undefined;
+        const taskUrl = parsedTask?.url ?? "";
+        const optional = Boolean(parsedTask?.data?.optional);
         // Skip gone sources (404/410) and Cloudflare-challenged Datatracker materials (403); anything else fails the job.
         const skippable =
           next &&
@@ -1143,8 +1244,8 @@ export class Corpus extends DurableObject<Env> {
           job = {
             ...job,
             completed: job.completed + 1,
-            // Capped at 100 URLs to keep the job record small.
-            skipped: [...(job.skipped ?? []), taskUrl].slice(0, 100),
+            // Speculative probes (fallback GitHub orgs, ietfminutes.org) don't pollute job.skipped on 404/410.
+            ...(optional ? {} : { skipped: [...(job.skipped ?? []), taskUrl].slice(0, 100) }),
           };
           await this.ctx.storage.put("job", job);
           continue;
@@ -1659,23 +1760,19 @@ export class Corpus extends DurableObject<Env> {
     const rows = this.ctx.storage.sql
       .exec<{
         threadKey: string;
-        subject: string;
+        firstMeta: string;
         messages: number;
         participants: number;
         firstDate: string;
         lastDate: string;
-        firstId: string;
-        url: string;
       }>(
         `SELECT
            CASE WHEN thread != '' THEN thread ELSE id END AS threadKey,
-           min(title) AS subject,
+           min((CASE WHEN date != '' THEN date ELSE '9999' END) || char(0) || id || char(0) || url || char(0) || title) AS firstMeta,
            count(*) AS messages,
            count(DISTINCT CASE WHEN author != '' THEN author END) AS participants,
            min(date) AS firstDate,
-           max(date) AS lastDate,
-           min(id) AS firstId,
-           min(url) AS url
+           max(date) AS lastDate
          FROM documents
          WHERE version=?${clause.sql}
          GROUP BY threadKey
@@ -1690,16 +1787,19 @@ export class Corpus extends DurableObject<Env> {
       )
       .toArray();
     return {
-      items: rows.slice(0, limit).map((r) => ({
-        thread: r.threadKey,
-        subject: r.subject,
-        messages: r.messages,
-        participants: r.participants,
-        firstDate: r.firstDate,
-        lastDate: r.lastDate,
-        firstId: r.firstId,
-        url: r.url,
-      })),
+      items: rows.slice(0, limit).map((r) => {
+        const [, firstId = "", url = "", ...subjectParts] = r.firstMeta.split("\0");
+        return {
+          thread: r.threadKey,
+          subject: subjectParts.join("\0"),
+          messages: r.messages,
+          participants: r.participants,
+          firstDate: r.firstDate,
+          lastDate: r.lastDate,
+          firstId,
+          url,
+        };
+      }),
       ...continuation(rows.length > limit, offset + limit),
       version,
     };
@@ -1872,13 +1972,39 @@ export class Corpus extends DurableObject<Env> {
         )
         .one().n > 0;
     if (hasNative) {
-      const res = this.query({ ...filters, kind: "people", limit, offset }, 0);
+      const clause = this.whereWithRole(version, { ...filters, kind: "people" });
+      const rows = this.ctx.storage.sql
+        .exec<Stored>(
+          `SELECT version,id,kind,title,'' text,url,date,author,thread,replyTo,state,labels,metadata,hash
+           FROM documents WHERE version=?${clause.sql}`,
+          version,
+          ...clause.bindings,
+        )
+        .toArray()
+        .map((row) => {
+          const item = this.attachRoles(version, unpack(row));
+          const { text: _t, ...rest } = item;
+          const m = rest.metadata as {
+            automated?: boolean;
+            emails?: string[];
+            aliases?: string[];
+            records?: number;
+          };
+          const automated =
+            Boolean(m.automated) || isAutomatedIdentity(rest.title, m.emails, m.aliases);
+          const records = typeof m.records === "number" ? m.records : 0;
+          return { item: rest, automated, records };
+        });
+      rows.sort(
+        (a, b) =>
+          Number(a.automated) - Number(b.automated) ||
+          b.records - a.records ||
+          a.item.title.localeCompare(b.item.title),
+      );
       return {
-        ...res,
-        items: res.items.map((item) => {
-          const { text: _t, partial: _p, ...d } = item as typeof item & { partial?: boolean };
-          return d;
-        }),
+        items: rows.slice(offset, offset + limit).map((r) => r.item),
+        ...continuation(offset + limit < rows.length, offset + limit),
+        version,
       };
     }
     const idx = this.roleIndex(version);
@@ -1906,6 +2032,11 @@ export class Corpus extends DurableObject<Env> {
       const q = filters.role.trim().toLowerCase();
       rows = rows.filter((p) => p.roles.some((r) => r.toLowerCase().includes(q)));
     }
+    rows = [...rows].sort(
+      (a, b) =>
+        Number(isAutomatedIdentity(a.name, a.email ? [a.email] : [])) -
+        Number(isAutomatedIdentity(b.name, b.email ? [b.email] : [])),
+    );
     const page = rows.slice(offset, offset + limit).map((p) => ({
       id: `people/${p.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
       kind: "people",
@@ -1926,10 +2057,13 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const tokens = query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 30) ?? [];
-    if (!tokens.length) return { items: [], mode: "lexical" };
+    const rawTokens = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 30) ?? [];
+    if (!rawTokens.length) return { items: [], mode: "lexical" };
+    const meaningful = rawTokens.filter((t) => !SEARCH_STOP_WORDS.has(t.toLowerCase()));
+    const tokens = meaningful.length ? meaningful : rawTokens;
     const clause = this.whereWithRole(version, filters, "documents.");
     const limit = Math.min(100, filters.limit ?? 20);
+    const pool = Math.min(200, Math.max(limit * 3, 40));
     const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
     const textExpr =
       cap === 0
@@ -1949,25 +2083,49 @@ export class Corpus extends DurableObject<Env> {
         )
         .toArray();
     // Prefer documents matching all tokens; fall back to OR if sparse.
-    let rows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), limit);
-    if (tokens.length > 1 && rows.length < limit) {
-      const seen = new Set(rows.map((r) => r.id));
-      for (const row of runFts(tokens.map((t) => `"${t}"`).join(" OR "), limit)) {
-        if (!seen.has(row.id)) {
-          seen.add(row.id);
+    const andRows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), pool);
+    const andIds = new Set(andRows.map((r) => r.id));
+    const rows = [...andRows];
+    if (tokens.length > 1 && rows.length < pool) {
+      for (const row of runFts(tokens.map((t) => `"${t}"`).join(" OR "), pool)) {
+        if (!andIds.has(row.id)) {
           rows.push(row);
-          if (rows.length >= limit) break;
+          if (rows.length >= pool) break;
         }
       }
     }
+    type SearchItem = ReturnType<typeof unpack> & {
+      roles?: string[];
+      affiliation?: string;
+      score: number;
+      partial: boolean;
+      threadHits?: number;
+      allTerms?: boolean;
+    };
+    const byGroup = new Map<string, { item: SearchItem; count: number }>();
+    const items: SearchItem[] = [];
+    for (const row of rows) {
+      const key = searchGroupKey(row, filters);
+      const existing = byGroup.get(key);
+      if (existing) {
+        if (row.kind !== "drafts") {
+          existing.count++;
+          existing.item.threadHits = existing.count;
+        }
+        continue;
+      }
+      if (items.length >= limit) continue;
+      const item: SearchItem = this.attachRoles(version, {
+        ...unpack(row),
+        score: -row.score,
+        partial: Boolean(row.partial),
+        ...(andIds.has(row.id) ? { allTerms: true } : {}),
+      });
+      byGroup.set(key, { item, count: 1 });
+      items.push(item);
+    }
     return {
-      items: rows.map((row) =>
-        this.attachRoles(version, {
-          ...unpack(row),
-          score: -row.score,
-          partial: Boolean(row.partial),
-        }),
-      ),
+      items,
       mode: "lexical",
       exhaustive: false,
     };
@@ -2009,11 +2167,11 @@ export class Corpus extends DurableObject<Env> {
     return { indexed: row.done, eligible: row.eligible };
   }
   /**
-   * Single-RPC batch resolution for Vectorize hits: reuses SQL `where(filters)`
-   * to verify snapshot, exact ID (guarding 64-byte metadata truncation), and all
-   * filters in one query, then collapses duplicate chunks and draft revisions.
+   * Single-RPC batch resolution for Vectorize hits with optional hybrid Reciprocal Rank Fusion
+   * (RRF) against pre-filtered SQLite FTS5. Collapses duplicate chunks, draft revisions, and
+   * multi-hit threads/issues into one row per thread (`threadHits`).
    */
-  resolveChunks(hits: ChunkHit[], filters: Filters = {}) {
+  resolveChunks(hits: ChunkHit[], filters: Filters = {}, lexicalQuery?: string) {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
@@ -2023,15 +2181,15 @@ export class Corpus extends DurableObject<Env> {
     const uniqueIds = [...new Set(capped.map((h) => h.id))];
     type ChunkRow = Pick<
       Stored,
-      "id" | "url" | "title" | "date" | "author" | "kind" | "hash" | "text"
+      "id" | "url" | "title" | "date" | "author" | "kind" | "thread" | "hash" | "text" | "metadata"
     >;
     const byId = new Map<string, ChunkRow>();
     if (uniqueIds.length) {
       const clause = this.whereWithRole(version, filters);
       const placeholders = uniqueIds.map(() => "?").join(",");
       for (const row of this.ctx.storage.sql
-        .exec<ChunkRow & { metadata: string }>(
-          `SELECT id,url,title,date,author,kind,hash,text,metadata FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
+        .exec<ChunkRow>(
+          `SELECT id,url,title,date,author,kind,thread,hash,text,metadata FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
           version,
           ...uniqueIds,
           ...clause.bindings,
@@ -2040,16 +2198,27 @@ export class Corpus extends DurableObject<Env> {
         byId.set(row.id, row);
       }
     }
-    const items = [];
-    const seen = new Set<string>();
-    const collapseDrafts = !filters.file;
+    type ResolvedItem = {
+      id: string;
+      url: string;
+      title: string;
+      date: string;
+      author: string;
+      roles?: string[];
+      affiliation?: string;
+      kind: string;
+      thread?: string;
+      score: number;
+      startLine?: number;
+      endLine?: number;
+      text: string;
+      partial?: boolean;
+      threadHits?: number;
+    };
+    const semById = new Map<string, ResolvedItem>();
     for (const hit of capped) {
-      const row = byId.get(hit.id) as (ChunkRow & { metadata?: string }) | undefined;
-      if (!row || row.hash !== hit.hash) continue;
-      const dedupKey =
-        collapseDrafts && row.kind === "drafts" ? row.id.replace(/-\d{2}$/, "") : row.id;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
+      const row = byId.get(hit.id);
+      if (!row || row.hash !== hit.hash || semById.has(row.id)) continue;
       const startLine = Math.max(1, Math.floor(hit.startLine || 1));
       const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
       const win = windowText(row.text, startLine, endLine - startLine + 1);
@@ -2057,7 +2226,7 @@ export class Corpus extends DurableObject<Env> {
       const { roles, affiliation } = ["threads", "issues", "pulls", "people"].includes(row.kind)
         ? this.lookupRoles(version, row.author, meta)
         : { roles: [], affiliation: undefined };
-      items.push({
+      semById.set(row.id, {
         id: row.id,
         url: row.url,
         title: row.title,
@@ -2066,22 +2235,120 @@ export class Corpus extends DurableObject<Env> {
         ...(roles.length ? { roles } : {}),
         ...(affiliation ? { affiliation } : {}),
         kind: row.kind,
+        ...(row.thread ? { thread: row.thread } : {}),
         score: hit.score,
         startLine: win.start,
         endLine: win.end,
         text: win.text.length > 1000 ? win.text.slice(0, 1000) : win.text,
       });
-      if (items.length >= limit) break;
     }
-    return { items, version, ...indexing };
+    const semList = [...semById.values()];
+    const semanticCount = semList.length;
+
+    // Optional hybrid fusion with SQLite FTS5 (runs pre-filtered by role/author/person in SQL).
+    const lexItems = lexicalQuery
+      ? this.search(
+          lexicalQuery,
+          { ...filters, limit: Math.min(50, Math.max(limit * 2, 20)) },
+          1000,
+        ).items
+      : [];
+
+    const RRF_K = 60;
+    type Entry = {
+      item: ResolvedItem;
+      semRrf: number;
+      lexRrf: number;
+      docIds: Set<string>;
+      extraHits: number;
+    };
+    const byGroup = new Map<string, Entry>();
+    const mergeHit = (
+      source: "sem" | "lex",
+      item: ResolvedItem,
+      rank: number,
+      weight: number,
+      preferContent: boolean,
+      extraThreadHits = 0,
+    ) => {
+      const key = searchGroupKey(item, filters);
+      const add = weight / (RRF_K + rank);
+      const cur = byGroup.get(key);
+      if (!cur) {
+        byGroup.set(key, {
+          item: { ...item },
+          semRrf: source === "sem" ? add : 0,
+          lexRrf: source === "lex" ? add : 0,
+          docIds: new Set([item.id]),
+          extraHits: extraThreadHits,
+        });
+        return;
+      }
+      // Each group contributes at most once per ranking list (best rank), so multi-revision drafts
+      // and long threads cannot multiply their own RRF score.
+      if (source === "sem" && cur.semRrf === 0) cur.semRrf = add;
+      if (source === "lex" && cur.lexRrf === 0) cur.lexRrf = add;
+      cur.docIds.add(item.id);
+      cur.extraHits = Math.max(cur.extraHits, extraThreadHits);
+      if (preferContent && cur.item.startLine === undefined && item.startLine !== undefined) {
+        cur.item = { ...item };
+      }
+    };
+
+    semList.forEach((item, idx) => mergeHit("sem", item, idx + 1, 1, true));
+    lexItems.forEach((raw, idx) => {
+      const item: ResolvedItem = {
+        id: raw.id,
+        url: raw.url,
+        title: raw.title,
+        date: raw.date,
+        author: raw.author,
+        ...(raw.roles?.length ? { roles: raw.roles } : {}),
+        ...(raw.affiliation ? { affiliation: raw.affiliation } : {}),
+        kind: raw.kind,
+        ...(raw.thread ? { thread: raw.thread } : {}),
+        score: raw.score,
+        text: raw.text,
+        ...(raw.partial ? { partial: true } : {}),
+      };
+      // Weight exact all-term lexical matches above partial OR matches so keyword-exact docs aren't drowned by noise.
+      const weight = raw.allTerms ? 2 : 0.75;
+      mergeHit("lex", item, idx + 1, weight, false, Math.max(0, (raw.threadHits ?? 1) - 1));
+    });
+
+    const ranked = [...byGroup.values()]
+      .sort((a, b) => b.semRrf + b.lexRrf - (a.semRrf + a.lexRrf) || b.item.score - a.item.score)
+      .slice(0, limit)
+      .map((entry) => {
+        const totalHits = entry.docIds.size + entry.extraHits;
+        const rrf = entry.semRrf + entry.lexRrf;
+        return {
+          ...entry.item,
+          score: Number(rrf.toFixed(6)),
+          ...(entry.item.kind !== "drafts" && totalHits > 1 ? { threadHits: totalHits } : {}),
+        };
+      });
+
+    return { items: ranked, semanticCount, version, ...indexing };
   }
   async kickIndex() {
     if (!this.env.VECTORS) return false;
     const job = await this.ctx.storage.get<Job>("job");
     if (job?.state === "running") return false;
     this.ensurePublication();
-    const { indexed, eligible } = this.indexingStats(this.active());
-    if (indexed >= eligible) return false;
+    const version = this.active();
+    if (!version) return false;
+    const remaining = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) n FROM documents d
+         WHERE d.version=? AND d.kind NOT IN (${SKIP_KINDS_SQL})
+           AND NOT EXISTS (
+             SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash AND (v.complete=1 OR v.complete<=-3)
+           )`,
+        version,
+      )
+      .one().n;
+    if (!remaining) return false;
     await this.ctx.storage.setAlarm(Date.now() + 250);
     return true;
   }
