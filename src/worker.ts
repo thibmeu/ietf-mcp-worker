@@ -15,9 +15,7 @@ export { SharedFetch } from "./fetch";
 declare const __BUILD_TIME__: string | undefined;
 
 const LAST_MODIFIED =
-  typeof __BUILD_TIME__ === "string"
-    ? __BUILD_TIME__
-    : new Date().toUTCString();
+  typeof __BUILD_TIME__ === "string" ? __BUILD_TIME__ : new Date().toUTCString();
 const LAST_MODIFIED_MS = Math.floor(Date.parse(LAST_MODIFIED) / 1000) * 1000;
 const NOT_FOUND_BYTES = new TextEncoder().encode("Not found\n");
 const LANDING_BYTES = new TextEncoder().encode(LANDING_HTML);
@@ -41,9 +39,7 @@ function acceptsMarkdown(request: Request): boolean {
   return accept.split(",").some((part) => {
     const [media, ...params] = part.trim().toLowerCase().split(";");
     if (media.trim() !== "text/markdown") return false;
-    const q = params
-      .map((p) => /^q\s*=\s*([\d.]+)$/.exec(p.trim())?.[1])
-      .find(Boolean);
+    const q = params.map((p) => /^q\s*=\s*([\d.]+)$/.exec(p.trim())?.[1]).find(Boolean);
     return q === undefined || Number(q) > 0;
   });
 }
@@ -101,22 +97,13 @@ function finalize(
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   headers.set("Referrer-Policy", "no-referrer");
-  headers.set(
-    "Content-Security-Policy",
-    opts.csp ?? "default-src 'none'; frame-ancestors 'none'",
-  );
+  headers.set("Content-Security-Policy", opts.csp ?? "default-src 'none'; frame-ancestors 'none'");
   if (opts.https !== false)
-    headers.set(
-      "Strict-Transport-Security",
-      "max-age=63072000; includeSubDomains",
-    );
-  if (!headers.has("Cache-Control"))
-    headers.set("Cache-Control", opts.cache ?? "no-store");
+    headers.set("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
+  if (!headers.has("Cache-Control")) headers.set("Cache-Control", opts.cache ?? "no-store");
   if (opts.cdnCache) headers.set("CDN-Cache-Control", opts.cdnCache);
   if (opts.allow) headers.set("Allow", opts.allow);
-  if (opts.cors)
-    for (const [key, value] of Object.entries(MCP_CORS))
-      headers.set(key, value);
+  if (opts.cors) for (const [key, value] of Object.entries(MCP_CORS)) headers.set(key, value);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -158,8 +145,7 @@ async function withMcpCaching(
   if (!methodsById.size) return response;
   const resJson = (await response.json()) as unknown;
   const apply = (msg: unknown) => {
-    if (!msg || typeof msg !== "object" || !("id" in msg) || !("result" in msg))
-      return msg;
+    if (!msg || typeof msg !== "object" || !("id" in msg) || !("result" in msg)) return msg;
     const m = msg as {
       id: string | number;
       result?: Record<string, unknown>;
@@ -172,8 +158,7 @@ async function withMcpCaching(
       m.result.resultType === "input_required"
     )
       return msg;
-    const cacheScope =
-      method === "tools/list" && operator ? "private" : "public";
+    const cacheScope = method === "tools/list" && operator ? "private" : "public";
     return {
       ...m,
       result: {
@@ -191,17 +176,11 @@ async function withMcpCaching(
   return new Response(bytes, { status: response.status, headers });
 }
 
-function isNotModified(
-  request: Request,
-  etag: string,
-  lastModifiedMs: number,
-): boolean {
+function isNotModified(request: Request, etag: string, lastModifiedMs: number): boolean {
   const inm = request.headers.get("if-none-match");
   if (inm !== null) {
     if (inm.trim() === "*") return true;
-    return inm
-      .split(",")
-      .some((tag) => tag.trim().replace(/^W\//, "") === etag);
+    return inm.split(",").some((tag) => tag.trim().replace(/^W\//, "") === etag);
   }
   const ims = request.headers.get("if-modified-since");
   if (ims !== null) {
@@ -217,8 +196,7 @@ function textResponse(
   head = false,
   extraHeaders?: Record<string, string>,
 ): Response {
-  const bytes =
-    typeof body === "string" ? new TextEncoder().encode(body) : body;
+  const bytes = typeof body === "string" ? new TextEncoder().encode(body) : body;
   return new Response(head ? null : bytes, {
     status,
     headers: {
@@ -235,8 +213,7 @@ export function bounded(value: unknown) {
       ? value
       : JSON.stringify({
           partial: true,
-          reason:
-            "Output exceeded 24,000 characters; request a smaller line window (start/lines).",
+          reason: "Output exceeded 24,000 characters; request a smaller line window (start/lines).",
           excerpt: value.slice(0, 23000),
         });
   const json = JSON.stringify(value ?? null);
@@ -244,8 +221,7 @@ export function bounded(value: unknown) {
     ? (value ?? null)
     : {
         partial: true,
-        reason:
-          "Output exceeded 24,000 characters; select fewer fields or a smaller page in code.",
+        reason: "Output exceeded 24,000 characters; select fewer fields or a smaller page in code.",
         excerpt: json.slice(0, 23000),
       };
 }
@@ -279,10 +255,7 @@ async function isOperator(env: Env, ctx?: ExecutionContext): Promise<boolean> {
     if (!identity) return false;
     if (identity.service_token_status === true) return true;
     if (!identity.email) return false;
-    if (
-      env.OPERATOR_EMAIL &&
-      identity.email.toLowerCase() !== env.OPERATOR_EMAIL.toLowerCase()
-    )
+    if (env.OPERATOR_EMAIL && identity.email.toLowerCase() !== env.OPERATOR_EMAIL.toLowerCase())
       return false;
     return true;
   } catch {
@@ -290,16 +263,10 @@ async function isOperator(env: Env, ctx?: ExecutionContext): Promise<boolean> {
   }
 }
 
-export async function mcp(
-  request: Request,
-  env: Env,
-  operator: boolean,
-  requestBody?: Uint8Array,
-) {
+export async function mcp(request: Request, env: Env, operator: boolean, requestBody?: Uint8Array) {
   const defs = definitions(env, operator);
   const workerLoader = env.LOADER;
-  const classic =
-    !workerLoader || new URL(request.url).pathname.endsWith("/classic");
+  const classic = !workerLoader || new URL(request.url).pathname.endsWith("/classic");
   const server = new McpServer(
     {
       name: "ietf-mcp-worker",
@@ -336,9 +303,7 @@ export async function mcp(
       {
         description:
           "Discover IETF operations and their input schemas by keyword. Empty query lists available operations.",
-        inputSchema: z
-          .object({ query: z.string().max(200).default("") })
-          .strict(),
+        inputSchema: z.object({ query: z.string().max(200).default("") }).strict(),
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -395,8 +360,7 @@ export async function mcp(
             name: "ietf",
             fns: {
               call: async (name, args) => {
-                if (++calls > 40)
-                  throw new UserError("Host call budget exhausted");
+                if (++calls > 40) throw new UserError("Host call budget exhausted");
                 if (typeof name !== "string")
                   throw new UserError("Operation name must be a string");
                 return invoke(defs, name, args);
@@ -413,16 +377,11 @@ export async function mcp(
               }),
               isError: true,
             }
-          : result(
-              logs
-                ? { result: execution.result ?? null, logs }
-                : execution.result,
-            );
+          : result(logs ? { result: execution.result ?? null, logs } : execution.result);
       },
     );
     // Zero-cost static norms and skills stay directly callable without spawning a Dynamic Worker.
-    for (const name of DIRECT_IN_CODE_MODE)
-      if (defs[name]) registerDirect(name, defs[name]);
+    for (const name of DIRECT_IN_CODE_MODE) if (defs[name]) registerDirect(name, defs[name]);
   } else {
     for (const [name, def] of Object.entries(defs)) registerDirect(name, def);
   }
@@ -474,22 +433,14 @@ export async function mcp(
   });
   await server.connect(transport);
   try {
-    return await withMcpCaching(
-      requestBody,
-      await transport.handleRequest(request),
-      operator,
-    );
+    return await withMcpCaching(requestBody, await transport.handleRequest(request), operator);
   } finally {
     await server.close();
   }
 }
 
 export default {
-  async scheduled(
-    _event: ScheduledController,
-    env: Env,
-    ctx: ExecutionContext,
-  ) {
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
       (async () => {
         const all = await corpusClient(env, "_registry").list();
@@ -520,26 +471,17 @@ export default {
       })(),
     );
   },
-  async fetch(
-    request: Request,
-    env: Env,
-    ctx?: ExecutionContext,
-  ): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const method = request.method;
     const isHead = method === "HEAD";
-    if (
-      url.protocol === "http:" &&
-      url.hostname !== "localhost" &&
-      url.hostname !== "127.0.0.1"
-    ) {
+    if (url.protocol === "http:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1") {
       const target = new URL(url.href);
       target.protocol = "https:";
       // Never cache the HTTP -> HTTPS redirect: Workers Cache keys ignore scheme, so caching 301 would loop HTTPS.
-      return finalize(
-        new Response(null, { status: 301, headers: { Location: target.href } }),
-        { https: false },
-      );
+      return finalize(new Response(null, { status: 301, headers: { Location: target.href } }), {
+        https: false,
+      });
     }
     if (url.pathname === "/health") {
       if (method === "OPTIONS")
@@ -610,8 +552,7 @@ export default {
                   vary: undefined,
                 }
               : undefined;
-      if (!staticAsset)
-        return finalize(textResponse(NOT_FOUND_BYTES, 404, isHead));
+      if (!staticAsset) return finalize(textResponse(NOT_FOUND_BYTES, 404, isHead));
       if (method === "OPTIONS")
         return finalize(new Response(null, { status: 204 }), {
           allow: "GET, HEAD, OPTIONS",
@@ -628,14 +569,11 @@ export default {
         ...(staticAsset.vary ? { Vary: staticAsset.vary } : {}),
       };
       if (isNotModified(request, staticAsset.etag, LAST_MODIFIED_MS))
-        return finalize(
-          new Response(null, { status: 304, headers: validators }),
-          {
-            cache,
-            cdnCache,
-            csp: staticAsset.csp,
-          },
-        );
+        return finalize(new Response(null, { status: 304, headers: validators }), {
+          cache,
+          cdnCache,
+          csp: staticAsset.csp,
+        });
       return finalize(
         new Response(isHead ? null : staticAsset.bytes, {
           status: 200,
@@ -662,9 +600,7 @@ export default {
       return finalize(textResponse("Origin not allowed", 403, isHead));
     const operator = await isOperator(env, ctx);
     if (isAdmin && !operator)
-      return finalize(
-        textResponse("Cloudflare Access authentication required", 401, isHead),
-      );
+      return finalize(textResponse("Cloudflare Access authentication required", 401, isHead));
     if (isMcp && method !== "POST")
       return finalize(
         new Response(
@@ -750,7 +686,7 @@ export default {
         offset += chunk.length;
       }
       requestBody = body;
-      request = new Request(request, { body });
+      request = new Request(request, { method: request.method, body });
     }
     try {
       if (isAdminDashboard) {
@@ -782,17 +718,12 @@ export default {
       }
       if (adminOp) {
         const defs = definitions(env, true);
-        return finalize(
-          Response.json(await invoke(defs, adminOp, await request.json())),
-        );
+        return finalize(Response.json(await invoke(defs, adminOp, await request.json())));
       }
       const started = performance.now();
       const response = await mcp(request, env, operator, requestBody);
       const headers = new Headers(response.headers);
-      headers.set(
-        "Server-Timing",
-        `mcp;dur=${(performance.now() - started).toFixed(1)}`,
-      );
+      headers.set("Server-Timing", `mcp;dur=${(performance.now() - started).toFixed(1)}`);
       return finalize(
         new Response(response.body, {
           status: response.status,
@@ -810,9 +741,7 @@ export default {
         }),
       );
       const clientError =
-        error instanceof z.ZodError ||
-        error instanceof UserError ||
-        error instanceof SyntaxError;
+        error instanceof z.ZodError || error instanceof UserError || error instanceof SyntaxError;
       const response = Response.json(
         operator
           ? { error: "Request failed", detail: String(error) }

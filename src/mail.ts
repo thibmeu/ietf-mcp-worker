@@ -26,8 +26,7 @@ export function cleanMailBody(raw: string): string {
       const tail = lines.slice(i + 1).filter((l) => l.trim() !== "");
       // Keep the tail if it looks like quoted/inline reply prose rather than a short signature or bare URLs.
       const hasProseReply =
-        tail.some((l) => /^>/.test(l)) ||
-        tail.filter((l) => !BARE_URL.test(l)).length > 6;
+        tail.some((l) => l.startsWith(">")) || tail.filter((l) => !BARE_URL.test(l)).length > 6;
       if (!hasProseReply) {
         text = lines.slice(0, i).join("\n");
       }
@@ -84,15 +83,8 @@ class ChunkQueue {
   }
 }
 
-export async function readMailbox(
-  list: string,
-  since: string,
-  after = 0,
-): Promise<MailResult> {
-  if (
-    !/^[a-z0-9][a-z0-9._-]{0,99}$/.test(list) ||
-    !/^\d{4}-\d{2}-\d{2}$/.test(since)
-  )
+export async function readMailbox(list: string, since: string, after = 0): Promise<MailResult> {
+  if (!/^[a-z0-9][a-z0-9._-]{0,99}$/.test(list) || !/^\d{4}-\d{2}-\d{2}$/.test(since))
     throw new Error("Invalid mailbox or date");
   const socket = connect(
     { hostname: "imap.ietf.org", port: 993 },
@@ -108,8 +100,7 @@ export async function readMailbox(
     const result = await reader.read();
     if (result.done) throw new Error("IMAP connection closed unexpectedly");
     queue.push(result.value);
-    if (queue.size > 8 * 1024 * 1024)
-      throw new Error("IMAP response exceeds limit");
+    if (queue.size > 8 * 1024 * 1024) throw new Error("IMAP response exceeds limit");
   }
   async function line() {
     while (true) {
@@ -127,8 +118,7 @@ export async function readMailbox(
     while (true) {
       const value = await line();
       total += value.length;
-      if (total > 8 * 1024 * 1024)
-        throw new Error("IMAP command exceeds limit");
+      if (total > 8 * 1024 * 1024) throw new Error("IMAP command exceeds limit");
       if (value.startsWith(id + " ")) {
         if (!value.startsWith(id + " OK"))
           throw new Error(`IMAP command failed: ${value.slice(0, 200)}`);
@@ -139,8 +129,7 @@ export async function readMailbox(
       if (literal) {
         const length = Number(literal[1]);
         total += length;
-        if (total > 8 * 1024 * 1024)
-          throw new Error("IMAP message exceeds limit");
+        if (total > 8 * 1024 * 1024) throw new Error("IMAP message exceeds limit");
         while (queue.size < length) await fill();
         const bytes = queue.take(length);
         const trailer = await line();
@@ -150,20 +139,15 @@ export async function readMailbox(
     }
   }
   try {
-    if (!(await line()).startsWith("* OK"))
-      throw new Error("Invalid IMAP greeting");
-    await command(
-      'LOGIN "anonymous" "ietf-mcp-worker@users.noreply.github.com"',
-    );
+    if (!(await line()).startsWith("* OK")) throw new Error("Invalid IMAP greeting");
+    await command('LOGIN "anonymous" "ietf-mcp-worker@users.noreply.github.com"');
     const selected = await command(`EXAMINE "Shared Folders/${list}"`);
     const epoch = selected.lines.join("").match(/UIDVALIDITY (\d+)/)?.[1];
     if (!epoch) throw new Error("Mailbox has no UIDVALIDITY");
     const date = new Date(since + "T00:00:00Z");
     if (Number.isNaN(date.valueOf())) throw new Error("Invalid since date");
     const formatted = `${date.getUTCDate()}-${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][date.getUTCMonth()]}-${date.getUTCFullYear()}`;
-    const search = await command(
-      `UID SEARCH SINCE ${formatted} UID ${after + 1}:*`,
-    );
+    const search = await command(`UID SEARCH SINCE ${formatted} UID ${after + 1}:*`);
     const uids = search.lines
       .filter((x) => x.startsWith("* SEARCH"))
       .flatMap((x) => x.slice(8).trim().split(/\s+/).map(Number))
@@ -171,14 +155,10 @@ export async function readMailbox(
       .sort((a, b) => a - b);
     const batch = uids.slice(0, 50);
     if (!batch.length) return { docs: [], next: null, epoch };
-    const fetched = await command(
-      `UID FETCH ${batch.join(",")} (UID BODY.PEEK[])`,
-    );
+    const fetched = await command(`UID FETCH ${batch.join(",")} (UID BODY.PEEK[])`);
     const docs: Document[] = [];
     for (const literal of fetched.literals) {
-      const uid = Number(
-        (literal.header + " " + literal.trailer).match(/UID (\d+)/)?.[1],
-      );
+      const uid = Number((literal.header + " " + literal.trailer).match(/UID (\d+)/)?.[1]);
       if (!batch.includes(uid)) throw new Error("Unexpected IMAP UID");
       const mail = await PostalMime.parse(literal.bytes);
       const id = mail.messageId ?? `${list}/${epoch}/${uid}`;
@@ -192,9 +172,7 @@ export async function readMailbox(
         : undefined;
       const parsedDate = mail.date ? new Date(mail.date) : null;
       const isoDate =
-        parsedDate && !Number.isNaN(parsedDate.valueOf())
-          ? parsedDate.toISOString()
-          : "";
+        parsedDate && !Number.isNaN(parsedDate.valueOf()) ? parsedDate.toISOString() : "";
       const author = mail.from?.address
         ? `${mail.from.name ?? ""} <${mail.from.address}>`.trim()
         : (mail.from?.name ?? "");

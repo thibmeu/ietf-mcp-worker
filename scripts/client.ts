@@ -25,14 +25,11 @@ if (command === "help") {
   async function copy(source: string, target: string) {
     await mkdir(target, { recursive: true });
     for (const entry of await readdir(source, { withFileTypes: true })) {
-      if (entry.isDirectory())
-        await copy(join(source, entry.name), join(target, entry.name));
+      if (entry.isDirectory()) await copy(join(source, entry.name), join(target, entry.name));
       else
-        await writeFile(
-          join(target, entry.name),
-          await readFile(join(source, entry.name)),
-          { flag: "wx" },
-        );
+        await writeFile(join(target, entry.name), await readFile(join(source, entry.name)), {
+          flag: "wx",
+        });
     }
   }
   await copy(new URL("../skills", import.meta.url).pathname, destination);
@@ -40,8 +37,7 @@ if (command === "help") {
 } else {
   const base = new URL(process.env.IETF_MCP_URL ?? "http://localhost:8787/mcp");
   const headers: Record<string, string> = {};
-  if (process.env.CF_ACCESS_JWT)
-    headers["Cf-Access-Jwt-Assertion"] = process.env.CF_ACCESS_JWT;
+  if (process.env.CF_ACCESS_JWT) headers["Cf-Access-Jwt-Assertion"] = process.env.CF_ACCESS_JWT;
   if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {
     headers["CF-Access-Client-Id"] = process.env.CF_ACCESS_CLIENT_ID;
     headers["CF-Access-Client-Secret"] = process.env.CF_ACCESS_CLIENT_SECRET;
@@ -74,8 +70,7 @@ if (command === "help") {
       parsed = text;
     }
     if (response.isError) throw new Error(text);
-    if (parsed?.partial && parsed.reason && command !== "export")
-      throw new Error(text);
+    if (parsed?.partial && parsed.reason && command !== "export") throw new Error(text);
     return parsed;
   }
   async function admin(path: string, body: unknown) {
@@ -99,29 +94,16 @@ if (command === "help") {
           capabilities: { tools: {}, resources: {}, prompts: {} },
         },
       );
-      server.setRequestHandler(ListToolsRequestSchema, () =>
-        client.listTools(),
-      );
-      server.setRequestHandler(CallToolRequestSchema, (r) =>
-        client.callTool(r.params),
-      );
-      server.setRequestHandler(ListResourcesRequestSchema, () =>
-        client.listResources(),
-      );
-      server.setRequestHandler(ReadResourceRequestSchema, (r) =>
-        client.readResource(r.params),
-      );
-      server.setRequestHandler(ListPromptsRequestSchema, () =>
-        client.listPrompts(),
-      );
-      server.setRequestHandler(GetPromptRequestSchema, (r) =>
-        client.getPrompt(r.params),
-      );
+      server.setRequestHandler(ListToolsRequestSchema, () => client.listTools());
+      server.setRequestHandler(CallToolRequestSchema, (r) => client.callTool(r.params));
+      server.setRequestHandler(ListResourcesRequestSchema, () => client.listResources());
+      server.setRequestHandler(ReadResourceRequestSchema, (r) => client.readResource(r.params));
+      server.setRequestHandler(ListPromptsRequestSchema, () => client.listPrompts());
+      server.setRequestHandler(GetPromptRequestSchema, (r) => client.getPrompt(r.params));
       await server.connect(new StdioServerTransport());
       await new Promise<void>((done) => process.stdin.once("end", done));
     } else if (command === "export") {
-      if (!args[0] || !args[1])
-        throw new Error("export requires corpus and directory");
+      if (!args[0] || !args[1]) throw new Error("export requires corpus and directory");
       const destination = resolve(args[1]);
       await mkdir(destination, { recursive: true });
       let offset: number | null = 0;
@@ -162,8 +144,7 @@ if (command === "help") {
             if (chunk.end >= chunk.totalLines) break;
             start = chunk.end + 1;
           }
-          const file =
-            createHash("sha256").update(item.id).digest("hex") + ".md";
+          const file = createHash("sha256").update(item.id).digest("hex") + ".md";
           await writeFile(
             join(destination, file),
             `# ${item.title}\n\nSource: ${item.url}\n\n${parts.join("\n")}`,
@@ -173,11 +154,9 @@ if (command === "help") {
         }
         offset = page.nextOffset;
       } while (offset !== null);
-      await writeFile(
-        join(destination, "manifest.json"),
-        JSON.stringify(manifest, null, 2),
-        { flag: "wx" },
-      );
+      await writeFile(join(destination, "manifest.json"), JSON.stringify(manifest, null, 2), {
+        flag: "wx",
+      });
       console.log(`Exported ${manifest.length} records to ${destination}`);
     } else {
       const value =

@@ -3,16 +3,10 @@ import { fetchClient, type Env } from "./env";
 
 export const model = "@cf/baai/bge-small-en-v1.5" as const;
 export const POOLING = "cls" as const;
-export const QUERY_PREFIX =
-  "Represent this sentence for searching relevant passages: ";
+export const QUERY_PREFIX = "Represent this sentence for searching relevant passages: ";
 export const MAX_CHUNK_CHARS = 1200;
 export const MAX_TOPK = 50;
-export const SKIP_INDEX_KINDS = new Set([
-  "people",
-  "topics",
-  "pulls",
-  "digests",
-]);
+export const SKIP_INDEX_KINDS = new Set(["people", "topics", "pulls", "digests"]);
 
 export type Chunk = { text: string; startLine: number; endLine: number };
 
@@ -23,20 +17,11 @@ export function dateToNumber(date?: string): number | undefined {
 }
 
 /** Raw 64-byte SHA-256 hex vector ID (Vectorize's exact ID limit; never add a prefix). */
-export function vectorId(
-  corpus: string,
-  id: string,
-  contentHash: string,
-  chunkIndex: number,
-) {
+export function vectorId(corpus: string, id: string, contentHash: string, chunkIndex: number) {
   return hash(`${corpus}:${id}:${contentHash}:${chunkIndex}`);
 }
 
-function chunkRange(
-  lines: string[],
-  fromLine: number,
-  toLine: number,
-): Chunk[] {
+function chunkRange(lines: string[], fromLine: number, toLine: number): Chunk[] {
   let lo = fromLine;
   let hi = toLine;
   while (lo <= hi && !lines[lo - 1].trim()) lo++;
@@ -70,8 +55,7 @@ function chunkRange(
     while (end < hi && chars + lines[end].length + 1 <= MAX_CHUNK_CHARS) {
       chars += lines[end].length + 1;
       end++;
-      if (!lines[end - 1].trim() && chars >= MAX_CHUNK_CHARS / 2)
-        lastBlank = end;
+      if (!lines[end - 1].trim() && chars >= MAX_CHUNK_CHARS / 2) lastBlank = end;
     }
 
     let chunkEnd = end < hi && lastBlank > start ? lastBlank - 1 : end;
@@ -109,8 +93,7 @@ export function chunkDocument(kind: string, text: string): Chunk[] {
       const chunks: Chunk[] =
         headings[0].line > 1 ? chunkRange(lines, 1, headings[0].line - 1) : [];
       for (let i = 0; i < headings.length; i++) {
-        const to =
-          i + 1 < headings.length ? headings[i + 1].line - 1 : lines.length;
+        const to = i + 1 < headings.length ? headings[i + 1].line - 1 : lines.length;
         chunks.push(...chunkRange(lines, headings[i].line, to));
       }
       return chunks;
@@ -120,13 +103,10 @@ export function chunkDocument(kind: string, text: string): Chunk[] {
 }
 
 /** Build a Vectorize metadata filter strictly from schema-validated Filters fields. */
-export function buildVectorFilter(
-  filters: Filters,
-): VectorizeVectorMetadataFilter | undefined {
+export function buildVectorFilter(filters: Filters): VectorizeVectorMetadataFilter | undefined {
   const filter: VectorizeVectorMetadataFilter = {};
   if (filters.kind) filter.kind = { $eq: filters.kind };
-  if (filters.file && !/[*?[\]]/.test(filters.file))
-    filter.document = { $eq: filters.file };
+  if (filters.file && !/[*?[\]]/.test(filters.file)) filter.document = { $eq: filters.file };
   const gte = dateToNumber(filters.since);
   const lte = dateToNumber(filters.until);
   if (gte !== undefined || lte !== undefined) {
@@ -173,17 +153,14 @@ async function runEmbed(env: Env, text: string): Promise<number[]> {
   const mem = lruGet(cacheKey);
   if (mem) return mem;
   const edge =
-    typeof caches !== "undefined"
-      ? (caches as unknown as { default?: Cache }).default
-      : undefined;
+    typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
   let edgeReq: Request | undefined;
   if (edge) {
     try {
       const digest = await hash(cacheKey);
-      edgeReq = new Request(
-        `https://edge-cache.ietf-mcp.internal/embed/${digest}`,
-        { method: "GET" },
-      );
+      edgeReq = new Request(`https://edge-cache.ietf-mcp.internal/embed/${digest}`, {
+        method: "GET",
+      });
       const hit = await edge.match(edgeReq);
       if (hit) {
         const buf = await hit.arrayBuffer();
@@ -199,11 +176,7 @@ async function runEmbed(env: Env, text: string): Promise<number[]> {
   }
   const result = await env.AI.run(model, { text: [text], pooling: POOLING });
   const vector = "data" in result ? result.data?.[0] : undefined;
-  if (
-    !Array.isArray(vector) ||
-    vector.length !== 384 ||
-    vector.some((v) => !Number.isFinite(v))
-  )
+  if (!Array.isArray(vector) || vector.length !== 384 || vector.some((v) => !Number.isFinite(v)))
     throw new Error("Invalid embedding vector");
   lruSet(cacheKey, vector);
   if (edge && edgeReq) {
@@ -231,10 +204,7 @@ export function embedQuery(env: Env, query: string): Promise<number[]> {
 }
 
 /** Direct passage-to-passage embedding (e.g. find_related): CLS pooling, no query prefix. */
-export function embedPassageQuery(
-  env: Env,
-  passage: string,
-): Promise<number[]> {
+export function embedPassageQuery(env: Env, passage: string): Promise<number[]> {
   return runEmbed(env, passage.slice(0, 1500));
 }
 
@@ -252,8 +222,7 @@ export async function indexDocuments(
   docs: IndexableDoc[],
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
-  if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on" || !docs.length)
-    return counts;
+  if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on" || !docs.length) return counts;
   const entries: {
     doc: IndexableDoc;
     chunk: Chunk;

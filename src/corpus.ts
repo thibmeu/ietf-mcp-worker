@@ -13,21 +13,9 @@ import {
 } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
-import {
-  discoverMailRepos,
-  githubRepoTask,
-  initialTasks,
-  processTask,
-  Upstream,
-} from "./sources";
+import { discoverMailRepos, githubRepoTask, initialTasks, processTask, Upstream } from "./sources";
 import { fetchMail } from "./mail";
-import {
-  SKIP_INDEX_KINDS,
-  embed,
-  indexDocuments,
-  vectorId,
-  type IndexableDoc,
-} from "./embeddings";
+import { SKIP_INDEX_KINDS, embed, indexDocuments, vectorId, type IndexableDoc } from "./embeddings";
 import { RE2JS } from "re2js";
 import { api } from "./sources";
 import { publicUrl, USER_AGENT } from "./fetch";
@@ -98,9 +86,7 @@ export function where(filters: Filters, prefix = "") {
     bindings.push(filters.person);
   }
   if (filters.label) {
-    clauses.push(
-      `EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE value=?)`,
-    );
+    clauses.push(`EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE value=?)`);
     bindings.push(filters.label);
   }
   return {
@@ -159,33 +145,21 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS by_date ON documents(version,date,id,kind,hash)",
     );
-    ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS by_url ON documents(version,url)",
-    );
-    ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS by_thread ON documents(version,thread)",
-    );
-    ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS by_reply ON documents(version,replyTo)",
-    );
-    ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS by_author ON documents(version,author)",
-    );
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS by_url ON documents(version,url)");
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS by_thread ON documents(version,thread)");
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS by_reply ON documents(version,replyTo)");
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS by_author ON documents(version,author)");
     ctx.storage.sql.exec(
       "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(version UNINDEXED,id UNINDEXED,title,text)",
     );
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, job TEXT, task TEXT, done INTEGER DEFAULT 0, UNIQUE(job,task))",
     );
-    ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS pending_tasks ON tasks(job,done,id)",
-    );
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS pending_tasks ON tasks(job,done,id)");
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS registry (name TEXT PRIMARY KEY, config TEXT)",
     );
-    ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS quota (day TEXT PRIMARY KEY, used INTEGER)",
-    );
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS quota (day TEXT PRIMARY KEY, used INTEGER)");
     ctx.storage.sql.exec("DROP TABLE IF EXISTS indexed");
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS vectors (id TEXT, hash TEXT, chunks INTEGER, corpus TEXT, PRIMARY KEY(id,hash))",
@@ -267,9 +241,7 @@ export class Corpus extends DurableObject<Env> {
   }
   list() {
     return this.ctx.storage.sql
-      .exec<{ name: string; config: string }>(
-        "SELECT * FROM registry ORDER BY name",
-      )
+      .exec<{ name: string; config: string }>("SELECT * FROM registry ORDER BY name")
       .toArray()
       .map((r) => ({ name: r.name, config: JSON.parse(r.config) }));
   }
@@ -277,14 +249,8 @@ export class Corpus extends DurableObject<Env> {
     const active = keep ?? this.active() ?? "";
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM tasks");
-      this.ctx.storage.sql.exec(
-        "DELETE FROM documents WHERE version != ?",
-        active,
-      );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM search WHERE version != ?",
-        active,
-      );
+      this.ctx.storage.sql.exec("DELETE FROM documents WHERE version != ?", active);
+      this.ctx.storage.sql.exec("DELETE FROM search WHERE version != ?", active);
       this.ctx.storage.sql.exec("DELETE FROM unit_vectors");
       this.ctx.storage.sql.exec("DELETE FROM identity_links");
       this.ctx.storage.sql.exec("DELETE FROM seed_blob");
@@ -293,11 +259,7 @@ export class Corpus extends DurableObject<Env> {
   private async jobActive(jobId: string) {
     if (this.cancelled.has(jobId)) return false;
     const current = await this.ctx.storage.get<Job>("job");
-    return (
-      !this.cancelled.has(jobId) &&
-      current?.id === jobId &&
-      current.state === "running"
-    );
+    return !this.cancelled.has(jobId) && current?.id === jobId && current.state === "running";
   }
   async start(input: unknown, options?: { publicBudget?: number }) {
     return Effect.runPromise(
@@ -321,11 +283,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     if (options?.publicBudget !== undefined) {
       const finished = Date.parse(running?.finished ?? "");
-      if (
-        this.active() &&
-        running?.state === "done" &&
-        Date.now() - finished < 86400_000
-      )
+      if (this.active() && running?.state === "done" && Date.now() - finished < 86400_000)
         return { reused: true, ...(await this.status()) };
       if (
         !Number.isSafeInteger(options.publicBudget) ||
@@ -335,9 +293,7 @@ export class Corpus extends DurableObject<Env> {
           "gather",
         ))
       )
-        throw new Error(
-          "Daily shared gather budget reached; existing corpora remain readable.",
-        );
+        throw new Error("Daily shared gather budget reached; existing corpora remain readable.");
     }
     const bareGroup =
       config.group === config.name &&
@@ -384,14 +340,7 @@ export class Corpus extends DurableObject<Env> {
   private async seedTask(name: string): Promise<Task | undefined> {
     try {
       const index = JSON.parse(
-        (
-          await sharedFetch(
-            this.env,
-            `${SEED}/index.json`,
-            "application/json",
-            3600,
-          )
-        ).body,
+        (await sharedFetch(this.env, `${SEED}/index.json`, "application/json", 3600)).body,
       );
       if (
         index.schema_version !== SEED_SCHEMA ||
@@ -399,14 +348,8 @@ export class Corpus extends DurableObject<Env> {
       )
         return;
       const manifest = JSON.parse(
-        (
-          await sharedFetch(
-            this.env,
-            `${SEED}/${name}/manifest.json`,
-            "application/json",
-            3600,
-          )
-        ).body,
+        (await sharedFetch(this.env, `${SEED}/${name}/manifest.json`, "application/json", 3600))
+          .body,
       );
       if (
         !/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\.tar\.gz$/.test(manifest.bundle) ||
@@ -428,10 +371,7 @@ export class Corpus extends DurableObject<Env> {
     }
   }
   /** After publishing a seed snapshot, fetch only newer mailing-list messages via IMAP. */
-  private async mailDeltaTask(
-    version: string,
-    group: string,
-  ): Promise<Task | undefined> {
+  private async mailDeltaTask(version: string, group: string): Promise<Task | undefined> {
     try {
       const res = await sharedFetch(
         this.env,
@@ -452,8 +392,7 @@ export class Corpus extends DurableObject<Env> {
         )
         .one().d;
       const since =
-        latest?.slice(0, 10) ??
-        new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
+        latest?.slice(0, 10) ?? new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
       return {
         type: "mail",
         url: list,
@@ -472,8 +411,7 @@ export class Corpus extends DurableObject<Env> {
       const failed: Job = {
         ...job,
         state: "failed",
-        error:
-          "Gather interrupted before completion (worker resource limit); retry.",
+        error: "Gather interrupted before completion (worker resource limit); retry.",
         finished: new Date().toISOString(),
       };
       this.ensurePublication();
@@ -504,9 +442,9 @@ export class Corpus extends DurableObject<Env> {
         await response.body?.cancel();
         throw new Error(`Seed store returned ${response.status}`);
       }
-      const digest = new (
-        crypto as unknown as { DigestStream: typeof DigestStream }
-      ).DigestStream("SHA-256");
+      const digest = new (crypto as unknown as { DigestStream: typeof DigestStream }).DigestStream(
+        "SHA-256",
+      );
       digest.digest.catch(() => {});
       const hashWriter = digest.getWriter();
       const reader = response.body.getReader();
@@ -517,12 +455,7 @@ export class Corpus extends DurableObject<Env> {
       this.ctx.storage.sql.exec("DELETE FROM seed_blob WHERE job=?", job.id);
       const flushChunk = (slice: Uint8Array) => {
         if (this.cancelled.has(job.id)) return false;
-        this.ctx.storage.sql.exec(
-          "INSERT INTO seed_blob VALUES (?,?,?)",
-          job.id,
-          part++,
-          slice,
-        );
+        this.ctx.storage.sql.exec("INSERT INTO seed_blob VALUES (?,?,?)", job.id, part++, slice);
         return true;
       };
       try {
@@ -536,8 +469,7 @@ export class Corpus extends DurableObject<Env> {
           }
           const chunk = item.value;
           totalBytes += chunk.byteLength;
-          if (totalBytes > MAX_SEED_BYTES)
-            throw new Error("Seed bundle exceeds 256 MiB limit");
+          if (totalBytes > MAX_SEED_BYTES) throw new Error("Seed bundle exceeds 256 MiB limit");
           await hashWriter.write(chunk);
           let off = 0;
           while (off < chunk.byteLength) {
@@ -562,8 +494,7 @@ export class Corpus extends DurableObject<Env> {
       const actual = [...new Uint8Array(await digest.digest)]
         .map((x) => x.toString(16).padStart(2, "0"))
         .join("");
-      if (actual !== data.sha256)
-        throw new Error("Seed bundle checksum mismatch");
+      if (actual !== data.sha256) throw new Error("Seed bundle checksum mismatch");
       if (!(await this.jobActive(job.id))) return;
       data.verified = true;
       this.ctx.storage.sql.exec(
@@ -578,8 +509,7 @@ export class Corpus extends DurableObject<Env> {
           completed: job.completed + 1,
           updated: new Date().toISOString(),
         });
-        if (!this.cancelled.has(job.id))
-          await this.ctx.storage.setAlarm(Date.now() + 50);
+        if (!this.cancelled.has(job.id)) await this.ctx.storage.setAlarm(Date.now() + 50);
         return;
       }
     }
@@ -615,11 +545,7 @@ export class Corpus extends DurableObject<Env> {
         batch = [];
       }
       // Bound bytes, document count (threads split into many small messages), and wall time per alarm.
-      if (
-        budget > 8_000_000 ||
-        docsWritten >= 1500 ||
-        Date.now() - passStart > 8_000
-      ) {
+      if (budget > 8_000_000 || docsWritten >= 1500 || Date.now() - passStart > 8_000) {
         resumeAt = entry.index + 1;
         break;
       }
@@ -642,19 +568,14 @@ export class Corpus extends DurableObject<Env> {
       completed: job.completed + 1,
       updated: new Date().toISOString(),
     });
-    if (!this.cancelled.has(job.id))
-      await this.ctx.storage.setAlarm(Date.now() + 250);
+    if (!this.cancelled.has(job.id)) await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private insert(version: string, docs: (Document & { hash: string })[]) {
     for (const d of docs) {
       // Check PRIMARY KEY(version,id) in O(log N) to avoid O(N) unindexed FTS5 DELETE scans on fresh inserts.
       const existed =
         this.ctx.storage.sql
-          .exec(
-            "SELECT 1 FROM documents WHERE version=? AND id=?",
-            version,
-            d.id,
-          )
+          .exec("SELECT 1 FROM documents WHERE version=? AND id=?", version, d.id)
           .toArray().length > 0;
       this.ctx.storage.sql.exec(
         "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -674,11 +595,7 @@ export class Corpus extends DurableObject<Env> {
         d.hash,
       );
       if (existed)
-        this.ctx.storage.sql.exec(
-          "DELETE FROM search WHERE version=? AND id=?",
-          version,
-          d.id,
-        );
+        this.ctx.storage.sql.exec("DELETE FROM search WHERE version=? AND id=?", version, d.id);
       this.ctx.storage.sql.exec(
         "INSERT INTO search VALUES (?,?,?,?)",
         version,
@@ -689,9 +606,7 @@ export class Corpus extends DurableObject<Env> {
     }
   }
   private async writeDocs(version: string, docs: Document[]) {
-    const hashed = await Promise.all(
-      docs.map(async (d) => ({ ...d, hash: await hash(d.text) })),
-    );
+    const hashed = await Promise.all(docs.map(async (d) => ({ ...d, hash: await hash(d.text) })));
     if (!(await this.jobActive(version))) return false;
     this.ctx.storage.transactionSync(() => this.insert(version, hashed));
     return true;
@@ -704,14 +619,12 @@ export class Corpus extends DurableObject<Env> {
     let phase = job.phase;
     if (!phase) {
       phase = "people";
-      if (await this.enterPhase(job, phase, this.peopleTasks(job.id)))
-        return true;
+      if (await this.enterPhase(job, phase, this.peopleTasks(job.id))) return true;
     }
     if (phase === "people") {
       await this.assemblePeople(job.id);
       phase = "topics";
-      if (await this.enterPhase(job, phase, this.topicTasks(job.id)))
-        return true;
+      if (await this.enterPhase(job, phase, this.topicTasks(job.id))) return true;
     }
     if (phase === "topics") {
       await this.clusterTopics(job.id);
@@ -767,9 +680,7 @@ export class Corpus extends DurableObject<Env> {
         version,
       )
       .toArray();
-    const byLower = new Map(
-      identities.map((i) => [i.alias.toLowerCase(), i.alias]),
-    );
+    const byLower = new Map(identities.map((i) => [i.alias.toLowerCase(), i.alias]));
     const links = this.ctx.storage.sql
       .exec<{ alias: string; personId: string }>(
         "SELECT alias, personId FROM identity_links WHERE version=?",
@@ -780,15 +691,9 @@ export class Corpus extends DurableObject<Env> {
         const matched = byLower.get(r.alias.toLowerCase());
         return matched ? [{ alias: matched, personId: r.personId }] : [];
       });
-    this.ctx.storage.sql.exec(
-      "DELETE FROM identity_links WHERE version=?",
-      version,
-    );
+    this.ctx.storage.sql.exec("DELETE FROM identity_links WHERE version=?", version);
     if (identities.length)
-      await this.writeDocs(
-        version,
-        peopleDocuments(consolidate(identities, links)),
-      );
+      await this.writeDocs(version, peopleDocuments(consolidate(identities, links)));
   }
   /** One unit per mail thread or top-level issue/PR, embedded in batches of 32. */
   private topicTasks(version: string): Task[] {
@@ -811,8 +716,7 @@ export class Corpus extends DurableObject<Env> {
       const key = r.kind === "threads" ? r.thread || r.id : r.id;
       const seen = units.get(key);
       if (seen) seen.date = r.date > seen.date ? r.date : seen.date;
-      else
-        units.set(key, { id: key, title: r.title, date: r.date, text: r.text });
+      else units.set(key, { id: key, title: r.title, date: r.date, text: r.text });
     }
     const all = [...units.values()].slice(-6000);
     if (all.length < 4) return [];
@@ -877,9 +781,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     return {
       job: await this.reconcileDeadJob(),
-      publication: this.ctx.storage.sql
-        .exec("SELECT * FROM publication")
-        .toArray(),
+      publication: this.ctx.storage.sql.exec("SELECT * FROM publication").toArray(),
       pending: this.ctx.storage.sql
         .exec<{ n: number }>("SELECT count(*) n FROM tasks WHERE done=0")
         .one().n,
@@ -903,10 +805,7 @@ export class Corpus extends DurableObject<Env> {
   private async publishJob(job: Job) {
     if (!(await this.jobActive(job.id))) return;
     const staged = this.ctx.storage.sql
-      .exec<{ n: number }>(
-        "SELECT count(*) n FROM documents WHERE version=?",
-        job.id,
-      )
+      .exec<{ n: number }>("SELECT count(*) n FROM documents WHERE version=?", job.id)
       .one().n;
     if (!staged)
       throw new Error(
@@ -924,14 +823,8 @@ export class Corpus extends DurableObject<Env> {
         version,
         new Date().toISOString(),
       );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM search WHERE version != ?",
-        version,
-      );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM documents WHERE version != ?",
-        version,
-      );
+      this.ctx.storage.sql.exec("DELETE FROM search WHERE version != ?", version);
+      this.ctx.storage.sql.exec("DELETE FROM documents WHERE version != ?", version);
       this.ctx.storage.sql.exec("DELETE FROM tasks");
       this.ctx.storage.sql.exec("DELETE FROM identity_links");
       this.ctx.storage.sql.exec("DELETE FROM seed_blob");
@@ -944,9 +837,7 @@ export class Corpus extends DurableObject<Env> {
     if (this.env.VECTORS) await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   async alarm() {
-    return Effect.runPromise(
-      this.writer.withPermits(1)(attempt(() => this.tick())),
-    );
+    return Effect.runPromise(this.writer.withPermits(1)(attempt(() => this.tick())));
   }
   private async indexTick(initial: Job | undefined) {
     if (!this.env.VECTORS) return;
@@ -972,17 +863,11 @@ export class Corpus extends DurableObject<Env> {
       if (!stale.length) break;
       for (const row of stale) {
         const ids = await Promise.all(
-          Array.from({ length: row.chunks }, (_, i) =>
-            vectorId(row.corpus, row.id, row.hash, i),
-          ),
+          Array.from({ length: row.chunks }, (_, i) => vectorId(row.corpus, row.id, row.hash, i)),
         );
         for (let start = 0; start < ids.length; start += 1000)
           await this.env.VECTORS.deleteByIds(ids.slice(start, start + 1000));
-        this.ctx.storage.sql.exec(
-          "DELETE FROM vectors WHERE id=? AND hash=?",
-          row.id,
-          row.hash,
-        );
+        this.ctx.storage.sql.exec("DELETE FROM vectors WHERE id=? AND hash=?", row.id, row.hash);
         this.cachedIndexing = undefined;
         if (Date.now() - startedAt >= BUDGET_MS) {
           await this.ctx.storage.setAlarm(Date.now() + 250);
@@ -993,18 +878,14 @@ export class Corpus extends DurableObject<Env> {
 
     // 2. Index active, eligible documents not yet in Vectorize (keyset-paged, 32-chunk batched).
     const corpusName = initial?.config?.name;
-    if (!version || !corpusName || this.env.EMBEDDINGS !== "on" || !this.env.AI)
-      return;
+    if (!version || !corpusName || this.env.EMBEDDINGS !== "on" || !this.env.AI) return;
 
     const saved = await this.ctx.storage.get<{
       version: string;
       date: string;
       id: string;
     }>("index_cursor");
-    let cursor =
-      saved?.version === version
-        ? { date: saved.date, id: saved.id }
-        : undefined;
+    let cursor = saved?.version === version ? { date: saved.date, id: saved.id } : undefined;
 
     while (Date.now() - startedAt < BUDGET_MS) {
       if (
@@ -1078,8 +959,7 @@ export class Corpus extends DurableObject<Env> {
         }
       }
     }
-    if (cursor)
-      await this.ctx.storage.put("index_cursor", { version, ...cursor });
+    if (cursor) await this.ctx.storage.put("index_cursor", { version, ...cursor });
     await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private async tick() {
@@ -1095,22 +975,19 @@ export class Corpus extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(Date.now() + 50);
         return;
       }
-      const next: { id: number; task: string } | undefined =
-        this.ctx.storage.sql
-          .exec<{ id: number; task: string }>(
-            "SELECT id,task FROM tasks WHERE job=? AND done=0 ORDER BY id LIMIT 1",
-            job.id,
-          )
-          .toArray()[0];
+      const next: { id: number; task: string } | undefined = this.ctx.storage.sql
+        .exec<{ id: number; task: string }>(
+          "SELECT id,task FROM tasks WHERE job=? AND done=0 ORDER BY id LIMIT 1",
+          job.id,
+        )
+        .toArray()[0];
       try {
         if (!next) {
           if (job.seed && job.config.group && job.phase !== "delta") {
             const delta = await this.mailDeltaTask(job.id, job.config.group);
             if (!(await this.jobActive(job.id))) return;
             if (delta) {
-              this.ctx.storage.transactionSync(() =>
-                this.enqueue(job.id, delta),
-              );
+              this.ctx.storage.transactionSync(() => this.enqueue(job.id, delta));
               await this.ctx.storage.put("job", {
                 ...job,
                 phase: "delta",
@@ -1125,8 +1002,7 @@ export class Corpus extends DurableObject<Env> {
           return;
         }
         const task: Task = JSON.parse(next.task);
-        if (task.type === "seed")
-          return await this.seedPass(job, next.id, task);
+        if (task.type === "seed") return await this.seedPass(job, next.id, task);
         const result =
           task.type === "mail"
             ? await fetchMail(task, this.env).then((r) =>
@@ -1135,9 +1011,7 @@ export class Corpus extends DurableObject<Env> {
                       docs: r.docs,
                       tasks: [
                         ...r.tasks,
-                        ...discoverMailRepos(r.docs, task.data.group).map(
-                          githubRepoTask,
-                        ),
+                        ...discoverMailRepos(r.docs, task.data.group).map(githubRepoTask),
                       ],
                     }
                   : r,
@@ -1170,12 +1044,8 @@ export class Corpus extends DurableObject<Env> {
           regularDocs.map(async (d) => ({ ...d, hash: await hash(d.text) })),
         );
         for (const d of docs) {
-          if (
-            new TextEncoder().encode(JSON.stringify(d)).byteLength > 1_900_000
-          )
-            throw new Error(
-              `Document ${d.id} exceeds SQLite row limit; narrow the source`,
-            );
+          if (new TextEncoder().encode(JSON.stringify(d)).byteLength > 1_900_000)
+            throw new Error(`Document ${d.id} exceeds SQLite row limit; narrow the source`);
         }
         const current = await this.ctx.storage.get<Job>("job");
         if (current?.id !== job.id || current.state !== "running") return;
@@ -1189,10 +1059,7 @@ export class Corpus extends DurableObject<Env> {
               link.personId,
             );
           for (const t of result.tasks) this.enqueue(job!.id, t);
-          this.ctx.storage.sql.exec(
-            "UPDATE tasks SET done=1 WHERE id=?",
-            next.id,
-          );
+          this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
         });
         job = {
           ...job,
@@ -1209,13 +1076,9 @@ export class Corpus extends DurableObject<Env> {
         const skippable =
           next &&
           (/returned (404|410)\b/.test(message) ||
-            (/returned 403\b/.test(message) &&
-              /\/meeting\/[^/]+\/materials\//.test(taskUrl)));
+            (/returned 403\b/.test(message) && /\/meeting\/[^/]+\/materials\//.test(taskUrl)));
         if (skippable) {
-          this.ctx.storage.sql.exec(
-            "UPDATE tasks SET done=1 WHERE id=?",
-            next.id,
-          );
+          this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
           job = {
             ...job,
             completed: job.completed + 1,
@@ -1227,17 +1090,10 @@ export class Corpus extends DurableObject<Env> {
         }
         // Mail delta before publishing a seed is best-effort: publish the verified seed on IMAP errors.
         if (job.phase === "delta") {
-          if (next)
-            this.ctx.storage.sql.exec(
-              "UPDATE tasks SET done=1 WHERE id=?",
-              next.id,
-            );
+          if (next) this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
           await this.publishJob({
             ...job,
-            skipped: [
-              ...(job.skipped ?? []),
-              `mail-delta(${taskUrl}): ${message}`,
-            ].slice(0, 100),
+            skipped: [...(job.skipped ?? []), `mail-delta(${taskUrl}): ${message}`].slice(0, 100),
           });
           return;
         }
@@ -1252,8 +1108,7 @@ export class Corpus extends DurableObject<Env> {
         return;
       }
     }
-    if (await this.jobActive(job.id))
-      await this.ctx.storage.setAlarm(Date.now() + 50);
+    if (await this.jobActive(job.id)) await this.ctx.storage.setAlarm(Date.now() + 50);
   }
   /**
    * Paginated structured query. Pass `chars = 0` for catalogue reads to avoid
@@ -1263,8 +1118,7 @@ export class Corpus extends DurableObject<Env> {
   query(filters: Filters = {}, chars?: number) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const clause = where(filters);
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
@@ -1317,8 +1171,7 @@ export class Corpus extends DurableObject<Env> {
   grep(pattern: string, filters: Filters = {}) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const base = where({ ...filters, contains: undefined });
     const scanned = this.ctx.storage.sql
       .exec<{ n: number }>(
@@ -1331,10 +1184,8 @@ export class Corpus extends DurableObject<Env> {
     const offset = Math.max(0, Math.min(100_000, filters.offset ?? 0));
     const needle = pattern.toLowerCase();
     // Pre-filter ASCII literals with SQLite LIKE (case-insensitive) to avoid lowercasing non-matching blobs.
-    const ascii = /^[\x00-\x7f]+$/.test(needle);
-    const likeExpr = ascii
-      ? `%${needle.replace(/[\\%_]/g, "\\$&")}%`
-      : undefined;
+    const ascii = needle.length > 0 && [...needle].every((ch) => ch.charCodeAt(0) < 128);
+    const likeExpr = ascii ? `%${needle.replace(/[\\%_]/g, "\\$&")}%` : undefined;
     const preSql = likeExpr ? " AND text LIKE ? ESCAPE '\\'" : "";
     const preBind = likeExpr ? [likeExpr] : [];
     const rows = this.ctx.storage.sql
@@ -1391,17 +1242,13 @@ export class Corpus extends DurableObject<Env> {
   scan(pattern: string, ignoreCase: boolean, filters: Filters = {}) {
     let re: RE2JS;
     try {
-      re = RE2JS.compile(
-        pattern,
-        RE2JS.MULTILINE | (ignoreCase ? RE2JS.CASE_INSENSITIVE : 0),
-      );
+      re = RE2JS.compile(pattern, RE2JS.MULTILINE | (ignoreCase ? RE2JS.CASE_INSENSITIVE : 0));
     } catch (error) {
       throw new Error(`Invalid regex: ${(error as Error).message}`);
     }
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const base = where({ ...filters, contains: undefined });
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
     const maxMatches = Math.max(1, Math.min(200, filters.limit ?? 50));
@@ -1436,11 +1283,7 @@ export class Corpus extends DurableObject<Env> {
         .toArray();
       if (!rows.length) break;
       for (const d of rows) {
-        if (
-          scanned > 0 &&
-          (bytes >= MAX_BYTES || Date.now() - startedAt >= MAX_MS)
-        )
-          break scanLoop;
+        if (scanned > 0 && (bytes >= MAX_BYTES || Date.now() - startedAt >= MAX_MS)) break scanLoop;
         scanned++;
         bytes += d.text.length;
         const m = re.matcher(d.text);
@@ -1461,10 +1304,7 @@ export class Corpus extends DurableObject<Env> {
           const end = d.text.indexOf("\n", m.end());
           hits.push({
             line,
-            text: d.text.slice(
-              from,
-              Math.min(end < 0 ? d.text.length : end, from + 400),
-            ),
+            text: d.text.slice(from, Math.min(end < 0 ? d.text.length : end, from + 400)),
           });
         }
         if (hits.length) {
@@ -1519,8 +1359,7 @@ export class Corpus extends DurableObject<Env> {
   getBatch(ids: string[]) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const unique = [...new Set(ids)].slice(0, 20);
     if (!unique.length) return [];
     const placeholders = unique.map(() => "?").join(",");
@@ -1536,8 +1375,7 @@ export class Corpus extends DurableObject<Env> {
   labels(filters: Filters = {}) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const clause = where({ ...filters, kind: "issues" });
     const limit = Math.max(1, Math.min(200, filters.limit ?? 100));
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
@@ -1564,15 +1402,11 @@ export class Corpus extends DurableObject<Env> {
   threads(filters: Filters = {}) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const clause = where({ ...filters, kind: "threads" });
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const minMessages = Math.max(
-      1,
-      Math.min(10_000, filters.min_messages ?? 1),
-    );
+    const minMessages = Math.max(1, Math.min(10_000, filters.min_messages ?? 1));
     const orderBy =
       filters.sort === "oldest"
         ? "firstDate ASC, threadKey ASC"
@@ -1632,8 +1466,7 @@ export class Corpus extends DurableObject<Env> {
   search(query: string, filters: Filters = {}, chars = 1200) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const tokens = query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 30) ?? [];
     if (!tokens.length) return { items: [], mode: "lexical" };
     const clause = where(filters, "documents.");
@@ -1660,10 +1493,7 @@ export class Corpus extends DurableObject<Env> {
     let rows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), limit);
     if (tokens.length > 1 && rows.length < limit) {
       const seen = new Set(rows.map((r) => r.id));
-      for (const row of runFts(
-        tokens.map((t) => `"${t}"`).join(" OR "),
-        limit,
-      )) {
+      for (const row of runFts(tokens.map((t) => `"${t}"`).join(" OR "), limit)) {
         if (!seen.has(row.id)) {
           seen.add(row.id);
           rows.push(row);
@@ -1684,14 +1514,9 @@ export class Corpus extends DurableObject<Env> {
   private indexingStats(version: string | undefined) {
     if (!version) return { indexed: 0, eligible: 0 };
     const docs = this.ctx.storage.sql
-      .exec<{ n: number }>(
-        "SELECT count(*) n FROM documents WHERE version=?",
-        version,
-      )
+      .exec<{ n: number }>("SELECT count(*) n FROM documents WHERE version=?", version)
       .one().n;
-    const vecs = this.ctx.storage.sql
-      .exec<{ n: number }>("SELECT count(*) n FROM vectors")
-      .one().n;
+    const vecs = this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) n FROM vectors").one().n;
     if (
       this.cachedIndexing &&
       this.cachedIndexing.version === version &&
@@ -1728,8 +1553,7 @@ export class Corpus extends DurableObject<Env> {
   resolveChunks(hits: ChunkHit[], filters: Filters = {}) {
     this.ensurePublication();
     const version = this.active();
-    if (!version)
-      throw new Error("No published snapshot; inspect gather_status");
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
     const indexing = this.indexingStats(version);
     const limit = Math.max(1, Math.min(50, filters.limit ?? 20));
     const capped = hits.slice(0, 50);
@@ -1760,9 +1584,7 @@ export class Corpus extends DurableObject<Env> {
       const row = byId.get(hit.id);
       if (!row || row.hash !== hit.hash) continue;
       const dedupKey =
-        collapseDrafts && row.kind === "drafts"
-          ? row.id.replace(/-\d{2}$/, "")
-          : row.id;
+        collapseDrafts && row.kind === "drafts" ? row.id.replace(/-\d{2}$/, "") : row.id;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
       const startLine = Math.max(1, Math.floor(hit.startLine || 1));
@@ -1820,10 +1642,7 @@ export class Corpus extends DurableObject<Env> {
     const version = pub?.version;
     const documents = version
       ? this.ctx.storage.sql
-          .exec<{ n: number }>(
-            "SELECT count(*) n FROM documents WHERE version=?",
-            version,
-          )
+          .exec<{ n: number }>("SELECT count(*) n FROM documents WHERE version=?", version)
           .one().n
       : 0;
     const indexing = this.indexingStats(version);

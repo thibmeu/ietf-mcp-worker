@@ -10,7 +10,4 @@ async function walk(dir) {
   }
 }
 await walk(root);
-await writeFile(
-  new URL("../src/skills.json", import.meta.url),
-  JSON.stringify(files),
-);
+await writeFile(new URL("../src/skills.json", import.meta.url), JSON.stringify(files));

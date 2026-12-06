@@ -3,11 +3,7 @@ import { seedDocuments, seedWanted, tarFiles } from "../src/seed";
 import { consolidate, peopleDocuments } from "../src/people";
 import { kmeans, topicDocuments, topTerms } from "../src/topics";
 import { windowText } from "../src/domain";
-import {
-  buildVectorFilter,
-  chunkDocument,
-  MAX_CHUNK_CHARS,
-} from "../src/embeddings";
+import { buildVectorFilter, chunkDocument, MAX_CHUNK_CHARS } from "../src/embeddings";
 import { gzip, tar } from "./tar";
 
 const thread = `# Next meeting?
@@ -59,11 +55,7 @@ describe("seed import", () => {
     ]);
   });
   it("maps seed files onto the record model", () => {
-    const messages = seedDocuments(
-      "ppm",
-      "files/threads/2025-09-11-next.md",
-      thread,
-    );
+    const messages = seedDocuments("ppm", "files/threads/2025-09-11-next.md", thread);
     expect(messages).toHaveLength(2);
     expect(messages[0]).toMatchObject({
       id: "threads/seed/2025-09-11-next/1",
@@ -144,10 +136,9 @@ describe("people", () => {
       records: 9,
     });
     // One-word names are too weak to merge on.
-    expect(
-      people.find((p) => p.aliases.includes("Mark <mark@example.com>"))!
-        .aliases,
-    ).toHaveLength(1);
+    expect(people.find((p) => p.aliases.includes("Mark <mark@example.com>"))!.aliases).toHaveLength(
+      1,
+    );
     expect(people.find((p) => p.name === "Jane Doe")!.emails.sort()).toEqual([
       "jane@a.example",
       "jane@b.example",
@@ -208,19 +199,14 @@ describe("semantic chunker and filters", () => {
       "HTTP caching saves bandwidth.",
       "",
       "2. Security Considerations",
-      ...Array.from(
-        { length: 40 },
-        (_, i) => `Line ${i + 1}: ${"x".repeat(45)}`,
-      ),
+      ...Array.from({ length: 40 }, (_, i) => `Line ${i + 1}: ${"x".repeat(45)}`),
     ].join("\n");
     const chunks = chunkDocument("rfcs", rfc);
     expect(chunks.length).toBeGreaterThan(2);
     expect(chunks.map((c) => c.startLine).slice(0, 3)).toEqual([4, 6, 9]);
     for (const c of chunks) {
       expect(c.text.length).toBeLessThanOrEqual(MAX_CHUNK_CHARS);
-      expect(
-        windowText(rfc, c.startLine, c.endLine - c.startLine + 1).text,
-      ).toBe(c.text);
+      expect(windowText(rfc, c.startLine, c.endLine - c.startLine + 1).text).toBe(c.text);
     }
     expect(chunkDocument("threads", "A".repeat(3000) + "\nnext")).toEqual([
       { text: "A".repeat(MAX_CHUNK_CHARS), startLine: 1, endLine: 1 },

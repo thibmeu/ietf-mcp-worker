@@ -1,9 +1,5 @@
 import { env as bindings } from "cloudflare:workers";
-import {
-  runDurableObjectAlarm,
-  runInDurableObject,
-  reset,
-} from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/worker";
 import { UserError } from "../src/domain";
@@ -12,11 +8,7 @@ import { sharedFetch } from "../src/fetch";
 import { definitions, discover, invoke } from "../src/tools";
 import { Corpus } from "../src/corpus";
 import { SharedFetch } from "../src/fetch";
-import {
-  clearQueryEmbeddingCache,
-  POOLING,
-  QUERY_PREFIX,
-} from "../src/embeddings";
+import { clearQueryEmbeddingCache, POOLING, QUERY_PREFIX } from "../src/embeddings";
 import { gzip, sha256, tar } from "./tar";
 
 const env = bindings as unknown as Env;
@@ -47,12 +39,7 @@ const fetchMock = {
 };
 beforeEach(() => {
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
-    const url =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.href
-          : input.url;
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const response = responses.get(url)?.shift();
     if (!response) throw new Error(`Unmocked upstream: ${url}`);
     return new Response(response.body, {
@@ -91,8 +78,7 @@ async function gather(
   const c = corpusClient(env, name);
   await c.start({ name, rfcs: [9111, ...missing] });
   const stub = env.CORPUS.get(env.CORPUS.idFromName(name));
-  for (let i = 0; i < 3 + missing.length; i++)
-    await runDurableObjectAlarm(stub);
+  for (let i = 0; i < 3 + missing.length; i++) await runDurableObjectAlarm(stub);
   return c;
 }
 describe("shared storage and publication", () => {
@@ -102,10 +88,7 @@ describe("shared storage and publication", () => {
       const inputs: string[] = [];
       const poolings: (string | undefined)[] = [];
       const ai = {
-        run: async (
-          _model: string,
-          args: { text: string[]; pooling?: string },
-        ) => {
+        run: async (_model: string, args: { text: string[]; pooling?: string }) => {
           inputs.push(...args.text);
           poolings.push(args.pooling);
           return { data: args.text.map(() => Array(384).fill(0.1)) };
@@ -130,20 +113,13 @@ describe("shared storage and publication", () => {
       .reply(200, '{"objects":[]}');
     const results = await Promise.all(
       Array.from({ length: 20 }, () =>
-        sharedFetch(
-          env,
-          "https://datatracker.ietf.org/api/v1/group/group/?acronym=httpbis",
-        ),
+        sharedFetch(env, "https://datatracker.ietf.org/api/v1/group/group/?acronym=httpbis"),
       ),
     );
     expect(new Set(results.map((x) => x.body)).size).toBe(1);
     expect(
-      (
-        await sharedFetch(
-          env,
-          "https://datatracker.ietf.org/api/v1/group/group/?acronym=httpbis",
-        )
-      ).body,
+      (await sharedFetch(env, "https://datatracker.ietf.org/api/v1/group/group/?acronym=httpbis"))
+        .body,
     ).toBe(results[0].body);
   });
   it("gathers real writer output and reads it through tools", async () => {
@@ -260,17 +236,13 @@ describe("public MCP", () => {
       "read_ietf_participation_norms",
       "read_skill",
     ]);
-    const searchTool = response.body.result.tools.find(
-      (t: any) => t.name === "search",
-    );
+    const searchTool = response.body.result.tools.find((t: any) => t.name === "search");
     expect(searchTool.annotations?.readOnlyHint).toBe(true);
     expect(definitions(env)).toHaveProperty("start_gather");
     expect(definitions(env)).not.toHaveProperty("stop_gather");
     const resources = await rpc("resources/list", {});
     expect(
-      resources.body.result.resources.some((r: any) =>
-        r.uri.includes("ietf-reviewing/SKILL.md"),
-      ),
+      resources.body.result.resources.some((r: any) => r.uri.includes("ietf-reviewing/SKILL.md")),
     ).toBe(true);
     const largeSkill = await rpc("tools/call", {
       name: "read_skill",
@@ -380,10 +352,7 @@ describe("public MCP", () => {
       CF_ACCESS_AUD: "expected-aud",
       OPERATOR_EMAIL: "owner@example.com",
     };
-    const makeCtx = (
-      aud: string,
-      identity: Record<string, unknown> | undefined,
-    ) =>
+    const makeCtx = (aud: string, identity: Record<string, unknown> | undefined) =>
       ({
         access: { aud, getIdentity: async () => identity },
       }) as unknown as ExecutionContext;
@@ -397,31 +366,22 @@ describe("public MCP", () => {
         accessEnv,
         ctx,
       );
-    expect(
-      (await postStop(makeCtx("expected-aud", { email: "owner@example.com" })))
-        .status,
-    ).toBe(200);
-    expect(
-      (await postStop(makeCtx("expected-aud", { service_token_status: true })))
-        .status,
-    ).toBe(200);
-    expect(
-      (await postStop(makeCtx("expected-aud", { email: "other@example.com" })))
-        .status,
-    ).toBe(401);
-    expect(
-      (await postStop(makeCtx("wrong-aud", { email: "owner@example.com" })))
-        .status,
-    ).toBe(401);
-    expect((await postStop(makeCtx("expected-aud", undefined))).status).toBe(
+    expect((await postStop(makeCtx("expected-aud", { email: "owner@example.com" }))).status).toBe(
+      200,
+    );
+    expect((await postStop(makeCtx("expected-aud", { service_token_status: true }))).status).toBe(
+      200,
+    );
+    expect((await postStop(makeCtx("expected-aud", { email: "other@example.com" }))).status).toBe(
       401,
     );
+    expect((await postStop(makeCtx("wrong-aud", { email: "owner@example.com" }))).status).toBe(401);
+    expect((await postStop(makeCtx("expected-aud", undefined))).status).toBe(401);
     expect((await postStop(undefined)).status).toBe(401);
   });
 });
 
-const alarm = (name: string) =>
-  runDurableObjectAlarm(env.CORPUS.get(env.CORPUS.idFromName(name)));
+const alarm = (name: string) => runDurableObjectAlarm(env.CORPUS.get(env.CORPUS.idFromName(name)));
 
 describe("public gathering and derived records", () => {
   it("lets anyone gather a verified IETF group, reuses a fresh one, rejects unknown groups, and enforces the daily budget", async () => {
@@ -433,25 +393,17 @@ describe("public gathering and derived records", () => {
       .get("https://mailarchive.ietf.org")
       .intercept({ path: "/api/v1/stats/msg_counts/?list=boguswg" })
       .reply(404, JSON.stringify({ error: "list not found" }));
-    await expect(
-      invoke(definitions(env), "start_gather", { name: "boguswg" }),
-    ).rejects.toThrow("Unknown IETF/IRTF group or mailing list");
+    await expect(invoke(definitions(env), "start_gather", { name: "boguswg" })).rejects.toThrow(
+      "Unknown IETF/IRTF group or mailing list",
+    );
     dt.intercept({
       path: "/api/v1/group/group/?acronym=pubwg&limit=100",
-    }).reply(
-      200,
-      JSON.stringify({ objects: [{ acronym: "pubwg", name: "Public WG" }] }),
-    );
+    }).reply(200, JSON.stringify({ objects: [{ acronym: "pubwg", name: "Public WG" }] }));
     const store = fetchMock.get("https://seed-store.mnot.net");
-    const seedBytes = await gzip(
-      tar([["files/drafts/draft-ietf-pubwg-00.txt", "Draft text"]]),
-    );
+    const seedBytes = await gzip(tar([["files/drafts/draft-ietf-pubwg-00.txt", "Draft text"]]));
     store
       .intercept({ path: "/v11/index.json" })
-      .reply(
-        200,
-        JSON.stringify({ schema_version: 11, corpora: [{ name: "pubwg" }] }),
-      );
+      .reply(200, JSON.stringify({ schema_version: 11, corpora: [{ name: "pubwg" }] }));
     store.intercept({ path: "/v11/pubwg/manifest.json" }).reply(
       200,
       JSON.stringify({
@@ -460,33 +412,26 @@ describe("public gathering and derived records", () => {
         bundle_sha256: await sha256(seedBytes),
       }),
     );
-    store
-      .intercept({ path: "/v11/pubwg/pubwg-1.tar.gz" })
-      .reply(200, seedBytes);
+    store.intercept({ path: "/v11/pubwg/pubwg-1.tar.gz" }).reply(200, seedBytes);
     const limited = { ...env, DAILY_GATHERS: "1" };
     const job = (await invoke(definitions(limited), "start_gather", {
       name: "pubwg",
     })) as { state: string };
     expect(job.state).toBe("running");
     for (let i = 0; i < 3; i++) await alarm("pubwg");
-    expect(
-      await invoke(definitions(limited), "start_gather", { name: "pubwg" }),
-    ).toMatchObject({ reused: true });
+    expect(await invoke(definitions(limited), "start_gather", { name: "pubwg" })).toMatchObject({
+      reused: true,
+    });
     dt.intercept({
       path: "/api/v1/group/group/?acronym=otherwg&limit=100",
-    }).reply(
-      200,
-      JSON.stringify({ objects: [{ acronym: "otherwg", name: "Other WG" }] }),
+    }).reply(200, JSON.stringify({ objects: [{ acronym: "otherwg", name: "Other WG" }] }));
+    await expect(invoke(definitions(limited), "start_gather", { name: "otherwg" })).rejects.toThrow(
+      "budget",
     );
-    await expect(
-      invoke(definitions(limited), "start_gather", { name: "otherwg" }),
-    ).rejects.toThrow("budget");
-    await expect(
-      invoke(definitions(env), "start_gather", { name: "rfcs" }),
-    ).rejects.toThrow("operator");
-    expect(
-      (await corpusClient(env, "_registry").list()).map((c) => c.name),
-    ).toContain("pubwg");
+    await expect(invoke(definitions(env), "start_gather", { name: "rfcs" })).rejects.toThrow(
+      "operator",
+    );
+    expect((await corpusClient(env, "_registry").list()).map((c) => c.name)).toContain("pubwg");
   });
   it("searches with linear-time regex and reports what was scanned", async () => {
     await gather();
@@ -496,9 +441,7 @@ describe("public gathering and derived records", () => {
       regex: true,
     })) as any;
     expect(result).toMatchObject({ scanned: 1, total: 1, nextOffset: null });
-    expect(result.items[0].hits).toEqual([
-      { line: 4, text: "Do not cache secrets." },
-    ]);
+    expect(result.items[0].hits).toEqual([{ line: 4, text: "Do not cache secrets." }]);
     await expect(
       invoke(definitions(env), "grep_corpus", {
         corpus: "test-rfc",
@@ -551,9 +494,7 @@ describe("public gathering and derived records", () => {
           "9112": { informative: ["9111"] },
         }),
       );
-    expect(
-      await invoke(definitions(env), "get_rfc_info", { rfc: "9111" }),
-    ).toMatchObject({
+    expect(await invoke(definitions(env), "get_rfc_info", { rfc: "9111" })).toMatchObject({
       title: "HTTP Caching",
       references: { normative: [2119, 9110], informative: [] },
       citedBy: { normative: [9110], informative: [9112], count: 2 },
@@ -670,19 +611,13 @@ describe("public gathering and derived records", () => {
       id: "people/103881",
       metadata: { github: ["mnot"], linkedBy: "datatracker" },
     });
-    expect(
-      (await c.count({ person: "people/103881", kind: "issues" })).count,
-    ).toBe(1);
+    expect((await c.count({ person: "people/103881", kind: "issues" })).count).toBe(1);
     expect((await c.count({ kind: "identity-links" })).count).toBe(0);
   });
 });
 
 describe("seed snapshots", () => {
-  async function seedStore(
-    name: string,
-    bundle: Uint8Array<ArrayBuffer>,
-    checksum?: string,
-  ) {
+  async function seedStore(name: string, bundle: Uint8Array<ArrayBuffer>, checksum?: string) {
     const store = fetchMock.get("https://seed-store.mnot.net");
     store
       .intercept({ path: "/v11/index.json" })
@@ -695,9 +630,7 @@ describe("seed snapshots", () => {
         bundle_sha256: checksum ?? (await sha256(bundle)),
       }),
     );
-    store
-      .intercept({ path: `/v11/${name}/${name}-20261122T234039Z.tar.gz` })
-      .reply(200, bundle);
+    store.intercept({ path: `/v11/${name}/${name}-20261122T234039Z.tar.gz` }).reply(200, bundle);
   }
   const bundle = () =>
     gzip(
@@ -709,37 +642,27 @@ describe("seed snapshots", () => {
           "# Hello\n\n### [1] 2026-01-01 10:00 — Ann Author\n\nhi\n\n### [2] 2026-01-02 10:00 — Bob Builder\n\nhello\n",
         ],
         ["files/drafts/draft-ietf-x-00.txt", "Draft text"],
-        [
-          "topics.json",
-          JSON.stringify({ clusters: [{ label: "hello", size: 1 }] }),
-        ],
+        ["topics.json", JSON.stringify({ clusters: [{ label: "hello", size: 1 }] })],
       ]),
     );
   it("verifies a single seed download across checkpoints, stages mail delta before publication, and keeps published versions immutable", async () => {
     const many = Array.from(
       { length: 1502 },
-      (_, i) =>
-        `### [${i + 1}] 2026-01-01 10:00 — Ann Author\n\nmsg ${i + 1}\n`,
+      (_, i) => `### [${i + 1}] 2026-01-01 10:00 — Ann Author\n\nmsg ${i + 1}\n`,
     ).join("\n");
     const bigBundle = await gzip(
       tar([
         ["documents.json", "{}"],
         ["files/threads/2026-01-01-hello.md", `# Hello\n\n${many}`],
         ["files/drafts/draft-ietf-x-00.txt", "Draft text"],
-        [
-          "topics.json",
-          JSON.stringify({ clusters: [{ label: "hello", size: 1 }] }),
-        ],
+        ["topics.json", JSON.stringify({ clusters: [{ label: "hello", size: 1 }] })],
       ]),
     );
     await seedStore("seedwg", bigBundle);
     fetchMock
       .get("https://datatracker.ietf.org")
       .intercept({ path: "/api/v1/group/group/?acronym=seedwg&limit=100" })
-      .reply(
-        200,
-        JSON.stringify({ objects: [{ list_email: "seedwg@ietf.org" }] }),
-      );
+      .reply(200, JSON.stringify({ objects: [{ list_email: "seedwg@ietf.org" }] }));
     vi.spyOn(SharedFetch.prototype, "mail")
       .mockResolvedValueOnce({
         epoch: "42",
@@ -813,24 +736,22 @@ describe("seed snapshots", () => {
       }),
     );
     let step = 0;
-    store
-      .intercept({ path: "/v11/cancelseed/cancelseed-20261122T234039Z.tar.gz" })
-      .reply(
-        200,
-        new ReadableStream<Uint8Array>({
-          async pull(controller) {
-            if (step === 0) {
-              step = 1;
-              controller.enqueue(bytes.subarray(0, 16));
-              return;
-            }
-            // Cancel the job while seedPass is mid-read, then deliver the rest of the archive.
-            await corpusClient(env, "cancelseed").stop();
-            controller.enqueue(bytes.subarray(16));
-            controller.close();
-          },
-        }),
-      );
+    store.intercept({ path: "/v11/cancelseed/cancelseed-20261122T234039Z.tar.gz" }).reply(
+      200,
+      new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1;
+            controller.enqueue(bytes.subarray(0, 16));
+            return;
+          }
+          // Cancel the job while seedPass is mid-read, then deliver the rest of the archive.
+          await corpusClient(env, "cancelseed").stop();
+          controller.enqueue(bytes.subarray(16));
+          controller.close();
+        },
+      }),
+    );
     const c = corpusClient(env, "cancelseed");
     await c.start({ name: "cancelseed" });
     const stub = env.CORPUS.get(env.CORPUS.idFromName("cancelseed"));
@@ -855,9 +776,7 @@ describe("seed snapshots", () => {
         "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
       );
       state.storage.transactionSync(() => {
-        state.storage.sql.exec(
-          "INSERT INTO publication VALUES ('v1','2026-01-01')",
-        );
+        state.storage.sql.exec("INSERT INTO publication VALUES ('v1','2026-01-01')");
         for (let i = 0; i < 100_002; i++) {
           state.storage.sql.exec(
             "INSERT INTO documents VALUES ('v1',?,'drafts','t','x','u','2026-01-01','','','','','[]','{}','h')",
@@ -883,20 +802,12 @@ describe("seed snapshots", () => {
     const dt = fetchMock.get("https://datatracker.ietf.org");
     dt.intercept({
       path: "/api/v1/group/group/?acronym=racewg&limit=100",
-    }).reply(
-      200,
-      JSON.stringify({ objects: [{ acronym: "racewg", name: "Race WG" }] }),
-    );
+    }).reply(200, JSON.stringify({ objects: [{ acronym: "racewg", name: "Race WG" }] }));
     const store = fetchMock.get("https://seed-store.mnot.net");
-    const bytes = await gzip(
-      tar([["files/drafts/draft-ietf-racewg-00.txt", "Draft text"]]),
-    );
+    const bytes = await gzip(tar([["files/drafts/draft-ietf-racewg-00.txt", "Draft text"]]));
     store
       .intercept({ path: "/v11/index.json" })
-      .reply(
-        200,
-        JSON.stringify({ schema_version: 11, corpora: [{ name: "racewg" }] }),
-      );
+      .reply(200, JSON.stringify({ schema_version: 11, corpora: [{ name: "racewg" }] }));
     store.intercept({ path: "/v11/racewg/manifest.json" }).reply(
       200,
       JSON.stringify({
@@ -911,10 +822,7 @@ describe("seed snapshots", () => {
       invoke(definitions(limited), "start_gather", { name: "racewg" }),
     ])) as any[];
     expect(a.id).toBe(b.id);
-    expect([Boolean(a.joined), Boolean(b.joined)].sort()).toEqual([
-      false,
-      true,
-    ]);
+    expect([Boolean(a.joined), Boolean(b.joined)].sort()).toEqual([false, true]);
     await corpusClient(env, "racewg").stop();
   });
   it("rejects a bundle whose checksum does not match the manifest", async () => {
@@ -944,8 +852,7 @@ describe("meeting_agenda", () => {
         duration: "2:00:00",
         location: "Place du Canada",
         is_bof: false,
-        agenda:
-          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-httpbis-00",
+        agenda: "https://datatracker.ietf.org/meeting/124/materials/agenda-124-httpbis-00",
         presentations: [{ title: "Should be dropped" }],
       },
       {
@@ -957,8 +864,7 @@ describe("meeting_agenda", () => {
         duration: "2:00:00",
         location: "Grand Salon",
         is_bof: false,
-        agenda:
-          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-tls-00",
+        agenda: "https://datatracker.ietf.org/meeting/124/materials/agenda-124-tls-00",
       },
       {
         objtype: "session",
@@ -969,8 +875,7 @@ describe("meeting_agenda", () => {
         duration: "1:00:00",
         location: "Notre Dame",
         is_bof: false,
-        agenda:
-          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
+        agenda: "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
       },
       {
         objtype: "session",
@@ -1020,8 +925,7 @@ describe("meeting_agenda", () => {
         duration: "1:30:00",
         location: "Place du Canada",
         is_bof: true,
-        agenda:
-          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-plants-00",
+        agenda: "https://datatracker.ietf.org/meeting/124/materials/agenda-124-plants-00",
       },
       {
         // 19:30 America/New_York on 2025-11-03 (00:30 UTC on 2025-11-04)
@@ -1052,10 +956,7 @@ describe("meeting_agenda", () => {
     timeZone = "America/New_York",
   ) {
     const dt = fetchMock.get("https://datatracker.ietf.org");
-    dt.intercept({ path: `/meeting/${meeting}/agenda.json` }).reply(
-      200,
-      JSON.stringify(payload),
-    );
+    dt.intercept({ path: `/meeting/${meeting}/agenda.json` }).reply(200, JSON.stringify(payload));
     dt.intercept({
       path: `/api/v1/meeting/meeting/?limit=100&number=${meeting}`,
     }).reply(
@@ -1075,10 +976,7 @@ describe("meeting_agenda", () => {
     expect(byGroup.meeting).toBe("124");
     expect(byGroup.timeZone).toBe("America/New_York");
     expect(byGroup.notFound).toEqual(["missingwg"]);
-    expect(byGroup.sessions.map((s: any) => s.group)).toEqual([
-      "httpbis",
-      "tls",
-    ]);
+    expect(byGroup.sessions.map((s: any) => s.group)).toEqual(["httpbis", "tls"]);
     expect(Object.keys(byGroup.sessions[0]).sort()).toEqual([
       "agenda",
       "bof",
@@ -1118,12 +1016,8 @@ describe("meeting_agenda", () => {
   });
   it("validates meeting format and group count, and turns 404 into a clear UserError", async () => {
     const defs = definitions(env);
-    await expect(
-      invoke(defs, "meeting_agenda", { meeting: "../x" }),
-    ).rejects.toThrow();
-    await expect(
-      invoke(defs, "meeting_agenda", { meeting: "127a" }),
-    ).rejects.toThrow();
+    await expect(invoke(defs, "meeting_agenda", { meeting: "../x" })).rejects.toThrow();
+    await expect(invoke(defs, "meeting_agenda", { meeting: "127a" })).rejects.toThrow();
     await expect(
       invoke(defs, "meeting_agenda", {
         meeting: "124",
@@ -1134,16 +1028,14 @@ describe("meeting_agenda", () => {
       .get("https://datatracker.ietf.org")
       .intercept({ path: "/meeting/9999/agenda.json" })
       .reply(404, "Not Found");
-    await expect(
-      invoke(defs, "meeting_agenda", { meeting: "9999" }),
-    ).rejects.toThrow(UserError);
+    await expect(invoke(defs, "meeting_agenda", { meeting: "9999" })).rejects.toThrow(UserError);
     fetchMock
       .get("https://datatracker.ietf.org")
       .intercept({ path: "/meeting/9998/agenda.json" })
       .reply(404, "Not Found");
-    await expect(
-      invoke(defs, "meeting_agenda", { meeting: "9998" }),
-    ).rejects.toThrow(/no published agenda for IETF 9998/i);
+    await expect(invoke(defs, "meeting_agenda", { meeting: "9998" })).rejects.toThrow(
+      /no published agenda for IETF 9998/i,
+    );
   });
   it("caps output at 100 sessions with truncated metadata and reuses one upstream fetch across calls", async () => {
     const synthetic = {
@@ -1196,8 +1088,7 @@ describe("meeting_agenda", () => {
         duration: "1:00:00",
         room: "Notre Dame",
         bof: false,
-        agenda:
-          "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
+        agenda: "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
       },
     ]);
   });
@@ -1223,15 +1114,9 @@ function mockVectorize() {
     Object.entries(filter).every(([k, cond]) => {
       const v = meta[k];
       const ops = cond as Record<string, unknown>;
-      if (
-        "$eq" in ops &&
-        String(v).slice(0, 64) !== String(ops.$eq).slice(0, 64)
-      )
-        return false;
-      if ("$gte" in ops && !(typeof v === "number" && v >= Number(ops.$gte)))
-        return false;
-      if ("$lte" in ops && !(typeof v === "number" && v <= Number(ops.$lte)))
-        return false;
+      if ("$eq" in ops && String(v).slice(0, 64) !== String(ops.$eq).slice(0, 64)) return false;
+      if ("$gte" in ops && !(typeof v === "number" && v >= Number(ops.$gte))) return false;
+      if ("$lte" in ops && !(typeof v === "number" && v <= Number(ops.$lte))) return false;
       return true;
     });
   const index = {
@@ -1241,10 +1126,7 @@ function mockVectorize() {
         store.set(v.id, {
           namespace: v.namespace ?? "",
           values: Array.from(v.values as number[]),
-          metadata: (v.metadata ?? {}) as Record<
-            string,
-            string | number | boolean
-          >,
+          metadata: (v.metadata ?? {}) as Record<string, string | number | boolean>,
         });
       }
       return { count: vectors.length, ids: vectors.map((v) => v.id) };
@@ -1258,8 +1140,7 @@ function mockVectorize() {
       if (failQuery) throw new Error("Vectorize query failed");
       queryCalls.push(options ?? {});
       const topK = options?.topK ?? 5;
-      if (options?.returnMetadata && topK > 50)
-        throw new Error(`topK ${topK} exceeds 50`);
+      if (options?.returnMetadata && topK > 50) throw new Error(`topK ${topK} exceeds 50`);
       const matches = [...store.entries()]
         .filter(
           ([, e]) =>
@@ -1307,11 +1188,7 @@ async function seedPublished(
     "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
   );
   state.storage.sql.exec("DELETE FROM publication");
-  state.storage.sql.exec(
-    "INSERT INTO publication VALUES (?,?)",
-    version,
-    new Date().toISOString(),
-  );
+  state.storage.sql.exec("INSERT INTO publication VALUES (?,?)", version, new Date().toISOString());
   state.storage.sql.exec("DELETE FROM documents");
   state.storage.sql.exec("DELETE FROM search");
   for (const d of docs) {
@@ -1333,13 +1210,7 @@ async function seedPublished(
       "{}",
       h,
     );
-    state.storage.sql.exec(
-      "INSERT INTO search VALUES (?,?,?,?)",
-      version,
-      d.id,
-      d.id,
-      d.text,
-    );
+    state.storage.sql.exec("INSERT INTO search VALUES (?,?,?,?)", version, d.id, d.id, d.text);
   }
   await state.storage.put("job", {
     id: version,
@@ -1420,9 +1291,7 @@ describe("semantic search", () => {
         rowsDuringFail,
         v2Ids: [...vec.store.keys()],
         rows: state.storage.sql
-          .exec<{ id: string; chunks: number }>(
-            "SELECT id, chunks FROM vectors",
-          )
+          .exec<{ id: string; chunks: number }>("SELECT id, chunks FROM vectors")
           .toArray(),
       };
     });
@@ -1472,10 +1341,7 @@ describe("semantic search", () => {
     const spiedCorpus = {
       idFromName: (n: string) => env.CORPUS.idFromName(n),
       get: (id: DurableObjectId) => {
-        const real = env.CORPUS.get(id) as unknown as Record<
-          string,
-          (...a: unknown[]) => unknown
-        >;
+        const real = env.CORPUS.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
         return new Proxy(
           {},
           {
@@ -1659,10 +1525,7 @@ describe("semantic search", () => {
       reason: "partially_indexed",
       indexing: { indexed: 1, eligible: 2 },
     });
-    expect(topic.items.map((x: any) => x.id)).toEqual([
-      "threads/early",
-      "rfcs/rfc9111",
-    ]);
+    expect(topic.items.map((x: any) => x.id)).toEqual(["threads/early", "rfcs/rfc9111"]);
 
     // Fallbacks vs DO error propagation.
     failAi = true;
@@ -1684,14 +1547,10 @@ describe("semantic search", () => {
     vec.fail({ query: false });
 
     expect(
-      await invoke(
-        definitions({ ...env, EMBEDDINGS: "off" }),
-        "search_corpus",
-        {
-          corpus: "rfcs",
-          query: "cache",
-        },
-      ),
+      await invoke(definitions({ ...env, EMBEDDINGS: "off" }), "search_corpus", {
+        corpus: "rfcs",
+        query: "cache",
+      }),
     ).toMatchObject({ mode: "lexical_fallback", reason: "disabled" });
 
     await expect(
@@ -1739,9 +1598,7 @@ describe("RFC Editor queue and recent drafts", () => {
               assignmentsByRoles: [
                 {
                   role: "blocked",
-                  blockingReasons: [
-                    { reason: { name: "Waiting for Action Holder" } },
-                  ],
+                  blockingReasons: [{ reason: { name: "Waiting for Action Holder" } }],
                 },
               ],
             },
@@ -1770,9 +1627,7 @@ describe("RFC Editor queue and recent drafts", () => {
 
   it("queries live recent_drafts and gathers a recentDays corpus", async () => {
     const today = new Date().toISOString().slice(0, 10);
-    const cutoff = new Date(Date.now() - 7 * 86400_000)
-      .toISOString()
-      .slice(0, 10);
+    const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
     const payload = JSON.stringify({
       objects: [
         {
@@ -1818,9 +1673,7 @@ describe("RFC Editor queue and recent drafts", () => {
     const stub = env.CORPUS.get(env.CORPUS.idFromName("recent-test"));
     for (let i = 0; i < 4; i++) await runDurableObjectAlarm(stub);
     expect((await c.status()).job).toMatchObject({ state: "done" });
-    expect((await c.search("Fresh recent")).items[0].id).toBe(
-      "drafts/draft-test-recent-00",
-    );
+    expect((await c.search("Fresh recent")).items[0].id).toBe("drafts/draft-test-recent-00");
   });
 });
 
@@ -1829,12 +1682,7 @@ describe("audit hardening", () => {
     const stub = env.UPSTREAM.get(env.UPSTREAM.idFromName("redirect-test"));
     const seenHeaders: Record<string, string | undefined>[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.href
-            : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const h = new Headers(init?.headers);
       seenHeaders.push({ url, auth: h.get("authorization") ?? undefined });
       if (url === "https://api.github.com/repos/o/r/issues")
@@ -1854,11 +1702,7 @@ describe("audit hardening", () => {
     });
     const out = await runInDurableObject(stub, async (_inst, state) => {
       const sf = new SharedFetch(state, { ...env, GITHUB_TOKEN: "secret-tok" });
-      const ok = await sf.get(
-        "https://api.github.com/repos/o/r/issues",
-        "text/plain",
-        60,
-      );
+      const ok = await sf.get("https://api.github.com/repos/o/r/issues", "text/plain", 60);
       let capError = "";
       try {
         await sf.get("https://www.ietf.org/huge.txt", "text/plain", 60);
@@ -1875,15 +1719,9 @@ describe("audit hardening", () => {
 
   it("fixes discover multi-word queries, unindexed kinds, unpublished search, draft prefix matching, seeded topics/people, public since, and rfc.fyi outages", async () => {
     const defs = definitions(env);
-    expect(discover(defs, "meeting agenda").map((d) => d.name)).toContain(
-      "meeting_agenda",
-    );
-    expect(discover(defs, "rfc queue").map((d) => d.name)).toContain(
-      "rfc_editor_queue",
-    );
-    expect(discover(defs, "draft authors").map((d) => d.name)).toContain(
-      "draft_authors",
-    );
+    expect(discover(defs, "meeting agenda").map((d) => d.name)).toContain("meeting_agenda");
+    expect(discover(defs, "rfc queue").map((d) => d.name)).toContain("rfc_editor_queue");
+    expect(discover(defs, "draft authors").map((d) => d.name)).toContain("draft_authors");
 
     // Public start_gather schema rejects unknown keys like since so anonymous callers cannot pin a window.
     expect(() =>
@@ -1894,9 +1732,9 @@ describe("audit hardening", () => {
     ).toThrow();
 
     // Unpublished corpus throws on lexical search instead of returning silent [].
-    await expect(
-      invoke(defs, "search_groups", { query: "http" }),
-    ).rejects.toThrow(/No published snapshot/);
+    await expect(invoke(defs, "search_groups", { query: "http" })).rejects.toThrow(
+      /No published snapshot/,
+    );
 
     // Batch indexing, unindexed kind fallback, draft prefix isolation, seeded topics & people note.
     const vec = mockVectorize();
@@ -2040,9 +1878,7 @@ describe("audit hardening", () => {
     const remainingTasks = await runInDurableObject(
       env.CORPUS.get(env.CORPUS.idFromName("tasks-cleanup-test")),
       async (_inst, state) =>
-        state.storage.sql
-          .exec<{ n: number }>("SELECT count(*) n FROM tasks")
-          .one().n,
+        state.storage.sql.exec<{ n: number }>("SELECT count(*) n FROM tasks").one().n,
     );
     expect(remainingTasks).toBe(0);
   });
@@ -2050,9 +1886,7 @@ describe("audit hardening", () => {
   it("sets cache, content-type, security, and conditional/HEAD/OPTIONS headers across routes", async () => {
     const landing = await worker.fetch(new Request("https://test/"), env);
     expect(landing.status).toBe(200);
-    expect(landing.headers.get("content-type")).toBe(
-      "text/html; charset=utf-8",
-    );
+    expect(landing.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(landing.headers.get("vary")).toBe("Accept");
     expect(landing.headers.get("cache-control")).toContain("public");
     expect(landing.headers.get("cdn-cache-control")).toContain("max-age=3600");
@@ -2081,9 +1915,7 @@ describe("audit hardening", () => {
       env,
     );
     expect(mdLanding.status).toBe(200);
-    expect(mdLanding.headers.get("content-type")).toBe(
-      "text/markdown; charset=utf-8",
-    );
+    expect(mdLanding.headers.get("content-type")).toBe("text/markdown; charset=utf-8");
     expect(mdLanding.headers.get("vary")).toBe("Accept");
     expect(mdLanding.headers.get("etag")).not.toBe(etag);
     expect(mdLanding.headers.get("content-security-policy")).toBe(
@@ -2099,9 +1931,7 @@ describe("audit hardening", () => {
       }),
       env,
     );
-    expect(mdExcluded.headers.get("content-type")).toBe(
-      "text/html; charset=utf-8",
-    );
+    expect(mdExcluded.headers.get("content-type")).toBe("text/html; charset=utf-8");
 
     const og = await worker.fetch(new Request("https://test/og.png"), env);
     expect(og.status).toBe(200);
@@ -2117,10 +1947,7 @@ describe("audit hardening", () => {
     expect(css.headers.get("etag")).toMatch(/^"[0-9a-f]{8}-\d+"$/);
     expect(await css.text()).toContain("JetBrains Mono");
 
-    const headLanding = await worker.fetch(
-      new Request("https://test/", { method: "HEAD" }),
-      env,
-    );
+    const headLanding = await worker.fetch(new Request("https://test/", { method: "HEAD" }), env);
     expect(headLanding.status).toBe(200);
     expect(headLanding.headers.get("etag")).toBe(etag);
     expect(headLanding.headers.get("last-modified")).toBe(lastMod);
@@ -2153,17 +1980,11 @@ describe("audit hardening", () => {
     );
     expect(condIms.status).toBe(304);
 
-    const optLanding = await worker.fetch(
-      new Request("https://test/", { method: "OPTIONS" }),
-      env,
-    );
+    const optLanding = await worker.fetch(new Request("https://test/", { method: "OPTIONS" }), env);
     expect(optLanding.status).toBe(204);
     expect(optLanding.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
 
-    const postLanding = await worker.fetch(
-      new Request("https://test/", { method: "POST" }),
-      env,
-    );
+    const postLanding = await worker.fetch(new Request("https://test/", { method: "POST" }), env);
     expect(postLanding.status).toBe(405);
     expect(postLanding.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
 
@@ -2199,15 +2020,10 @@ describe("audit hardening", () => {
     expect(getMcp.headers.get("content-type")).toBe("application/json");
     expect(getMcp.headers.get("access-control-allow-origin")).toBe("*");
 
-    const optMcp = await worker.fetch(
-      new Request("https://test/mcp", { method: "OPTIONS" }),
-      env,
-    );
+    const optMcp = await worker.fetch(new Request("https://test/mcp", { method: "OPTIONS" }), env);
     expect(optMcp.status).toBe(204);
     expect(optMcp.headers.get("allow")).toBe("POST, OPTIONS");
-    expect(optMcp.headers.get("access-control-allow-methods")).toBe(
-      "POST, OPTIONS",
-    );
+    expect(optMcp.headers.get("access-control-allow-methods")).toBe("POST, OPTIONS");
 
     // Authenticated /admin/* sets Cache-Control: no-store and Allow: POST, OPTIONS on OPTIONS/405.
     const adminCtx = {
@@ -2216,11 +2032,7 @@ describe("audit hardening", () => {
         getIdentity: async () => ({ email: "op@example.com" }),
       },
     } as unknown as ExecutionContext;
-    const getAdmin = await worker.fetch(
-      new Request("https://test/admin/stop"),
-      env,
-      adminCtx,
-    );
+    const getAdmin = await worker.fetch(new Request("https://test/admin/stop"), env, adminCtx);
     expect(getAdmin.status).toBe(405);
     expect(getAdmin.headers.get("allow")).toBe("POST, OPTIONS");
     expect(getAdmin.headers.get("cache-control")).toBe("no-store");
@@ -2245,19 +2057,11 @@ describe("audit hardening", () => {
     );
     expect(landing.headers.get("x-frame-options")).toBe("DENY");
     expect(landing.headers.get("referrer-policy")).toBe("no-referrer");
-    const httpRedir = await worker.fetch(
-      new Request("http://ietf-mcp.thibmeu.com/health"),
-      env,
-    );
+    const httpRedir = await worker.fetch(new Request("http://ietf-mcp.thibmeu.com/health"), env);
     expect(httpRedir.status).toBe(301);
-    expect(httpRedir.headers.get("location")).toBe(
-      "https://ietf-mcp.thibmeu.com/health",
-    );
+    expect(httpRedir.headers.get("location")).toBe("https://ietf-mcp.thibmeu.com/health");
     expect(httpRedir.headers.get("cache-control")).toBe("no-store");
-    const localHttp = await worker.fetch(
-      new Request("http://localhost:8787/health"),
-      env,
-    );
+    const localHttp = await worker.fetch(new Request("http://localhost:8787/health"), env);
     expect(localHttp.status).toBe(200);
   });
 
@@ -2299,9 +2103,8 @@ describe("audit hardening", () => {
     expect((await c.status()).job).toMatchObject({ state: "done" });
     expect((await c.count({ kind: "threads" })).count).toBe(1);
     expect(
-      (await corpusClient(env, "_registry").list()).find(
-        (x) => x.name === "ai-in-standards",
-      )?.config,
+      (await corpusClient(env, "_registry").list()).find((x) => x.name === "ai-in-standards")
+        ?.config,
     ).toEqual({ name: "ai-in-standards", lists: ["ai-in-standards"] });
   });
 
@@ -2460,12 +2263,8 @@ describe("audit hardening", () => {
     ]);
 
     // Multi-concept discover falls back to token-count ranking when no single tool matches every token.
-    const multiDiscover = discover(defs, "topic summary person").map(
-      (d) => d.name,
-    );
-    expect(multiDiscover).toEqual(
-      expect.arrayContaining(["list_topics", "find_person"]),
-    );
+    const multiDiscover = discover(defs, "topic summary person").map((d) => d.name);
+    expect(multiDiscover).toEqual(expect.arrayContaining(["list_topics", "find_person"]));
 
     // Seed a corpus with sessions, minutes, issues/labels, drafts, and RFCs.
     const wgStub = env.CORPUS.get(env.CORPUS.idFromName("fix-wg"));
@@ -2552,12 +2351,13 @@ describe("audit hardening", () => {
     ]);
 
     // read_minutes resolves meeting code ("124" / "ietf124") and get_issue resolves "#16".
-    expect(
-      await invoke(defs, "read_minutes", { corpus: "fix-wg", id: "ietf124" }),
-    ).toMatchObject({ id: "meetings/124/minutes-124-fix-wg" });
-    expect(
-      await invoke(defs, "get_issue", { corpus: "fix-wg", id: "#16" }),
-    ).toMatchObject({ id: "issues/org-repo/16", text: "Issue body 16" });
+    expect(await invoke(defs, "read_minutes", { corpus: "fix-wg", id: "ietf124" })).toMatchObject({
+      id: "meetings/124/minutes-124-fix-wg",
+    });
+    expect(await invoke(defs, "get_issue", { corpus: "fix-wg", id: "#16" })).toMatchObject({
+      id: "issues/org-repo/16",
+      text: "Issue body 16",
+    });
 
     // grep_corpus escapes SQL LIKE metacharacters and handles non-ASCII literals.
     expect(
@@ -2582,10 +2382,7 @@ describe("audit hardening", () => {
     const spiedCorpus = {
       idFromName: (n: string) => env.CORPUS.idFromName(n),
       get: (id: DurableObjectId) => {
-        const real = env.CORPUS.get(id) as unknown as Record<
-          string,
-          (...a: unknown[]) => unknown
-        >;
+        const real = env.CORPUS.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
         return new Proxy(
           {},
           {
@@ -2599,14 +2396,10 @@ describe("audit hardening", () => {
         );
       },
     } as unknown as DurableObjectNamespace;
-    const batch = (await invoke(
-      definitions({ ...env, CORPUS: spiedCorpus }),
-      "get_chunks_batch",
-      {
-        corpus: "fix-wg",
-        ids: ["issues/org-repo/16", "issues/org-repo/17", "missing/id"],
-      },
-    )) as any[];
+    const batch = (await invoke(definitions({ ...env, CORPUS: spiedCorpus }), "get_chunks_batch", {
+      corpus: "fix-wg",
+      ids: ["issues/org-repo/16", "issues/org-repo/17", "missing/id"],
+    })) as any[];
     expect(rpcLog).toEqual(["getBatch"]);
     expect(batch.map((x) => x.id)).toEqual([
       "issues/org-repo/16",
@@ -2757,30 +2550,20 @@ describe("audit hardening", () => {
     expect(init.body.result.instructions).toContain(
       "https://github.com/martinthomson/i-d-template",
     );
-    expect(init.body.result.instructions).toContain(
-      "https://www.ietf.org/participate/",
-    );
-    expect(init.body.result.instructions).toContain(
-      "https://www.ietf.org/process/new-work/",
-    );
+    expect(init.body.result.instructions).toContain("https://www.ietf.org/participate/");
+    expect(init.body.result.instructions).toContain("https://www.ietf.org/process/new-work/");
     expect(init.body.result.instructions).toContain("experienced IETF");
     expect(init.body.result.instructions).toContain("-00");
-    expect(init.body.result.instructions).toContain(
-      "https://github.com/mnot/ietf-comments",
-    );
+    expect(init.body.result.instructions).toContain("https://github.com/mnot/ietf-comments");
     const prompts = await rpc("prompts/list", {});
-    expect(prompts.body.result.prompts.map((p: any) => p.name)).toContain(
-      "ietf-comments",
-    );
+    expect(prompts.body.result.prompts.map((p: any) => p.name)).toContain("ietf-comments");
 
     const defs = definitions(env);
     const dt = fetchMock.get("https://datatracker.ietf.org");
     const ma = fetchMock.get("https://mailarchive.ietf.org");
 
     // 2. meeting_agenda auto-resolves current/upcoming IETF meeting and returns official agendaUrl.
-    const cutoff = new Date(Date.now() - 7 * 86400_000)
-      .toISOString()
-      .slice(0, 10);
+    const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
     dt.intercept({
       path: `/api/v1/meeting/meeting/?date__gte=${cutoff}&limit=10&type=ietf`,
     }).reply(
@@ -2807,8 +2590,7 @@ describe("audit hardening", () => {
           start: "2027-03-08T01:30:00Z",
           duration: "2:00:00",
           location: "Hall A",
-          agenda:
-            "https://datatracker.ietf.org/meeting/128/materials/agenda-128-httpbis",
+          agenda: "https://datatracker.ietf.org/meeting/128/materials/agenda-128-httpbis",
         },
       ]),
     );
@@ -2818,8 +2600,7 @@ describe("audit hardening", () => {
     expect(autoAgenda).toMatchObject({
       meeting: "128",
       timeZone: "Asia/Kuala_Lumpur",
-      agendaUrl:
-        "https://datatracker.ietf.org/meeting/128/agenda/?show=httpbis",
+      agendaUrl: "https://datatracker.ietf.org/meeting/128/agenda/?show=httpbis",
       upcomingMeetingsUrl: "https://datatracker.ietf.org/meeting/upcoming",
     });
 
@@ -2871,10 +2652,7 @@ describe("audit hardening", () => {
     fetchMock
       .get("https://www.ietf.org")
       .intercept({ path: "/archive/id/draft-example-review-02.txt" })
-      .reply(
-        200,
-        "1. Introduction\nClients MUST validate the token signature before reuse.\n",
-      );
+      .reply(200, "1. Introduction\nClients MUST validate the token signature before reuse.\n");
     const review = (await invoke(defs, "format_ietf_comments", {
       draft: "draft-example-review-02",
       reviewer: "SECDIR",
@@ -2895,15 +2673,9 @@ describe("audit hardening", () => {
       nits: [{ title: "Typo", body: "s/recieve/receive/" }],
       verifyQuotes: true,
     })) as any;
-    expect(review.markdown).toContain(
-      "# SECDIR comments for draft-example-review-02\nCC @thibmeu",
-    );
-    expect(review.markdown).toContain(
-      "## Discuss\n\n### Replay protection missing",
-    );
-    expect(review.markdown).toContain(
-      "## Comments\n\n### Unmatched quote check",
-    );
+    expect(review.markdown).toContain("# SECDIR comments for draft-example-review-02\nCC @thibmeu");
+    expect(review.markdown).toContain("## Discuss\n\n### Replay protection missing");
+    expect(review.markdown).toContain("## Comments\n\n### Unmatched quote check");
     expect(review.markdown).toContain("## Nits\n\n### Typo");
     expect(review.counts).toEqual({
       discuss: 1,
@@ -2927,10 +2699,7 @@ describe("audit hardening", () => {
     // Unauthenticated callers are rejected with 401.
     const unauth = await worker.fetch(new Request("https://test/admin"), env);
     expect(unauth.status).toBe(401);
-    const unauthJson = await worker.fetch(
-      new Request("https://test/admin/analytics"),
-      env,
-    );
+    const unauthJson = await worker.fetch(new Request("https://test/admin/analytics"), env);
     expect(unauthJson.status).toBe(401);
 
     const adminCtx = {
@@ -2959,15 +2728,9 @@ describe("audit hardening", () => {
     });
 
     // Without CF_API_TOKEN, /admin still renders live DO storage, docs, and quotas cleanly.
-    const htmlRes = await worker.fetch(
-      new Request("https://test/admin"),
-      env,
-      adminCtx,
-    );
+    const htmlRes = await worker.fetch(new Request("https://test/admin"), env, adminCtx);
     expect(htmlRes.status).toBe(200);
-    expect(htmlRes.headers.get("content-type")).toBe(
-      "text/html; charset=utf-8",
-    );
+    expect(htmlRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(htmlRes.headers.get("cache-control")).toBe("no-store");
     const html = await htmlRes.text();
     expect(html).toContain("IETF MCP Admin");
@@ -3109,9 +2872,7 @@ describe("audit hardening", () => {
       corpus: "digest-wg",
       kind: "threads",
     })) as any;
-    expect(
-      recent.items.map((t: any) => [t.thread, t.messages, t.participants]),
-    ).toEqual([
+    expect(recent.items.map((t: any) => [t.thread, t.messages, t.participants])).toEqual([
       ["t2", 1, 1],
       ["t1", 3, 3],
     ]);
@@ -3184,26 +2945,18 @@ describe("audit hardening", () => {
     const stub = env.UPSTREAM.get(env.UPSTREAM.idFromName("gh-fallback-test"));
     const calls: { url: string; auth?: string }[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.href
-            : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const auth = new Headers(init?.headers).get("authorization") ?? undefined;
       calls.push({ url, auth });
       if (url === "https://api.github.com/repos/org/ok/issues") {
         if (auth)
-          return new Response(
-            JSON.stringify({ message: "org forbids fine-grained PAT" }),
-            {
-              status: 403,
-              headers: {
-                "content-type": "application/json",
-                "x-ratelimit-remaining": "4999",
-              },
+          return new Response(JSON.stringify({ message: "org forbids fine-grained PAT" }), {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "x-ratelimit-remaining": "4999",
             },
-          );
+          });
         return new Response(JSON.stringify([{ number: 1 }]), {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -3211,27 +2964,21 @@ describe("audit hardening", () => {
       }
       if (url === "https://api.github.com/repos/org/rl/issues") {
         if (auth)
-          return new Response(
-            JSON.stringify({ message: "org forbids fine-grained PAT" }),
-            {
-              status: 403,
-              headers: {
-                "content-type": "application/json",
-                "x-ratelimit-remaining": "4999",
-              },
-            },
-          );
-        return new Response(
-          JSON.stringify({ message: "API rate limit exceeded" }),
-          {
+          return new Response(JSON.stringify({ message: "org forbids fine-grained PAT" }), {
             status: 403,
             headers: {
               "content-type": "application/json",
-              "x-ratelimit-remaining": "0",
-              "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
+              "x-ratelimit-remaining": "4999",
             },
+          });
+        return new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+          status: 403,
+          headers: {
+            "content-type": "application/json",
+            "x-ratelimit-remaining": "0",
+            "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
           },
-        );
+        });
       }
       if (url === "https://api.github.com/repos/ietf-wg/other/issues")
         return new Response(JSON.stringify([{ number: 2 }]), {
@@ -3242,18 +2989,10 @@ describe("audit hardening", () => {
     });
     const out = await runInDurableObject(stub, async (_inst, state) => {
       const sf = new SharedFetch(state, { ...env, GITHUB_TOKEN: "pat-tok" });
-      const ok = await sf.get(
-        "https://api.github.com/repos/org/ok/issues",
-        "application/json",
-        60,
-      );
+      const ok = await sf.get("https://api.github.com/repos/org/ok/issues", "application/json", 60);
       let rlError = "";
       try {
-        await sf.get(
-          "https://api.github.com/repos/org/rl/issues",
-          "application/json",
-          60,
-        );
+        await sf.get("https://api.github.com/repos/org/rl/issues", "application/json", 60);
       } catch (e) {
         rlError = String(e);
       }
@@ -3269,14 +3008,115 @@ describe("audit hardening", () => {
     expect(out.rlError).toContain("API rate limit exceeded");
     expect(out.rlError).toContain("[ratelimit-remaining=0]");
     expect(JSON.parse(out.other)).toEqual([{ number: 2 }]);
-    expect(
-      calls.map((c) => [c.url.split("/").slice(-2).join("/"), !!c.auth]),
-    ).toEqual([
+    expect(calls.map((c) => [c.url.split("/").slice(-2).join("/"), !!c.auth])).toEqual([
       ["ok/issues", true],
       ["ok/issues", false],
       ["rl/issues", true],
       ["rl/issues", false],
       ["other/issues", true],
     ]);
+  });
+
+  it("prioritizes official minutes over ietfminutes.org auto-minutes and reads transcripts and bluesheets", async () => {
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("minutes-wg"));
+    await runInDurableObject(stub, async (_inst, s) => {
+      await seedPublished(s, "minutes-wg", "v-min", [
+        {
+          id: "meetings/126/minutes-126-minutes-wg-00",
+          kind: "minutes",
+          text: "Official IETF 126 minutes",
+          date: "2026-07-22",
+        },
+        {
+          id: "meetings/126/auto-minutes-126-minutes-wg",
+          kind: "auto-minutes",
+          text: "Auto-generated IETF 126 minutes",
+          date: "2026-07-22",
+        },
+        {
+          id: "meetings/126/IETF126-MINUTES-WG-20260722.md",
+          kind: "transcripts",
+          text: "Speaker A: Hello from transcript",
+          date: "2026-07-22",
+        },
+        {
+          id: "meetings/126/bluesheets-126-minutes-wg-00",
+          kind: "bluesheets",
+          text: "Alice Example (Org)",
+          date: "2026-07-22",
+        },
+        {
+          id: "meetings/127/auto-minutes-127-minutes-wg",
+          kind: "auto-minutes",
+          text: "Rapid AI minutes for IETF 127",
+          date: "2026-11-18",
+        },
+      ]);
+      s.storage.sql.exec(
+        "UPDATE documents SET url='https://ietfminutes.org/minutes/ietf126/minutes-wg.txt' WHERE id='meetings/126/auto-minutes-126-minutes-wg'",
+      );
+    });
+    const defs = definitions(env);
+    // Official Datatracker minutes ALWAYS win over gathered auto-minutes.
+    const official = (await invoke(defs, "read_minutes", {
+      corpus: "minutes-wg",
+      id: "ietf126",
+    })) as any;
+    expect(official.id).toBe("meetings/126/minutes-126-minutes-wg-00");
+    expect(official.text).toContain("Official IETF 126 minutes");
+    expect(official.unofficial).toBeUndefined();
+
+    // Explicit kind="auto-minutes", "transcripts", and "bluesheets" resolve cleanly by meeting code.
+    const explicitAuto = (await invoke(defs, "read_minutes", {
+      corpus: "minutes-wg",
+      id: "126",
+      kind: "auto-minutes",
+    })) as any;
+    expect(explicitAuto.unofficial).toBe(true);
+    expect(explicitAuto.text).toContain("Auto-generated IETF 126 minutes");
+    expect(explicitAuto.htmlUrl).toContain(".html");
+
+    const transcript = (await invoke(defs, "read_minutes", {
+      corpus: "minutes-wg",
+      id: "126",
+      kind: "transcripts",
+    })) as any;
+    expect(transcript.text).toContain("Hello from transcript");
+
+    const bluesheet = (await invoke(defs, "read_minutes", {
+      corpus: "minutes-wg",
+      id: "126",
+      kind: "bluesheets",
+    })) as any;
+    expect(bluesheet.text).toContain("Alice Example");
+
+    // When no official minutes exist (IETF 127), falls back to auto-minutes with explicit unofficial warning.
+    const fallback = (await invoke(defs, "read_minutes", {
+      corpus: "minutes-wg",
+      id: "127",
+    })) as any;
+    expect(fallback.unofficial).toBe(true);
+    expect(fallback.source).toBe("ietfminutes.org");
+    expect(fallback.text).toContain("Rapid AI minutes for IETF 127");
+    expect(fallback.warning).toContain("Unofficial");
+
+    // Live fallback to ietfminutes.org when neither official nor gathered auto-minutes exist (IETF 125).
+    fetchMock
+      .get("https://ietfminutes.org")
+      .intercept({ path: "/minutes/ietf125/minutes-wg.txt" })
+      .reply(200, "# MINUTES-WG\nLive ietfminutes.org markdown", {
+        headers: { "content-type": "text/plain" },
+      });
+    const liveFallback = (await invoke(defs, "read_minutes", {
+      corpus: "minutes-wg",
+      id: "125",
+    })) as any;
+    expect(liveFallback).toMatchObject({
+      unofficial: true,
+      source: "ietfminutes.org",
+      markdownUrl: "https://ietfminutes.org/minutes/ietf125/minutes-wg.txt",
+      htmlUrl: "https://ietfminutes.org/minutes/ietf125/minutes-wg.html",
+    });
+    expect(liveFallback.text).toContain("Live ietfminutes.org markdown");
   });
 });

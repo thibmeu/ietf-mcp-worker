@@ -21,8 +21,7 @@ export function tar(entries: [string, string][]) {
     if (name.length > 100) {
       const rest = ` path=${name}\n`;
       let length = rest.length;
-      while (`${length}${rest}`.length !== length)
-        length = `${length}${rest}`.length;
+      while (`${length}${rest}`.length !== length) length = `${length}${rest}`.length;
       const record = encoder.encode(`${length}${rest}`);
       blocks.push(header("././@PaxHeader", record.length, "x"), padded(record));
     }

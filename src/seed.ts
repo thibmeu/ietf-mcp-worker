@@ -33,16 +33,14 @@ class Bytes {
     this.size -= n;
   }
   async take(n: number) {
-    while (this.size < n)
-      if (!(await this.more())) throw new Error("Truncated seed archive");
+    while (this.size < n) if (!(await this.more())) throw new Error("Truncated seed archive");
     const out = new Uint8Array(n);
     this.consume(n, out);
     return out;
   }
   async skip(n: number) {
     while (n > 0) {
-      if (!this.size && !(await this.more()))
-        throw new Error("Truncated seed archive");
+      if (!this.size && !(await this.more())) throw new Error("Truncated seed archive");
       const k = Math.min(this.size, n);
       this.consume(k);
       n -= k;
@@ -95,8 +93,7 @@ export async function* tarFiles(
       const header = await bytes.take(512);
       if (header.every((b) => b === 0)) break;
       const size = parseInt(field(header, 124, 136).trim() || "0", 8);
-      if (!Number.isSafeInteger(size) || size < 0)
-        throw new Error("Invalid seed archive entry");
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error("Invalid seed archive entry");
       const type = String.fromCharCode(header[156] || 48);
       const padding = (512 - (size % 512)) % 512;
       if (type === "x" || type === "g" || type === "L") {
@@ -109,8 +106,7 @@ export async function* tarFiles(
       }
       const prefix = field(header, 345, 500);
       const path =
-        extended.path ??
-        (longName || (prefix ? `${prefix}/` : "") + field(header, 0, 100));
+        extended.path ?? (longName || (prefix ? `${prefix}/` : "") + field(header, 0, 100));
       extended = {};
       longName = "";
       const current = index++;
@@ -130,8 +126,7 @@ export async function* tarFiles(
 export function seedWanted(path: string, size: number) {
   if (size > MAX_FILE || path.includes("..")) return false;
   if (path === "topics.json") return true;
-  if (!path.startsWith("files/") || path.startsWith("files/github/"))
-    return false;
+  if (!path.startsWith("files/") || path.startsWith("files/github/")) return false;
   return /\.(md|txt)$/.test(path);
 }
 
@@ -143,11 +138,7 @@ const meetingDate = (m: string) => {
 };
 
 /** Map one seed file to records in this worker's document model. */
-export function seedDocuments(
-  corpus: string,
-  path: string,
-  text: string,
-): Document[] {
+export function seedDocuments(corpus: string, path: string, text: string): Document[] {
   const base = { metadata: { seed: path } };
   if (path === "topics.json") {
     const data = JSON.parse(text) as {
@@ -188,8 +179,7 @@ export function seedDocuments(
       .split(/^### (?=\[\d+\] )/m)
       .slice(1)
       .flatMap((part) => {
-        const head =
-          /^\[(\d+)\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) — (.+)$/m.exec(part);
+        const head = /^\[(\d+)\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) — (.+)$/m.exec(part);
         if (!head) return [];
         return [
           {
@@ -220,9 +210,7 @@ export function seedDocuments(
     ];
   }
   if (parts[0] === "issues" || parts[0] === "pulls") {
-    const opened = /^\*\*Opened by:\*\*\s*(.+?) on (\d{4}-\d{2}-\d{2})/m.exec(
-      text,
-    );
+    const opened = /^\*\*Opened by:\*\*\s*(.+?) on (\d{4}-\d{2}-\d{2})/m.exec(text);
     return [
       {
         id: `${parts[0]}/seed/${rel.slice(parts[0].length + 1).replace(/\.md$/, "")}`,

@@ -4,8 +4,7 @@ import type { Document } from "./domain";
 export type Identity = { alias: string; count: number };
 export type Link = { alias: string; personId: string };
 
-const address = (alias: string) =>
-  /<([^<>\s]+@[^<>\s]+)>\s*$/.exec(alias)?.[1].toLowerCase();
+const address = (alias: string) => /<([^<>\s]+@[^<>\s]+)>\s*$/.exec(alias)?.[1].toLowerCase();
 const display = (alias: string) =>
   alias
     .replace(/<[^>]*>\s*$/, "")
@@ -88,9 +87,7 @@ export function consolidate(identities: Identity[], links: Link[]) {
   });
 }
 
-export function peopleDocuments(
-  people: ReturnType<typeof consolidate>,
-): Document[] {
+export function peopleDocuments(people: ReturnType<typeof consolidate>): Document[] {
   const used = new Set<string>();
   return people.map((p) => {
     let id = `people/${p.personId ?? p.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
@@ -107,9 +104,7 @@ export function peopleDocuments(
         "Aliases:",
         ...p.aliases.map((a) => `- ${a}`),
       ].join("\n"),
-      url: p.personId
-        ? `https://datatracker.ietf.org/person/${p.personId}/`
-        : "",
+      url: p.personId ? `https://datatracker.ietf.org/person/${p.personId}/` : "",
       metadata: {
         personId: p.personId ?? null,
         aliases: p.aliases,

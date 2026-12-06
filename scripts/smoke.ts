@@ -4,8 +4,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 const base = process.env.IETF_MCP_URL ?? "http://localhost:8787/mcp";
 const headers: Record<string, string> = {};
-if (process.env.CF_ACCESS_JWT)
-  headers["Cf-Access-Jwt-Assertion"] = process.env.CF_ACCESS_JWT;
+if (process.env.CF_ACCESS_JWT) headers["Cf-Access-Jwt-Assertion"] = process.env.CF_ACCESS_JWT;
 if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {
   headers["CF-Access-Client-Id"] = process.env.CF_ACCESS_CLIENT_ID;
   headers["CF-Access-Client-Secret"] = process.env.CF_ACCESS_CLIENT_SECRET;
@@ -57,9 +56,7 @@ try {
   let hasCode = false;
   let code: number;
   try {
-    hasCode = (await codeClient.listTools()).tools.some(
-      (tool) => tool.name === "execute",
-    );
+    hasCode = (await codeClient.listTools()).tools.some((tool) => tool.name === "execute");
     if (hasCode) {
       const res = await codeClient.callTool({
         name: "execute",

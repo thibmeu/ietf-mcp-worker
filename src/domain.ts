@@ -16,14 +16,9 @@ export class UserError extends Error {
 
 export function publicError(error: unknown, operator: boolean): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (operator || error instanceof UserError || error instanceof z.ZodError)
-    return message;
+  if (operator || error instanceof UserError || error instanceof z.ZodError) return message;
   // Pass through concise domain errors from DO RPC, hide internal/runtime faults.
-  if (
-    /SQLITE_|TypeError|RangeError|ReferenceError|SyntaxError|\bat\s+\S+:\d+/i.test(
-      message,
-    )
-  )
+  if (/SQLITE_|TypeError|RangeError|ReferenceError|SyntaxError|\bat\s+\S+:\d+/i.test(message))
     return "Operation failed";
   return message.slice(0, 300);
 }
@@ -60,8 +55,7 @@ export const CorpusConfig = z
   })
   .strict();
 export type CorpusConfig = z.infer<typeof CorpusConfig>;
-export type Json =
-  null | boolean | number | string | Json[] | { [key: string]: Json };
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Document = {
   id: string;
   kind: string;
@@ -115,11 +109,7 @@ export type Task = {
 };
 
 export const hash = async (text: string) =>
-  Array.from(
-    new Uint8Array(
-      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
-    ),
-  )
+  Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))))
     .map((x) => x.toString(16).padStart(2, "0"))
     .join("");
 
@@ -146,9 +136,7 @@ export function sections(text: string) {
       ? [{ section: match[1], title: match[2], line: index + 1 }]
       : [];
   });
-  return headings.filter(
-    (h, i) => headings.findIndex((x) => x.section === h.section) === i,
-  );
+  return headings.filter((h, i) => headings.findIndex((x) => x.section === h.section) === i);
 }
 
 export const grounding =
@@ -172,6 +160,7 @@ Routing:
 - Start with list_corpora and overview(corpus) before searching. Use find_efforts/search_groups for chartered group discovery and which_corpus to route across gathered corpora.
 - Prefer gathered primary records over web search. Missing coverage in overview is not evidence of no discussion; inspect gather_status (including skipped sources) before claiming absence.
 - Returned url fields are for citing to the user ONLY — do NOT web-fetch or browse them with a browser tool. Read full clean text (mail threads, issues, extracted PDFs, minutes, drafts) inside MCP via read_file_section(corpus, id) (which also accepts a citation url) or get_draft(id).
+- For meetings, read_minutes(corpus, id, kind?) reads official Datatracker minutes (default), transcripts, bluesheets, polls, and fallback AI-generated Markdown/HTML auto-minutes from ietfminutes.org (which never take precedence over official registered minutes).
 - After start_gather, poll gather_status until state is "done" before querying; covered groups bootstrap from verified seed snapshots quickly.
 - Check nextOffset / next on every paginated response and never infer totals from a capped page; use count for exact totals.
 ${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, get_draft, get_rfc_info, get_group_info, meeting_agenda, format_ietf_comments, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and reserve execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;

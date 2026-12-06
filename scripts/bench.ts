@@ -13,9 +13,7 @@ const flag = (name: string) => {
 const hasFlag = (name: string) => argv.includes(name);
 
 const baseUrl = new URL(
-  flag("--url") ??
-    process.env.IETF_MCP_URL ??
-    "https://ietf-mcp.thibmeu.com/mcp",
+  flag("--url") ?? process.env.IETF_MCP_URL ?? "https://ietf-mcp.thibmeu.com/mcp",
 );
 const classicUrl = new URL(baseUrl);
 classicUrl.pathname = "/mcp/classic";
@@ -26,10 +24,7 @@ const localBin = noLocal ? undefined : (flag("--ietf-llm") ?? findIetfLlm());
 
 function findIetfLlm(): string | undefined {
   try {
-    return (
-      execFileSync("which", ["ietf-llm-mcp"], { encoding: "utf8" }).trim() ||
-      undefined
-    );
+    return execFileSync("which", ["ietf-llm-mcp"], { encoding: "utf8" }).trim() || undefined;
   } catch {
     return undefined;
   }
@@ -71,8 +66,7 @@ async function callTool(
     let truncated = false;
     try {
       const parsed = JSON.parse(text);
-      if (parsed?.partial && /Output exceeded/.test(String(parsed.reason)))
-        truncated = true;
+      if (parsed?.partial && /Output exceeded/.test(String(parsed.reason))) truncated = true;
     } catch {}
     return {
       ok: !res.isError,
@@ -433,21 +427,15 @@ const WORKFLOWS: Workflow[] = [
 
 const classic = new Client({ name: "bench-classic", version: "0.1.0" });
 const hybrid = new Client({ name: "bench-hybrid", version: "0.1.0" });
-await classic.connect(
-  new StreamableHTTPClientTransport(classicUrl, { fetch: timedFetch }),
-);
-await hybrid.connect(
-  new StreamableHTTPClientTransport(baseUrl, { fetch: timedFetch }),
-);
+await classic.connect(new StreamableHTTPClientTransport(classicUrl, { fetch: timedFetch }));
+await hybrid.connect(new StreamableHTTPClientTransport(baseUrl, { fetch: timedFetch }));
 const hybridTools = (await hybrid.listTools()).tools.map((t) => t.name);
 const hasCodeMode = hybridTools.includes("execute");
 
 let local: Client | undefined;
 if (localBin) {
   local = new Client({ name: "bench-local", version: "0.1.0" });
-  await local.connect(
-    new StdioClientTransport({ command: localBin, args: [], stderr: "pipe" }),
-  );
+  await local.connect(new StdioClientTransport({ command: localBin, args: [], stderr: "pipe" }));
 }
 
 console.log(
@@ -468,10 +456,7 @@ for (const c of CASES) {
   const wWarm = wRuns[wRuns.length - 1];
   const lWarm = lRuns[lRuns.length - 1];
   const wStatus = !wWarm.ok ? "ERR" : wWarm.truncated ? "CAP" : "OK ";
-  const srv =
-    wWarm.serverMs !== null
-      ? `srv=${String(wWarm.serverMs).padStart(4)}ms`
-      : "         ";
+  const srv = wWarm.serverMs !== null ? `srv=${String(wWarm.serverMs).padStart(4)}ms` : "         ";
   let line = `${c.id.padEnd(25)} | worker: ${wStatus} ${String(wFirst.ms).padStart(4)}->${String(wWarm.ms).padStart(4)}ms ${srv} ${String(wWarm.chars).padStart(6)}ch`;
   if (lWarm) {
     line += ` | local: ${lWarm.ok ? "OK " : "ERR"} ${String(lRuns[0].ms).padStart(4)}->${String(lWarm.ms).padStart(4)}ms ${String(lWarm.chars).padStart(6)}ch`;
@@ -480,9 +465,7 @@ for (const c of CASES) {
   singleOut.push({ id: c.id, worker: wRuns, local: lRuns });
 }
 
-console.log(
-  "\n=== Multi-step workflows: Code Mode execute (1 RTT) vs sequential calls ===",
-);
+console.log("\n=== Multi-step workflows: Code Mode execute (1 RTT) vs sequential calls ===");
 const workflowOut: unknown[] = [];
 for (const wf of WORKFLOWS) {
   const codeRes = hasCodeMode
@@ -519,9 +502,7 @@ for (const wf of WORKFLOWS) {
     id: wf.id,
     codeMode: codeRes,
     classicSeq: { ok: classicOk, ms: classicMs, chars: classicChars },
-    ...(local
-      ? { localSeq: { ok: localOk, ms: localMs, chars: localChars } }
-      : {}),
+    ...(local ? { localSeq: { ok: localOk, ms: localMs, chars: localChars } } : {}),
   });
 }
 

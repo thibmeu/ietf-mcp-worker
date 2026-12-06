@@ -13,13 +13,7 @@ function random(seed: number) {
 }
 
 /** 8-way unrolled dot product over flat contiguous Float32Arrays. */
-function dotFlat(
-  a: Float32Array,
-  aOff: number,
-  b: Float32Array,
-  bOff: number,
-  dim: number,
-) {
+function dotFlat(a: Float32Array, aOff: number, b: Float32Array, bOff: number, dim: number) {
   let s0 = 0,
     s1 = 0,
     s2 = 0,
@@ -49,8 +43,7 @@ function normalizeInPlace(buf: Float32Array, off: number, dim: number) {
   for (let i = 0; i < dim; i++) buf[off + i] *= inv;
 }
 
-export const clusterCount = (n: number) =>
-  Math.max(1, Math.min(40, Math.round(Math.sqrt(n / 2))));
+export const clusterCount = (n: number) => Math.max(1, Math.min(40, Math.round(Math.sqrt(n / 2))));
 
 /** Spherical k-means with k-means++ seeding on flat buffers. Returns a cluster index per vector. */
 export function kmeans(input: Float32Array[], k: number, iterations = 20) {
@@ -69,8 +62,7 @@ export function kmeans(input: Float32Array[], k: number, iterations = 20) {
   const first = Math.floor(rand() * n);
   centroids.set(vecs.subarray(first * dim, first * dim + dim), 0);
   const distance = new Float32Array(n);
-  for (let i = 0; i < n; i++)
-    distance[i] = 1 - dotFlat(vecs, i * dim, centroids, 0, dim);
+  for (let i = 0; i < n; i++) distance[i] = 1 - dotFlat(vecs, i * dim, centroids, 0, dim);
   for (let count = 1; count < k; count++) {
     let total = 0;
     for (let i = 0; i < n; i++) if (distance[i] > 0) total += distance[i];
@@ -148,9 +140,7 @@ function rankTerms(
   count: number,
 ) {
   return [...tf]
-    .map(
-      ([w, f]) => [w, f * Math.log(1 + totalDocs / (df.get(w) ?? 1))] as const,
-    )
+    .map(([w, f]) => [w, f * Math.log(1 + totalDocs / (df.get(w) ?? 1))] as const)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .slice(0, count)
     .map(([w]) => w);
@@ -159,24 +149,19 @@ function rankTerms(
 /** TF-IDF terms that distinguish a cluster's titles from the whole corpus. */
 export function topTerms(cluster: string[], all: string[], count = 5) {
   const df = new Map<string, number>();
-  for (const t of all)
-    for (const w of new Set(words(t))) df.set(w, (df.get(w) ?? 0) + 1);
+  for (const t of all) for (const w of new Set(words(t))) df.set(w, (df.get(w) ?? 0) + 1);
   const tf = new Map<string, number>();
-  for (const t of cluster)
-    for (const w of new Set(words(t))) tf.set(w, (tf.get(w) ?? 0) + 1);
+  for (const t of cluster) for (const w of new Set(words(t))) tf.set(w, (tf.get(w) ?? 0) + 1);
   return rankTerms(tf, df, all.length, count);
 }
 
-export function topicDocuments(
-  units: Unit[],
-  assignment: number[],
-): Document[] {
+export function topicDocuments(units: Unit[], assignment: number[]): Document[] {
   // Tokenize each title and build global document frequency once across all clusters.
   const df = new Map<string, number>();
-  const tokenized = new Array<string[]>(units.length);
+  const tokenized: string[][] = [];
   for (let i = 0; i < units.length; i++) {
     const unique = [...new Set(words(units[i].title))];
-    tokenized[i] = unique;
+    tokenized.push(unique);
     for (const w of unique) df.set(w, (df.get(w) ?? 0) + 1);
   }
   const groups = new Map<number, { unit: Unit; tokens: string[] }[]>();
@@ -194,8 +179,7 @@ export function topicDocuments(
     .map((entries, i) => {
       entries.sort((a, b) => b.unit.date.localeCompare(a.unit.date));
       const tf = new Map<string, number>();
-      for (const e of entries)
-        for (const w of e.tokens) tf.set(w, (tf.get(w) ?? 0) + 1);
+      for (const e of entries) for (const w of e.tokens) tf.set(w, (tf.get(w) ?? 0) + 1);
       const terms = rankTerms(tf, df, units.length, 5);
       const members = entries.map((e) => e.unit);
       return {
@@ -206,9 +190,7 @@ export function topicDocuments(
           `Terms: ${terms.join(", ")}`,
           `Size: ${members.length}`,
           "Members (most recent first):",
-          ...members
-            .slice(0, 200)
-            .map((m) => `- ${m.date.slice(0, 10)} ${m.title} [${m.id}]`),
+          ...members.slice(0, 200).map((m) => `- ${m.date.slice(0, 10)} ${m.title} [${m.id}]`),
         ].join("\n"),
         url: "",
         date: members[0]?.date,

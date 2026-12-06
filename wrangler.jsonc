@@ -24,9 +24,7 @@
       { "name": "UPSTREAM", "class_name": "SharedFetch" },
     ],
   },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Corpus", "SharedFetch"] },
-  ],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Corpus", "SharedFetch"] }],
   "worker_loaders": [{ "binding": "LOADER" }],
   "ratelimits": [
     {

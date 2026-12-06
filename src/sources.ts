@@ -35,8 +35,7 @@ export function discoverDraftRepos(text: string): string[] {
     .slice(0, 4000)
     .replace(/([/-])\r?\n\s+/g, "$1");
   const repos = new Set<string>();
-  const re =
-    /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?(?=\/issues\b|[.)>,;\s]|$)/gi;
+  const re = /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?(?=\/issues\b|[.)>,;\s]|$)/gi;
   for (const m of head.matchAll(re)) repos.add(m[1]);
   return [...repos];
 }
@@ -87,6 +86,7 @@ export function initialTasks(config: CorpusConfig): Task[] {
           group__acronym: config.group,
           ...(config.since ? { meeting__date__gte: config.since } : {}),
         }),
+        data: { group: config.group },
       },
       {
         type: "milestones",
@@ -118,7 +118,7 @@ export function initialTasks(config: CorpusConfig): Task[] {
       },
       {
         type: "transcripts",
-        url: "https://api.github.com/repos/ietf-minutes/ietf-minutes-data/git/trees/main?recursive=1",
+        url: "https://api.github.com/repos/ietf-minutes/ietf-minutes-data/git/trees/cache?recursive=1",
         data: { group: config.group, since: config.since },
       },
     );
@@ -143,9 +143,7 @@ export function initialTasks(config: CorpusConfig): Task[] {
       data: { since: config.since ?? defaultSince() },
     });
   if (config.recentDays) {
-    const cutoff = new Date(Date.now() - config.recentDays * 86400_000)
-      .toISOString()
-      .slice(0, 10);
+    const cutoff = new Date(Date.now() - config.recentDays * 86400_000).toISOString().slice(0, 10);
     tasks.push({
       type: "submissions",
       url: api("submit/submission", {
@@ -182,18 +180,12 @@ export function parsePage(body: string): { rows: Row[]; next?: string } {
 }
 export function processTask(
   task: Task,
-): Effect.Effect<
-  { docs: Document[]; tasks: Task[] },
-  import("./domain").Failure,
-  Upstream
-> {
+): Effect.Effect<{ docs: Document[]; tasks: Task[] }, import("./domain").Failure, Upstream> {
   return Effect.gen(function* () {
     const upstream = yield* Upstream;
     const response = yield* upstream.get(
       task.url,
-      task.type === "text"
-        ? "text/markdown, text/plain;q=0.9"
-        : "application/json",
+      task.type === "text" ? "text/markdown, text/plain;q=0.9" : "application/json",
       task.type === "text" &&
         /^https:\/\/(?:raw\.githubusercontent\.com|www\.rfc-editor\.org\/rfc|www\.ietf\.org\/archive\/id)\//.test(
           task.url,
@@ -208,37 +200,30 @@ export function processTask(
       let text = response.body;
       if (response.type.includes("pdf")) {
         const pdf = yield* attempt(() =>
-          getDocumentProxy(
-            new Uint8Array(Buffer.from(response.body, "base64")),
-            { maxImageSize: 16_777_216 },
-          ),
+          getDocumentProxy(new Uint8Array(Buffer.from(response.body, "base64")), {
+            maxImageSize: 16_777_216,
+          }),
         );
         if (pdf.numPages > 300) {
           yield* attempt(() => pdf.cleanup());
           throw new Error("PDF exceeds 300 pages");
         }
         try {
-          text = (yield* attempt(() => extractText(pdf, { mergePages: true })))
-            .text;
+          text = (yield* attempt(() => extractText(pdf, { mergePages: true }))).text;
         } finally {
           yield* attempt(() => pdf.cleanup());
         }
       }
       if (response.type.includes("text/html")) text = stripHtml(text);
       docs.push({ ...data, text });
-      if (
-        data.kind === "drafts" &&
-        (data.metadata?.latest === true || !data.metadata?.revision)
-      ) {
-        for (const repo of discoverDraftRepos(text))
-          tasks.push(githubRepoTask(repo));
+      if (data.kind === "drafts" && (data.metadata?.latest === true || !data.metadata?.revision)) {
+        for (const repo of discoverDraftRepos(text)) tasks.push(githubRepoTask(repo));
       }
       return { docs, tasks };
     }
     if (task.type === "transcripts") {
       const tree = JSON.parse(response.body);
-      if (tree.truncated)
-        throw new Error("Transcript repository tree is incomplete");
+      if (tree.truncated) throw new Error("Transcript repository tree is incomplete");
       const pattern = new RegExp(
         `^transcripts/IETF(\\d*)-${escapeRegex(String(task.data!.group).toUpperCase())}-(\\d{8})-(\\d{4})\\.md$`,
         "i",
@@ -266,9 +251,7 @@ export function processTask(
     const page = yield* attempt(async () => parsePage(response.body));
     let foundGithub = Boolean(task.data?.foundGithub);
     for (const row of page.rows) {
-      const title = String(
-        row.title ?? row.name ?? row.desc ?? row.id ?? task.type,
-      );
+      const title = String(row.title ?? row.name ?? row.desc ?? row.id ?? task.type);
       if (task.type === "person-email") {
         if (row.person)
           docs.push({
@@ -336,8 +319,7 @@ export function processTask(
           state: slug(row.state),
           metadata: row,
         });
-        if (row.charter)
-          tasks.push({ type: "charter", url: new URL(row.charter, DT).href });
+        if (row.charter) tasks.push({ type: "charter", url: new URL(row.charter, DT).href });
         if (row.list_email && !task.data?.skipMail) {
           const list = String(row.list_email).split("@")[0];
           if (/^[a-z0-9][a-z0-9._-]+$/.test(list))
@@ -394,7 +376,7 @@ export function processTask(
         tasks.push({
           type: "meeting",
           url: new URL(row.meeting, DT).href,
-          data: { session: row },
+          data: { session: row, group: task.data?.group },
         });
         tasks.push({
           type: "attendance",
@@ -409,8 +391,7 @@ export function processTask(
           url: new URL(row.resource_uri, DT).href,
           metadata: row,
         });
-        if (row.person)
-          tasks.push({ type: "people", url: new URL(row.person, DT).href });
+        if (row.person) tasks.push({ type: "people", url: new URL(row.person, DT).href });
       } else if (task.type === "resources") {
         docs.push({
           id: `resources/${row.id}`,
@@ -426,9 +407,7 @@ export function processTask(
           .replace(/\.git$/, "");
         const repoMatch =
           /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/i.exec(link) ??
-          (kindSlug === "github_repo"
-            ? /^([\w.-]+\/[\w.-]+)$/.exec(link)
-            : null);
+          (kindSlug === "github_repo" ? /^([\w.-]+\/[\w.-]+)$/.exec(link) : null);
         const orgMatch =
           /^https?:\/\/github\.com\/([\w.-]+)\/?$/i.exec(link) ??
           (kindSlug === "github_org" ? /^([\w.-]+)$/.exec(link) : null);
@@ -448,12 +427,7 @@ export function processTask(
           });
         }
       } else if (task.type === "github-org") {
-        if (
-          !row.fork &&
-          !row.archived &&
-          row.has_issues !== false &&
-          row.full_name
-        )
+        if (!row.fork && !row.archived && row.has_issues !== false && row.full_name)
           tasks.push({
             type: "github",
             url: `https://api.github.com/repos/${row.full_name}/issues?state=all&per_page=100&page=1`,
@@ -478,6 +452,10 @@ export function processTask(
         }
       } else if (task.type === "meeting") {
         const session = task.data!.session as Row;
+        const groupSlug =
+          typeof task.data?.group === "string"
+            ? task.data.group.toLowerCase()
+            : slug(session.group).toLowerCase();
         const url = `${DT}/meeting/${row.number}/session/${slug(session.group)}`;
         docs.push({
           id: `sessions/${session.id}`,
@@ -494,18 +472,37 @@ export function processTask(
             url: new URL(material, DT).href,
             data: { meeting: row.number, date: row.date },
           });
+        // Auto-generated Markdown minutes from ietfminutes.org (unofficial fallback, never replaces Datatracker minutes).
+        if (
+          /^\d+$/.test(String(row.number)) &&
+          Number(row.number) >= 112 &&
+          /^[a-z][a-z0-9._-]+$/.test(groupSlug)
+        ) {
+          const markdownUrl = `https://ietfminutes.org/minutes/ietf${row.number}/${groupSlug}.txt`;
+          const htmlUrl = `https://ietfminutes.org/minutes/ietf${row.number}/${groupSlug}.html`;
+          tasks.push({
+            type: "text",
+            url: markdownUrl,
+            data: {
+              id: `meetings/${row.number}/auto-minutes-${row.number}-${groupSlug}`,
+              kind: "auto-minutes",
+              title: `Auto-generated minutes for IETF ${row.number} ${groupSlug} (ietfminutes.org, AI-generated, unofficial)`,
+              url: markdownUrl,
+              date: row.date,
+              metadata: {
+                meeting: row.number,
+                group: groupSlug,
+                source: "ietfminutes.org",
+                unofficial: true,
+                markdownUrl,
+                htmlUrl,
+              },
+            },
+          });
+        }
       } else if (task.type === "material") {
         const kind = String(row.name).split("-")[0];
-        if (
-          [
-            "minutes",
-            "agenda",
-            "slides",
-            "polls",
-            "bluesheets",
-            "chatlog",
-          ].includes(kind)
-        ) {
+        if (["minutes", "agenda", "slides", "polls", "bluesheets", "chatlog"].includes(kind)) {
           const url = `${DT}/meeting/${task.data!.meeting}/materials/${row.name}`;
           tasks.push({
             type: "text",
@@ -541,8 +538,7 @@ export function processTask(
             url: `${row.comments_url}?per_page=100&page=1`,
             data: { parent: id, kind },
           });
-        if (row.pull_request)
-          tasks.push({ type: "pull", url: row.pull_request.url, data: { id } });
+        if (row.pull_request) tasks.push({ type: "pull", url: row.pull_request.url, data: { id } });
       } else if (task.type === "comments") {
         const sub = String(task.data!.sub ?? "comments");
         docs.push({
@@ -614,9 +610,7 @@ export function processTask(
       tasks.push({
         ...task,
         url: new URL(page.next, task.url).href,
-        ...(task.type === "resources"
-          ? { data: { ...task.data, foundGithub } }
-          : {}),
+        ...(task.type === "resources" ? { data: { ...task.data, foundGithub } } : {}),
       });
     // Fallback when a group has no GitHub org/repo listed in Datatracker groupextresource.
     if (
@@ -634,15 +628,9 @@ export function processTask(
         });
     }
     // GitHub pages have no JSON next pointer; a full page needs one more request.
-    if (
-      new URL(task.url).hostname === "api.github.com" &&
-      page.rows.length === 100
-    ) {
+    if (new URL(task.url).hostname === "api.github.com" && page.rows.length === 100) {
       const next = new URL(task.url);
-      next.searchParams.set(
-        "page",
-        String(Number(next.searchParams.get("page") ?? "1") + 1),
-      );
+      next.searchParams.set("page", String(Number(next.searchParams.get("page") ?? "1") + 1));
       tasks.push({ ...task, url: next.href });
     }
     return { docs, tasks };

@@ -41,8 +41,7 @@ it("preserves GitHub pagination, comment and pull-review gathering", async () =>
     html_url: `https://github.com/a/b/issues/${i + 1}`,
     comments: 1,
     comments_url: `https://api.github.com/repos/a/b/issues/${i + 1}/comments`,
-    pull_request:
-      i === 0 ? { url: "https://api.github.com/repos/a/b/pulls/1" } : undefined,
+    pull_request: i === 0 ? { url: "https://api.github.com/repos/a/b/pulls/1" } : undefined,
     user: { login: "alice" },
   }));
   const result = await Effect.runPromise(
@@ -64,9 +63,7 @@ it("preserves GitHub pagination, comment and pull-review gathering", async () =>
   );
   expect(result.docs[0].kind).toBe("pulls");
   expect(result.tasks.some((t) => t.type === "pull")).toBe(true);
-  expect(
-    result.tasks.some((t) => t.type === "github" && t.url.includes("page=2")),
-  ).toBe(true);
+  expect(result.tasks.some((t) => t.type === "github" && t.url.includes("page=2"))).toBe(true);
   expect(result.tasks.filter((t) => t.type === "comments")).toHaveLength(100);
 });
 it("includes mail, transcripts, polls, resources and governance in group gathers", () => {
@@ -91,17 +88,13 @@ it("includes mail, transcripts, polls, resources and governance in group gathers
   expect(tasks.find((t) => t.type === "milestones")?.url).toContain(
     "/api/v1/group/groupmilestone/",
   );
-  expect(tasks.some((t) => t.url.includes("/api/v1/doc/docextresource/"))).toBe(
-    true,
-  );
+  expect(tasks.some((t) => t.url.includes("/api/v1/doc/docextresource/"))).toBe(true);
   // Default mail window is 24 months when since is omitted.
   const defaultGroup = initialTasks({
     name: "webbotauth",
     group: "webbotauth",
   });
-  const since = String(
-    defaultGroup.find((t) => t.type === "group")?.data?.since,
-  );
+  const since = String(defaultGroup.find((t) => t.type === "group")?.data?.since);
   const ageDays = (Date.now() - Date.parse(since)) / 86400_000;
   expect(ageDays).toBeGreaterThan(720);
   expect(ageDays).toBeLessThan(740);
@@ -173,10 +166,7 @@ it("discovers GitHub organization repos and captures PR review comments and time
       }),
     ),
   );
-  expect(pullRes.tasks.map((t) => t.data?.sub)).toEqual([
-    "reviews",
-    "review-comments",
-  ]);
+  expect(pullRes.tasks.map((t) => t.data?.sub)).toEqual(["reviews", "review-comments"]);
   const reviewRes = await Effect.runPromise(
     processTask(pullRes.tasks[0]).pipe(
       Effect.provideService(Upstream, {
@@ -188,8 +178,7 @@ it("discovers GitHub organization repos and captures PR review comments and time
                 body: "",
                 state: "APPROVED",
                 submitted_at: "2026-01-02T12:00:00Z",
-                html_url:
-                  "https://github.com/httpwg/http-core/pull/5#pullrequestreview-99",
+                html_url: "https://github.com/httpwg/http-core/pull/5#pullrequestreview-99",
                 user: { login: "bob" },
               },
             ]),
@@ -224,10 +213,7 @@ it("falls back to probing ietf-wg-<group> and <group> GitHub orgs when groupextr
       }),
     ),
   );
-  expect(emptyRes.tasks.map((t) => t.data?.org)).toEqual([
-    "ietf-wg-webbotauth",
-    "webbotauth",
-  ]);
+  expect(emptyRes.tasks.map((t) => t.data?.org)).toEqual(["ietf-wg-webbotauth", "webbotauth"]);
   const orgRepos = await Effect.runPromise(
     processTask(emptyRes.tasks[1]).pipe(
       Effect.provideService(Upstream, {
@@ -327,4 +313,46 @@ Status of This Memo
     "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
     "ekr/draft-rescorla-webbotauth-anon",
   ]);
+});
+it("uses cache branch for transcripts and enqueues ietfminutes.org auto-minutes for IETF >= 112", async () => {
+  const init = initialTasks({ name: "webbotauth", group: "webbotauth" });
+  expect(init.find((t) => t.type === "transcripts")?.url).toContain("/git/trees/cache?recursive=1");
+  const meetingRes = await Effect.runPromise(
+    processTask({
+      type: "meeting",
+      url: "https://datatracker.ietf.org/api/v1/meeting/meeting/3913/",
+      data: {
+        group: "webbotauth",
+        session: {
+          id: 34443,
+          group: "/api/v1/group/group/2488/",
+          materials: ["/api/v1/doc/document/minutes-127-webbotauth-00/"],
+        },
+      },
+    }).pipe(
+      Effect.provideService(Upstream, {
+        get: () =>
+          Effect.succeed({
+            body: JSON.stringify({ number: "127", date: "2026-11-18" }),
+            type: "application/json",
+            status: 200,
+            fetchedAt: 0,
+          }),
+      }),
+    ),
+  );
+  expect(meetingRes.tasks).toContainEqual(
+    expect.objectContaining({
+      type: "text",
+      url: "https://ietfminutes.org/minutes/ietf127/webbotauth.txt",
+      data: expect.objectContaining({
+        id: "meetings/127/auto-minutes-127-webbotauth",
+        kind: "auto-minutes",
+        metadata: expect.objectContaining({
+          unofficial: true,
+          htmlUrl: "https://ietfminutes.org/minutes/ietf127/webbotauth.html",
+        }),
+      }),
+    }),
+  );
 });

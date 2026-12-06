@@ -12,8 +12,7 @@ export function estimate(input: {
   embeddingTokens: number;
 }) {
   const over = (used: number, included: number) => Math.max(0, used - included);
-  const millionUnits = (used: number, included: number) =>
-    Math.ceil(over(used, included) / 1e6);
+  const millionUnits = (used: number, included: number) => Math.ceil(over(used, included) / 1e6);
   return {
     workersPlan: 5,
     dynamicWorkers: over(input.executions, 1000) * 0.002,
@@ -24,8 +23,7 @@ export function estimate(input: {
     sqlStorage: over(input.sqlGB, 5) * 0.2,
     sqlWrites: over(input.rowsWritten, 5e7) / 1e6,
     sqlReads: (over(input.rowsRead, 25e9) / 1e6) * 0.001,
-    vectorQueries:
-      (over((input.vectors + input.vectorQueries) * 384, 5e7) / 1e6) * 0.01,
+    vectorQueries: (over((input.vectors + input.vectorQueries) * 384, 5e7) / 1e6) * 0.01,
     vectorStorage: (over(input.vectors * 384, 1e7) / 1e8) * 0.05,
     embeddingsBeforeFreeAllowance: (input.embeddingTokens / 1e6) * 0.0202,
   };
@@ -46,10 +44,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     embeddingTokens: 1e6,
   });
   console.log(
-    JSON.stringify(
-      { ...costs, total: Object.values(costs).reduce((a, b) => a + b, 0) },
-      null,
-      2,
-    ),
+    JSON.stringify({ ...costs, total: Object.values(costs).reduce((a, b) => a + b, 0) }, null, 2),
   );
 }

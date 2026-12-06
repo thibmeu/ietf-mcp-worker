@@ -45,18 +45,10 @@ it("strips mail list footers and short signatures while keeping inline replies b
   expect(cleanMailBody(withFooter)).toBe("Agreed.");
   const withInlineReply =
     "See below.\n-- \nAlice\n> Quoted point\nMy inline reply below the signature.\n";
-  expect(cleanMailBody(withInlineReply)).toContain(
-    "My inline reply below the signature.",
-  );
+  expect(cleanMailBody(withInlineReply)).toContain("My inline reply below the signature.");
 });
 it("strips HTML blocks with newlines (including bodyless fragments) and redacts internal errors", () => {
-  expect(stripHtml("<p>First</p><p>Second</p><script>bad()</script>")).toBe(
-    "First\nSecond",
-  );
-  expect(publicError(new Error("SQLITE_CORRUPT: boom"), false)).toBe(
-    "Operation failed",
-  );
-  expect(publicError(new Error("SQLITE_CORRUPT: boom"), true)).toContain(
-    "SQLITE_CORRUPT",
-  );
+  expect(stripHtml("<p>First</p><p>Second</p><script>bad()</script>")).toBe("First\nSecond");
+  expect(publicError(new Error("SQLITE_CORRUPT: boom"), false)).toBe("Operation failed");
+  expect(publicError(new Error("SQLITE_CORRUPT: boom"), true)).toContain("SQLITE_CORRUPT");
 });

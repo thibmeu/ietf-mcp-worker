@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   CorpusConfig,
   DateString,
+  type Document,
   grounding,
   hash,
   Name,
@@ -204,9 +205,7 @@ const selection = corpus.extend(filters.shape);
 const text = z.string().min(1).max(1000);
 const RfcNumber = z.coerce.number().int().positive().max(99999);
 const slug = (uri: unknown) =>
-  typeof uri === "string"
-    ? (uri.replace(/\/+$/, "").split("/").pop() ?? uri)
-    : null;
+  typeof uri === "string" ? (uri.replace(/\/+$/, "").split("/").pop() ?? uri) : null;
 const read = corpus.extend({
   id: text,
   start: z.number().int().min(1).default(1),
@@ -222,16 +221,10 @@ export type Definition = {
 };
 
 const stripDraftRev = (draft: string) => draft.replace(/-\d{2}$/, "");
-function subscribeUrlFor(
-  subscribe: unknown,
-  listEmail: unknown,
-): string | null {
+function subscribeUrlFor(subscribe: unknown, listEmail: unknown): string | null {
   const raw = typeof subscribe === "string" ? subscribe.trim() : "";
   if (/^https?:\/\//i.test(raw))
-    return raw.replace(
-      /^http:\/\/(www\.ietf\.org|mailman\d*\.ietf\.org)\//i,
-      "https://$1/",
-    );
+    return raw.replace(/^http:\/\/(www\.ietf\.org|mailman\d*\.ietf\.org)\//i, "https://$1/");
   if (/^[^\s@]+@[^\s@]+$/.test(raw)) return `mailto:${raw}?subject=subscribe`;
   const email = typeof listEmail === "string" ? listEmail.trim() : "";
   const ietfList = /^([a-z0-9][a-z0-9._-]+)@ietf\.org$/i.exec(email)?.[1];
@@ -284,22 +277,16 @@ function localDate(iso: string, timeZone: string): string | undefined {
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
 function renderDocument(
-  d: { id: string; url: string; version?: string; text: string } & Record<
-    string,
-    unknown
-  >,
+  d: { id: string; url: string; version?: string; text: string } & Record<string, unknown>,
   args: { start: number; lines: number; section?: string },
 ) {
   if (args.section) {
     const outline = sections(d.text);
-    if (args.section === "outline")
-      return { id: d.id, url: d.url, version: d.version, outline };
+    if (args.section === "outline") return { id: d.id, url: d.url, version: d.version, outline };
     const heading = outline.find(
-      (h) =>
-        h.section === args.section || h.section === `Appendix ${args.section}`,
+      (h) => h.section === args.section || h.section === `Appendix ${args.section}`,
     );
-    if (!heading)
-      return { id: d.id, url: d.url, error: "Section not found", outline };
+    if (!heading) return { id: d.id, url: d.url, error: "Section not found", outline };
     const subPrefix = `${heading.section.replace(/^Appendix /, "")}.`;
     const next = outline.find(
       (h) =>
@@ -314,20 +301,14 @@ function renderDocument(
       ...windowText(
         d.text,
         heading.line,
-        Math.min(
-          args.lines,
-          (next?.line ?? d.text.split("\n").length + 1) - heading.line,
-        ),
+        Math.min(args.lines, (next?.line ?? d.text.split("\n").length + 1) - heading.line),
       ),
     };
   }
   return { ...d, ...windowText(d.text, args.start, args.lines) };
 }
 
-export function definitions(
-  env: Env,
-  operator = false,
-): Record<string, Definition> {
+export function definitions(env: Env, operator = false): Record<string, Definition> {
   const stub = (corpus: string) => corpusClient(env, corpus);
   const registry = stub("_registry");
   async function live(url: string) {
@@ -342,10 +323,7 @@ export function definitions(
     };
   }
   async function readDocument(args: z.infer<typeof read>) {
-    const d = await stub(args.corpus).get(
-      args.id,
-      /^https?:\/\//i.test(args.id),
-    );
+    const d = await stub(args.corpus).get(args.id, /^https?:\/\//i.test(args.id));
     if (!d) throw new UserError("Document not in the published snapshot");
     return renderDocument(d, args);
   }
@@ -378,9 +356,7 @@ export function definitions(
             },
             0,
           );
-          const latest = matches.items.sort((a, b) =>
-            b.id.localeCompare(a.id),
-          )[0];
+          const latest = matches.items.sort((a, b) => b.id.localeCompare(a.id))[0];
           doc = latest ? await c.get(latest.id) : null;
         }
         if (doc) return renderDocument(doc, args);
@@ -389,15 +365,12 @@ export function definitions(
       }
     }
     if (!/^draft-[a-z0-9-]+$/.test(clean))
-      throw new UserError(
-        "Draft not found in snapshot and not a valid draft name",
-      );
+      throw new UserError("Draft not found in snapshot and not a valid draft name");
     let revName = clean;
     if (!/-\d{2}$/.test(clean)) {
       const meta = await live(api("doc/document", { name: clean }));
       const row = meta.items[0] as { name?: string; rev?: string } | undefined;
-      if (!row?.rev)
-        throw new UserError(`Draft "${clean}" not found in Datatracker`);
+      if (!row?.rev) throw new UserError(`Draft "${clean}" not found in Datatracker`);
       revName = `${row.name ?? clean}-${row.rev}`;
     }
     const url = `https://www.ietf.org/archive/id/${revName}.txt`;
@@ -429,9 +402,7 @@ export function definitions(
     },
   ) {
     const lex = await stub(a.corpus).search(a.query, a);
-    const items = extra?.excludeId
-      ? lex.items.filter((x) => x.id !== extra.excludeId)
-      : lex.items;
+    const items = extra?.excludeId ? lex.items.filter((x) => x.id !== extra.excludeId) : lex.items;
     return {
       ...lex,
       items,
@@ -534,19 +505,12 @@ export function definitions(
         { excludeId: opts?.excludeId, indexing },
       );
     const hasPostFilter = Boolean(
-      a.author ||
-      a.contains ||
-      a.state ||
-      a.label ||
-      a.person ||
-      a.replyTo ||
-      a.thread,
+      a.author || a.contains || a.state || a.label || a.person || a.replyTo || a.thread,
     );
     if (
       resolved.items.length === 0 &&
       resolved.eligible > 0 &&
-      (matches.matches.length === 0 ||
-        (hits.length > 0 && !hasPostFilter && !opts?.excludeId))
+      (matches.matches.length === 0 || (hits.length > 0 && !hasPostFilter && !opts?.excludeId))
     )
       return lexicalFallback(
         a,
@@ -583,8 +547,7 @@ export function definitions(
       run: async () => registry.list(),
     },
     overview: {
-      description:
-        "Published coverage by source, dates, and snapshot identity.",
+      description: "Published coverage by source, dates, and snapshot identity.",
       schema: corpus,
       run: async (a) => stub(a.corpus).overview(),
     },
@@ -597,14 +560,12 @@ export function definitions(
       run: async (a) => stub(a.corpus).query(a, a.chars),
     },
     count: {
-      description:
-        "Exact count over published records matching filters; no model invocation.",
+      description: "Exact count over published records matching filters; no model invocation.",
       schema: selection,
       run: async (a) => stub(a.corpus).count(a),
     },
     list_files: {
-      description:
-        "Page through record identifiers and citation URLs without bodies.",
+      description: "Page through record identifiers and citation URLs without bodies.",
       schema: selection,
       run: async (a) => {
         const result = await stub(a.corpus).query(a, 0);
@@ -669,18 +630,12 @@ export function definitions(
       description:
         "Structured catalogue of issues, pulls, threads (grouped into threads with message/participant counts), people, meetings, ballots or timeline. Supports sort (recent/oldest; plus messages/participants for threads) and min_messages for threads.",
       schema: selection.extend({
-        sort: z
-          .enum(["recent", "oldest", "messages", "participants"])
-          .optional(),
+        sort: z.enum(["recent", "oldest", "messages", "participants"]).optional(),
         min_messages: z.number().int().min(1).max(10000).optional(),
       }),
       run: async (a) => {
         if (a.kind === "threads") return stub(a.corpus).threads(a);
-        if (
-          a.min_messages !== undefined ||
-          a.sort === "messages" ||
-          a.sort === "participants"
-        )
+        if (a.min_messages !== undefined || a.sort === "messages" || a.sort === "participants")
           throw new UserError(
             "min_messages and messages/participants sort apply only when kind='threads'",
           );
@@ -750,10 +705,7 @@ export function definitions(
         const num = /^#?(\d+)$/.exec(a.id.trim())?.[1];
         if (num) {
           for (const kind of ["issues", "pulls"] as const) {
-            const matches = await c.query(
-              { kind, file: `${kind}/*/${num}`, limit: 10 },
-              0,
-            );
+            const matches = await c.query({ kind, file: `${kind}/*/${num}`, limit: 10 }, 0);
             if (matches.items.length === 1) {
               const doc = await c.get(matches.items[0].id);
               if (doc) return renderDocument(doc, a);
@@ -769,7 +721,7 @@ export function definitions(
     },
     list_meetings: {
       description:
-        "Gathered session summaries and associated meeting identifiers.",
+        "Gathered session summaries and associated meeting identifiers. Use read_minutes(corpus, id, kind?) to read official minutes, transcripts, bluesheets, polls, or fallback ietfminutes.org auto-minutes.",
       schema: selection,
       run: async (a) => {
         const page = await stub(a.corpus).query({ ...a, kind: "sessions" }, 0);
@@ -792,26 +744,80 @@ export function definitions(
     },
     read_minutes: {
       description:
-        "Read gathered minutes or polls by ID or meeting code (e.g. '124', 'ietf124', or full record ID), preserving verbatim evidence.",
-      schema: read,
+        "Read meeting artifacts by ID or meeting code (e.g. '127', 'ietf127', or full record ID). Supports kind='minutes' (default), 'transcripts', 'bluesheets', 'polls', or 'auto-minutes'. Official registered Datatracker minutes always take precedence; falls back to AI-generated Markdown/HTML minutes from ietfminutes.org only when official minutes are not yet posted.",
+      schema: read.extend({
+        kind: z.enum(["minutes", "transcripts", "bluesheets", "polls", "auto-minutes"]).optional(),
+      }),
+      openWorld: true,
       run: async (a) => {
         const c = stub(a.corpus);
+        const autoWarning =
+          "Unofficial AI-generated minutes from ietfminutes.org (not registered IETF minutes; verify against official Datatracker minutes or transcripts when available).";
+        const renderAuto = (doc: Document) => {
+          const m = (doc.metadata ?? {}) as Record<string, unknown>;
+          return {
+            ...renderDocument(doc, a),
+            unofficial: true,
+            source: "ietfminutes.org",
+            markdownUrl: m.markdownUrl ?? doc.url,
+            htmlUrl: m.htmlUrl ?? doc.url.replace(/\.txt$/, ".html"),
+            warning: autoWarning,
+          };
+        };
         const direct = await c.get(a.id, /^https?:\/\//i.test(a.id));
-        if (direct) return renderDocument(direct, a);
+        if (direct)
+          return direct.kind === "auto-minutes" ? renderAuto(direct) : renderDocument(direct, a);
         const raw = a.id.trim();
-        const code = /^(?:ietf)?(\d{1,4})$/i.exec(raw)?.[1] ?? raw;
-        const matches = await c.query(
-          { kind: "minutes", file: `*${code}*`, limit: 10 },
-          0,
-        );
-        if (matches.items.length === 1) {
-          const doc = await c.get(matches.items[0].id);
-          if (doc) return renderDocument(doc, a);
+        const numMatch = /^(?:ietf)?(\d{1,4})$/i.exec(raw);
+        const code = numMatch?.[1] ?? raw;
+        const targetKind = a.kind ?? "minutes";
+        const findByKind = async (kind: string) => {
+          const matches = await c.query({ kind, file: `*${code}*`, limit: 10 }, 0);
+          if (matches.items.length === 1) {
+            const doc = await c.get(matches.items[0].id);
+            if (doc) return doc;
+          }
+          if (matches.items.length > 1)
+            throw new UserError(
+              `Multiple ${kind} match "${raw}": ${matches.items.map((x) => x.id).join(", ")}`,
+            );
+          return undefined;
+        };
+        // Official registered minutes (or explicitly requested kind) always win first.
+        const primary = await findByKind(targetKind);
+        if (primary)
+          return primary.kind === "auto-minutes" ? renderAuto(primary) : renderDocument(primary, a);
+        // Only fall back to ietfminutes.org when official minutes are missing or auto-minutes was explicitly requested.
+        if (targetKind === "minutes" || targetKind === "auto-minutes") {
+          if (targetKind === "minutes") {
+            const gatheredAuto = await findByKind("auto-minutes");
+            if (gatheredAuto) return renderAuto(gatheredAuto);
+          }
+          if (numMatch && Number(code) >= 112 && /^[a-z][a-z0-9._-]+$/.test(a.corpus)) {
+            const markdownUrl = `https://ietfminutes.org/minutes/ietf${code}/${a.corpus}.txt`;
+            const htmlUrl = `https://ietfminutes.org/minutes/ietf${code}/${a.corpus}.html`;
+            try {
+              const fetched = await sharedFetch(env, markdownUrl, "text/plain", 900);
+              return renderAuto({
+                id: `meetings/${code}/auto-minutes-${code}-${a.corpus}`,
+                kind: "auto-minutes",
+                title: `Auto-generated minutes for IETF ${code} ${a.corpus} (ietfminutes.org, AI-generated, unofficial)`,
+                text: fetched.body,
+                url: markdownUrl,
+                metadata: {
+                  meeting: code,
+                  group: a.corpus,
+                  source: "ietfminutes.org",
+                  unofficial: true,
+                  markdownUrl,
+                  htmlUrl,
+                },
+              });
+            } catch {
+              // Not available on ietfminutes.org; fall through to standard not-found error.
+            }
+          }
         }
-        if (matches.items.length > 1)
-          throw new UserError(
-            `Multiple minutes match "${raw}": ${matches.items.map((x) => x.id).join(", ")}`,
-          );
         throw new UserError("Document not in the published snapshot");
       },
     },
@@ -828,8 +834,7 @@ export function definitions(
             error: publicError(err, operator),
           })),
         ]);
-        if ("error" in queue)
-          return { ...dt, rfcEditorQueueError: queue.error };
+        if ("error" in queue) return { ...dt, rfcEditorQueueError: queue.error };
         return {
           ...dt,
           rfcEditorQueue: queue.byDraft.get(draft) ?? null,
@@ -862,11 +867,9 @@ export function definitions(
           : queue.items.filter(
               (item) =>
                 (!a.group || item.group.toLowerCase() === a.group) &&
-                (!a.stream ||
-                  item.stream.toLowerCase() === a.stream.toLowerCase()) &&
+                (!a.stream || item.stream.toLowerCase() === a.stream.toLowerCase()) &&
                 (!a.disposition ||
-                  item.disposition.toLowerCase() ===
-                    a.disposition.toLowerCase()) &&
+                  item.disposition.toLowerCase() === a.disposition.toLowerCase()) &&
                 (!a.cluster || item.clusters.includes(a.cluster)),
             );
         return {
@@ -890,8 +893,7 @@ export function definitions(
       openWorld: true,
       run: async (a) => {
         const cutoff =
-          a.since ??
-          new Date(Date.now() - a.days * 86400_000).toISOString().slice(0, 10);
+          a.since ?? new Date(Date.now() - a.days * 86400_000).toISOString().slice(0, 10);
         const page = await live(
           api("submit/submission", {
             state: "posted",
@@ -910,10 +912,7 @@ export function definitions(
             title: r.title,
             date: r.submission_date ?? r.document_date,
             pages: r.pages,
-            abstract:
-              typeof r.abstract === "string"
-                ? r.abstract.slice(0, 500)
-                : undefined,
+            abstract: typeof r.abstract === "string" ? r.abstract.slice(0, 500) : undefined,
             url: `https://www.ietf.org/archive/id/${r.name}-${r.rev}.txt`,
           })),
           next: page.next,
@@ -1062,9 +1061,7 @@ export function definitions(
         let meeting = a.meeting;
         let autoTimeZone: string | undefined;
         if (!meeting) {
-          const cutoff = new Date(Date.now() - 7 * 86400_000)
-            .toISOString()
-            .slice(0, 10);
+          const cutoff = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
           const listRes = await sharedFetch(
             env,
             api("meeting/meeting", {
@@ -1116,8 +1113,7 @@ export function definitions(
         const agendaRes = agendaOutcome.value;
         const metaObj =
           metaOutcome.status === "fulfilled" && metaOutcome.value
-            ? (parsePage(metaOutcome.value.body).rows[0] as
-                { time_zone?: string } | undefined)
+            ? (parsePage(metaOutcome.value.body).rows[0] as { time_zone?: string } | undefined)
             : undefined;
         const timeZone = autoTimeZone || metaObj?.time_zone || "UTC";
         type AgendaRow = {
@@ -1132,25 +1128,17 @@ export function definitions(
           bof?: boolean;
           agenda?: string | null;
         };
-        const raw = JSON.parse(agendaRes.body) as
-          AgendaRow[] | Record<string, AgendaRow[]>;
+        const raw = JSON.parse(agendaRes.body) as AgendaRow[] | Record<string, AgendaRow[]>;
         const rows: AgendaRow[] = Array.isArray(raw)
           ? raw
           : Array.isArray(raw?.[meeting])
             ? raw[meeting]
-            : ((Object.values(raw ?? {}).find(Array.isArray) as
-                AgendaRow[] | undefined) ?? []);
+            : ((Object.values(raw ?? {}).find(Array.isArray) as AgendaRow[] | undefined) ?? []);
         const liveRows = rows.filter(
-          (r) =>
-            r.objtype === "session" &&
-            r.status !== "canceled" &&
-            r.status !== "resched",
+          (r) => r.objtype === "session" && r.status !== "canceled" && r.status !== "resched",
         );
         const acronymOf = (r: AgendaRow) =>
-          (typeof r.group === "string"
-            ? r.group
-            : (r.group?.acronym ?? "")
-          ).toLowerCase();
+          (typeof r.group === "string" ? r.group : (r.group?.acronym ?? "")).toLowerCase();
         const wanted: string[] | undefined = a.groups?.length
           ? [...new Set<string>(a.groups.map((g: string) => g.toLowerCase()))]
           : undefined;
@@ -1160,8 +1148,7 @@ export function definitions(
         const matched = liveRows
           .filter((r) => {
             if (wantedSet && !wantedSet.has(acronymOf(r))) return false;
-            if (a.date && (!r.start || localDate(r.start, timeZone) !== a.date))
-              return false;
+            if (a.date && (!r.start || localDate(r.start, timeZone) !== a.date)) return false;
             return true;
           })
           .map((r) => ({
@@ -1175,8 +1162,7 @@ export function definitions(
           }))
           .sort(
             (x, y) =>
-              (x.start ?? "").localeCompare(y.start ?? "") ||
-              x.group.localeCompare(y.group),
+              (x.start ?? "").localeCompare(y.start ?? "") || x.group.localeCompare(y.group),
           );
         const MAX_SESSIONS = 100;
         const truncated = matched.length > MAX_SESSIONS;
@@ -1277,9 +1263,7 @@ export function definitions(
           );
         const heading =
           a.title ??
-          (a.reviewer
-            ? `${a.reviewer} comments for ${a.draft}`
-            : `Review of ${a.draft}`);
+          (a.reviewer ? `${a.reviewer} comments for ${a.draft}` : `Review of ${a.draft}`);
         const lines: string[] = [`# ${heading}`];
         if (a.cc) lines.push(`CC @${a.cc.replace(/^@/, "")}`);
         if (a.intro?.trim()) lines.push("", a.intro.trim());
@@ -1295,10 +1279,7 @@ export function definitions(
             lines.push("", `### ${entry.title.trim()}`, "", entry.body.trim());
         }
         const total = a.discuss.length + a.comments.length + a.nits.length;
-        if (total === 0)
-          warnings.push(
-            "Review has no discuss, comments, or nits entries yet.",
-          );
+        if (total === 0) warnings.push("Review has no discuss, comments, or nits entries yet.");
         let quotesChecked = 0;
         const quotesUnmatched: {
           section: string;
@@ -1342,22 +1323,18 @@ export function definitions(
           },
           warnings,
           ...(a.verifyQuotes ? { quotesChecked, quotesUnmatched } : {}),
-          formatUrl:
-            "https://github.com/mnot/ietf-comments/blob/main/format.md",
+          formatUrl: "https://github.com/mnot/ietf-comments/blob/main/format.md",
           validatorUrl: "https://mnot.github.io/ietf-comments/",
           cliHint: `ietf-comments -g <owner/repo> ${a.draft}-review.md -a`,
         };
       },
     },
     list_milestones: {
-      description:
-        "Live group milestones; dates are targets, not completed work.",
+      description: "Live group milestones; dates are targets, not completed work.",
       schema: z.object({ group: Name }),
       openWorld: true,
       run: async (a) => {
-        const page = await live(
-          api("group/groupmilestone", { group__acronym: a.group }),
-        );
+        const page = await live(api("group/groupmilestone", { group__acronym: a.group }));
         return {
           ...page,
           items: page.items.map((m) => ({
@@ -1372,8 +1349,7 @@ export function definitions(
       },
     },
     group_timeline: {
-      description:
-        "Recorded Datatracker group lifecycle events (newest first).",
+      description: "Recorded Datatracker group lifecycle events (newest first).",
       schema: z.object({
         group: Name,
         limit: z.number().int().min(1).max(100).default(50),
@@ -1410,27 +1386,16 @@ export function definitions(
         const res = await stub("groups").search(a.query, a, 300);
         return {
           ...res,
-          items: res.items.map(
-            ({
-              id,
-              kind,
-              title,
-              url,
-              date,
-              score,
-              text: excerpt,
-              partial,
-            }) => ({
-              id,
-              kind,
-              title,
-              url,
-              date,
-              score,
-              excerpt,
-              partial,
-            }),
-          ),
+          items: res.items.map(({ id, kind, title, url, date, score, text: excerpt, partial }) => ({
+            id,
+            kind,
+            title,
+            url,
+            date,
+            score,
+            excerpt,
+            partial,
+          })),
         };
       },
     },
@@ -1471,8 +1436,7 @@ export function definitions(
         const own = graph.refs[key] ?? {};
         const citedNormative = graph.citedNormative.get(key) ?? [];
         const citedInformative = graph.citedInformative.get(key) ?? [];
-        const numbers = (x?: string[]) =>
-          (x ?? []).map(Number).sort((p, q) => p - q);
+        const numbers = (x?: string[]) => (x ?? []).map(Number).sort((p, q) => p - q);
         return {
           ...base,
           references: {
@@ -1533,25 +1497,21 @@ export function definitions(
         const doc = await stub("rfcs").get(id);
         if (!doc) throw new UserError("Document not in the published snapshot");
         const body = renderDocument(doc, { ...a, start: 1 });
-        const meta = doc.metadata as
-          { obsoleted_by?: string[]; updated_by?: string[] } | undefined;
+        const meta = doc.metadata as { obsoleted_by?: string[]; updated_by?: string[] } | undefined;
         const statusNotes: string[] = [];
         if (meta?.obsoleted_by?.length)
           statusNotes.push(`Obsoleted by: ${meta.obsoleted_by.join(", ")}`);
-        if (meta?.updated_by?.length)
-          statusNotes.push(`Updated by: ${meta.updated_by.join(", ")}`);
+        if (meta?.updated_by?.length) statusNotes.push(`Updated by: ${meta.updated_by.join(", ")}`);
         return statusNotes.length ? { ...body, statusNotes } : body;
       },
     },
     read_ietf_interpretation_norms: {
-      description:
-        "Required guidance before asserting consensus or a collective outcome.",
+      description: "Required guidance before asserting consensus or a collective outcome.",
       schema: z.object({}),
       run: async () => skillFiles["ietf-interpreting/SKILL.md"],
     },
     read_ietf_participation_norms: {
-      description:
-        "Required guidance before drafting a contribution under a participant's name.",
+      description: "Required guidance before drafting a contribution under a participant's name.",
       schema: z.object({}),
       run: async () => skillFiles["ietf-contributing/SKILL.md"],
     },
@@ -1592,15 +1552,12 @@ export function definitions(
   };
   defs.find_efforts = {
     ...defs.search_groups,
-    description:
-      "Find chartered efforts by searching the gathered group/charter mirror.",
+    description: "Find chartered efforts by searching the gathered group/charter mirror.",
   };
   defs.search_corpus = {
     description:
       "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text instead of web-fetching url.",
-    schema: selection
-      .omit({ file: true, offset: true })
-      .extend({ query: text }),
+    schema: selection.omit({ file: true, offset: true }).extend({ query: text }),
     run: (a) => semantic({ ...a, offset: 0 }),
   };
   defs.search_rfc_text = {
@@ -1621,8 +1578,7 @@ export function definitions(
       }),
   };
   defs.find_related = {
-    description:
-      "Find passages related to a gathered document using its text as a semantic query.",
+    description: "Find passages related to a gathered document using its text as a semantic query.",
     schema: corpus.extend({
       id: text,
       limit: z.number().int().min(1).max(30).default(10),
@@ -1637,8 +1593,7 @@ export function definitions(
     },
   };
   defs.search_corpora = {
-    description:
-      "Search up to ten named corpora and retain per-corpus failures and ranking modes.",
+    description: "Search up to ten named corpora and retain per-corpus failures and ranking modes.",
     schema: z.object({
       corpora: z.array(Name).min(1).max(10),
       query: text,
@@ -1659,10 +1614,7 @@ export function definitions(
           try {
             return {
               corpus,
-              ...(await semantic(
-                { ...a, corpus, offset: 0 },
-                { vector, embedFailed },
-              )),
+              ...(await semantic({ ...a, corpus, offset: 0 }, { vector, embedFailed })),
             };
           } catch (error) {
             return { corpus, error: publicError(error, operator) };
@@ -1674,9 +1626,7 @@ export function definitions(
   defs.read_topic = {
     description:
       "Chronological passages about a topic, with original citations and explicit non-exhaustive ranking.",
-    schema: selection
-      .omit({ file: true, offset: true })
-      .extend({ query: text }),
+    schema: selection.omit({ file: true, offset: true }).extend({ query: text }),
     run: async (a) => {
       const result = await semantic({ ...a, offset: 0 });
       return {
@@ -1686,8 +1636,7 @@ export function definitions(
     },
   };
   defs.get_chunks_batch = {
-    description:
-      "Read several gathered records in one call with per-record errors.",
+    description: "Read several gathered records in one call with per-record errors.",
     schema: corpus.extend({ ids: z.array(text).min(1).max(20) }),
     run: async (a) => {
       const docs = await stub(a.corpus).getBatch(a.ids);
@@ -1708,12 +1657,10 @@ export function definitions(
   };
   defs.find_message_citations = {
     ...defs.find_citations,
-    description:
-      "Find literal message identifiers or URLs cited in the gathered record.",
+    description: "Find literal message identifiers or URLs cited in the gathered record.",
   };
   defs.find_replies = {
-    description:
-      "Get replies to a message identifier using explicit reply metadata, paginated.",
+    description: "Get replies to a message identifier using explicit reply metadata, paginated.",
     schema: selection.extend({ messageId: text }),
     run: async (a) => {
       return stub(a.corpus).query({ ...a, replyTo: a.messageId });
@@ -1756,8 +1703,7 @@ export function definitions(
       );
       results.sort(
         (x, y) =>
-          ("topScore" in y ? (y.topScore ?? 0) : -1) -
-          ("topScore" in x ? (x.topScore ?? 0) : -1),
+          ("topScore" in y ? (y.topScore ?? 0) : -1) - ("topScore" in x ? (x.topScore ?? 0) : -1),
       );
       return {
         results,
@@ -1873,11 +1819,7 @@ export function definitions(
         response?: string;
         choices?: { message?: { content?: string } }[];
       };
-      const summary = (
-        output.response ??
-        output.choices?.[0]?.message?.content ??
-        ""
-      ).trim();
+      const summary = (output.response ?? output.choices?.[0]?.message?.content ?? "").trim();
       if (!summary) throw new UserError("Model returned no summary");
       await c.saveSummary(key, SUMMARY_MODEL, summary);
       return {
@@ -1902,9 +1844,7 @@ export function definitions(
       let publicBudget: number | undefined;
       if (!operator) {
         if (["rfcs", "groups"].includes(a.name))
-          throw new UserError(
-            "The RFC series and groups mirrors are operator-managed",
-          );
+          throw new UserError("The RFC series and groups mirrors are operator-managed");
         // Public callers cannot rewrite a corpus the operator configured.
         const known = (await registry.list()).find((c) => c.name === a.name);
         if (known) {
@@ -1940,10 +1880,7 @@ export function definitions(
         publicBudget = Number(env.DAILY_GATHERS ?? "20");
       }
       // Reuse check and quota reservation happen atomically inside target.start()'s writer mutex.
-      const job = await target.start(
-        a,
-        publicBudget !== undefined ? { publicBudget } : undefined,
-      );
+      const job = await target.start(a, publicBudget !== undefined ? { publicBudget } : undefined);
       if (!("reused" in job) && !("joined" in job)) await registry.register(a);
       return job;
     },
@@ -1963,9 +1900,7 @@ export function definitions(
       run: async (a) => {
         if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on")
           throw new UserError("Vector indexing is not enabled");
-        const targets = a.corpus
-          ? [a.corpus]
-          : (await registry.list()).map((c) => c.name);
+        const targets = a.corpus ? [a.corpus] : (await registry.list()).map((c) => c.name);
         return {
           results: await Promise.all(
             targets.map(async (name) => ({
@@ -2029,18 +1964,10 @@ function isCacheableResult(value: unknown): boolean {
   if (!value || typeof value !== "object") return true;
   if (Array.isArray(value)) return value.every(isCacheableResult);
   const v = value as Record<string, unknown>;
-  return (
-    !("error" in v) &&
-    !("reason" in v) &&
-    !(Array.isArray(v.coverage) && !v.version)
-  );
+  return !("error" in v) && !("reason" in v) && !(Array.isArray(v.coverage) && !v.version);
 }
 
-export async function invoke(
-  defs: Record<string, Definition>,
-  method: string,
-  args: unknown,
-) {
+export async function invoke(defs: Record<string, Definition>, method: string, args: unknown) {
   const definition = Object.hasOwn(defs, method) ? defs[method] : undefined;
   if (!definition) throw new Error("Unknown or unauthorized operation");
   const parsed = definition.schema.parse(args);
@@ -2052,10 +1979,9 @@ export async function invoke(
   if (edge) {
     try {
       const digest = await hash(`${method}:${stableJson(parsed)}`);
-      cacheReq = new Request(
-        `https://edge-cache.ietf-mcp.internal/tool/v1/${digest}`,
-        { method: "GET" },
-      );
+      cacheReq = new Request(`https://edge-cache.ietf-mcp.internal/tool/v1/${digest}`, {
+        method: "GET",
+      });
       const hit = await edge.match(cacheReq);
       if (hit) return await hit.json();
     } catch {

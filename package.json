@@ -2,35 +2,36 @@
   "name": "ietf-mcp-worker",
   "version": "0.1.0",
   "description": "Shared IETF research MCP on Cloudflare Workers with TypeScript, Effect, and code mode",
+  "keywords": [
+    "cloudflare-workers",
+    "ietf",
+    "mcp"
+  ],
+  "homepage": "https://github.com/thibmeu/ietf-mcp-worker#readme",
+  "bugs": {
+    "url": "https://github.com/thibmeu/ietf-mcp-worker/issues"
+  },
+  "license": "MIT",
+  "author": "Thibault Meunier <mail@thibaultmeunier.com>",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thibmeu/ietf-mcp-worker.git"
+  },
+  "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "check": "npm run format:check && npm run typecheck && npm test && npm run build",
+    "lint": "oxlint --deny-warnings src scripts tests vite.config.ts vitest.config.ts",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run build",
     "bench": "node scripts/bench.ts",
     "deploy": "npm run build && wrangler deploy",
     "deploy:temporary": "wrangler deploy --temporary --config wrangler.preview.jsonc",
-    "skills": "node scripts/skills.mjs",
-    "format": "prettier --write \"src/*.ts\" \"scripts/*.{ts,mjs}\" \"tests/**/*.ts\" \"docs/*.md\" README.md package.json tsconfig.json vite.config.ts vitest.config.ts \"wrangler*.jsonc\"",
-    "format:check": "prettier --check \"src/*.ts\" \"scripts/*.{ts,mjs}\" \"tests/**/*.ts\" \"docs/*.md\" README.md package.json tsconfig.json vite.config.ts vitest.config.ts \"wrangler*.jsonc\""
+    "skills": "node scripts/skills.mjs"
   },
-  "keywords": [
-    "ietf",
-    "mcp",
-    "cloudflare-workers"
-  ],
-  "author": "Thibault Meunier <mail@thibaultmeunier.com>",
-  "homepage": "https://github.com/thibmeu/ietf-mcp-worker#readme",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/thibmeu/ietf-mcp-worker.git"
-  },
-  "bugs": {
-    "url": "https://github.com/thibmeu/ietf-mcp-worker/issues"
-  },
-  "license": "MIT",
-  "type": "module",
   "dependencies": {
     "@cloudflare/codemode": "^0.5.6",
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -45,7 +46,8 @@
     "@cloudflare/vitest-plugin": "^1.8.2",
     "@cloudflare/workers-types": "^5.20261114.1",
     "@types/node": "^26.6.6",
-    "prettier": "^3.10.1",
+    "oxfmt": "^0.81.0",
+    "oxlint": "^1.96.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.0",

@@ -19,9 +19,9 @@ const hosts = new Set([
   "archive.ietf.org",
   "seed-store.mnot.net",
   "rfc.fyi",
+  "ietfminutes.org",
 ]);
-export const USER_AGENT =
-  "ietf-mcp-worker/0.1 (+https://github.com/thibmeu/ietf-mcp-worker)";
+export const USER_AGENT = "ietf-mcp-worker/0.1 (+https://github.com/thibmeu/ietf-mcp-worker)";
 export function publicUrl(input: string): URL {
   const url = new URL(input);
   if (
@@ -53,19 +53,14 @@ type CacheRow = CachedResponse & {
 export class SharedFetch extends DurableObject<Env> {
   private inflight = new Map<string, Promise<CachedResponse>>();
   private slots = Semaphore.makeUnsafe(2);
-  private mailInflight = new Map<
-    string,
-    Promise<Awaited<ReturnType<typeof readMailbox>>>
-  >();
+  private mailInflight = new Map<string, Promise<Awaited<ReturnType<typeof readMailbox>>>>();
   private embeddingInflight = new Map<string, Promise<number[]>>();
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS cache (
       key TEXT PRIMARY KEY, body TEXT, type TEXT, fetchedAt INTEGER, status INTEGER,
       etag TEXT, modified TEXT, expires INTEGER)`);
-    ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS cache_expires ON cache(expires)",
-    );
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS cache_expires ON cache(expires)");
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS embeddings (hash TEXT PRIMARY KEY, vector BLOB)",
     );
@@ -81,22 +76,13 @@ export class SharedFetch extends DurableObject<Env> {
     if (row)
       row.body =
         this.ctx.storage.sql
-          .exec<{ body: string }>(
-            "SELECT body FROM cache_parts WHERE key=? ORDER BY part",
-            key,
-          )
+          .exec<{ body: string }>("SELECT body FROM cache_parts WHERE key=? ORDER BY part", key)
           .toArray()
           .map((p) => p.body)
           .join("") || row.body;
     return row;
   }
-  private save(
-    key: string,
-    result: CachedResponse,
-    ttl: number,
-    etag = "",
-    modified = "",
-  ) {
+  private save(key: string, result: CachedResponse, ttl: number, etag = "", modified = "") {
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
         "INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?,?,?,?)",
@@ -121,19 +107,14 @@ export class SharedFetch extends DurableObject<Env> {
         "DELETE FROM cache_parts WHERE key IN (SELECT key FROM cache WHERE expires<?)",
         Date.now() - 7 * 86400_000,
       );
-      this.ctx.storage.sql.exec(
-        "DELETE FROM cache WHERE expires<?",
-        Date.now() - 7 * 86400_000,
-      );
+      this.ctx.storage.sql.exec("DELETE FROM cache WHERE expires<?", Date.now() - 7 * 86400_000);
     });
   }
   async embeddings(texts: string[]): Promise<number[][]> {
     if (!this.env.AI) throw new Error("Workers AI is not configured");
     if (texts.length > 32 || texts.some((t) => t.length > 2000))
       throw new Error("Embedding batch limit exceeded");
-    const keys = await Promise.all(
-      texts.map((t) => hash(`${model}:${POOLING}:${t}`)),
-    );
+    const keys = await Promise.all(texts.map((t) => hash(`${model}:${POOLING}:${t}`)));
     const promises: Promise<number[]>[] = [];
     const missing: {
       key: string;
@@ -144,10 +125,7 @@ export class SharedFetch extends DurableObject<Env> {
     for (let i = 0; i < texts.length; i++) {
       const key = keys[i];
       const row = this.ctx.storage.sql
-        .exec<{ vector: ArrayBuffer | string }>(
-          "SELECT vector FROM embeddings WHERE hash=?",
-          key,
-        )
+        .exec<{ vector: ArrayBuffer | string }>("SELECT vector FROM embeddings WHERE hash=?", key)
         .toArray()[0];
       if (row) {
         const vector =
@@ -176,11 +154,7 @@ export class SharedFetch extends DurableObject<Env> {
           text: missing.map((m) => m.text),
           pooling: POOLING,
         });
-        if (
-          !("data" in result) ||
-          !result.data ||
-          result.data.length !== missing.length
-        )
+        if (!("data" in result) || !result.data || result.data.length !== missing.length)
           throw new Error("Embedding response has the wrong shape");
         for (let i = 0; i < missing.length; i++) {
           const values = result.data[i];
@@ -227,11 +201,7 @@ export class SharedFetch extends DurableObject<Env> {
     this.mailInflight.set(key, work);
     return work;
   }
-  async get(
-    input: string,
-    accept = "application/json",
-    ttl = 900,
-  ): Promise<CachedResponse> {
+  async get(input: string, accept = "application/json", ttl = 900): Promise<CachedResponse> {
     const url = publicUrl(input);
     const key = `${accept}:${url}`;
     const cached = this.cached(key);
@@ -303,8 +273,7 @@ export class SharedFetch extends DurableObject<Env> {
           await response.body?.cancel();
           const now = Date.now();
           const etag = response.headers.get("etag") ?? cached.etag;
-          const modified =
-            response.headers.get("last-modified") ?? cached.modified;
+          const modified = response.headers.get("last-modified") ?? cached.modified;
           this.ctx.storage.sql.exec(
             "UPDATE cache SET fetchedAt=?, expires=?, etag=?, modified=? WHERE key=?",
             now,
@@ -316,14 +285,11 @@ export class SharedFetch extends DurableObject<Env> {
           return { ...cached, fetchedAt: now };
         }
         const githubRateLimited =
-          response.status === 403 &&
-          response.headers.get("x-ratelimit-remaining") === "0";
+          response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0";
         if (
           !response.ok &&
           (usedAuth || !this.env.GITHUB_TOKEN) &&
-          (response.status === 429 ||
-            githubRateLimited ||
-            response.headers.has("retry-after"))
+          (response.status === 429 || githubRateLimited || response.headers.has("retry-after"))
         ) {
           let seconds = 60;
           const retryAfter = response.headers.get("retry-after");
@@ -338,8 +304,7 @@ export class SharedFetch extends DurableObject<Env> {
           this.ctx.storage.sql.exec("DELETE FROM backoff");
           this.ctx.storage.sql.exec(
             "INSERT INTO backoff VALUES (?)",
-            Date.now() +
-              Math.min(86400, Number.isFinite(seconds) ? seconds : 60) * 1000,
+            Date.now() + Math.min(86400, Number.isFinite(seconds) ? seconds : 60) * 1000,
           );
         }
         if (!response.ok) {
@@ -370,20 +335,16 @@ export class SharedFetch extends DurableObject<Env> {
             }
           }
           const rem = response.headers.get("x-ratelimit-remaining");
-          if (response.status === 403 && rem !== null)
-            detail += ` [ratelimit-remaining=${rem}]`;
+          if (response.status === 403 && rem !== null) detail += ` [ratelimit-remaining=${rem}]`;
           throw new Failure({
             message: `Upstream ${url.hostname} returned ${response.status}${detail}`,
-            retryable:
-              response.status >= 500 && !response.headers.has("retry-after"),
+            retryable: response.status >= 500 && !response.headers.has("retry-after"),
           });
         }
         // Bound decoded bodies too: compressed Content-Length is not a memory limit.
         let body = "",
           bytes = 0;
-        const binary = (response.headers.get("content-type") ?? "").includes(
-          "pdf",
-        );
+        const binary = (response.headers.get("content-type") ?? "").includes("pdf");
         if (response.body) {
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
@@ -394,9 +355,7 @@ export class SharedFetch extends DurableObject<Env> {
               if (item.done) break;
               bytes += item.value.byteLength;
               if (bytes > 8 * 1024 * 1024)
-                throw new Error(
-                  "Source exceeds 8 MiB; narrow the page or date window",
-                );
+                throw new Error("Source exceeds 8 MiB; narrow the page or date window");
               if (binary) parts.push(item.value);
               else body += decoder.decode(item.value, { stream: true });
             }
@@ -423,9 +382,7 @@ export class SharedFetch extends DurableObject<Env> {
         return result;
       },
       catch: (cause) =>
-        cause instanceof Failure
-          ? cause
-          : new Failure({ message: String(cause) }),
+        cause instanceof Failure ? cause : new Failure({ message: String(cause) }),
     }).pipe(Effect.timeout("30 seconds"));
     // Acquire origin slot per attempt so retry backoff never starves other requests.
     const pending = Effect.runPromise(
@@ -435,8 +392,7 @@ export class SharedFetch extends DurableObject<Env> {
           Effect.retry({
             times: 2,
             schedule: Schedule.exponential("1 second"),
-            while: (error) =>
-              error instanceof Failure && error.retryable === true,
+            while: (error) => error instanceof Failure && error.retryable === true,
           }),
         ),
     ).finally(() => this.inflight.delete(key));
@@ -460,9 +416,7 @@ export async function sharedFetch(
 ): Promise<CachedResponse> {
   const parsed = publicUrl(url);
   const edge =
-    typeof caches !== "undefined"
-      ? (caches as unknown as { default?: Cache }).default
-      : undefined;
+    typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
   const cacheKey = edge && ttl > 0 ? edgeCacheKey(parsed.href, accept) : null;
   if (edge && cacheKey) {
     try {
@@ -479,16 +433,9 @@ export async function sharedFetch(
       // Fall through to durable shared cache on edge cache errors.
     }
   }
-  const result = await fetchClient(env, parsed.origin).get(
-    parsed.href,
-    accept,
-    ttl,
-  );
+  const result = await fetchClient(env, parsed.origin).get(parsed.href, accept, ttl);
   if (edge && cacheKey && result.status === 200) {
-    const remaining = Math.max(
-      1,
-      Math.floor(ttl - (Date.now() - result.fetchedAt) / 1000),
-    );
+    const remaining = Math.max(1, Math.floor(ttl - (Date.now() - result.fetchedAt) / 1000));
     try {
       await edge.put(
         cacheKey,

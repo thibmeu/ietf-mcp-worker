@@ -74,11 +74,7 @@ export type AdminReport = {
   cloudflare: CfAnalytics;
 };
 
-async function runGraphql(
-  token: string,
-  query: string,
-  variables: Record<string, unknown>,
-) {
+async function runGraphql(token: string, query: string, variables: Record<string, unknown>) {
   const res = await fetch(CF_GRAPHQL, {
     method: "POST",
     headers: {
@@ -178,8 +174,7 @@ async function fetchCfAnalytics(env: Env, days: number): Promise<CfAnalytics> {
         .join("; ");
       body = await runGraphql(env.CF_API_TOKEN, FALLBACK_QUERY, vars);
     }
-    const acct = body.data?.viewer?.accounts?.[0] as
-      Record<string, any[]> | undefined;
+    const acct = body.data?.viewer?.accounts?.[0] as Record<string, any[]> | undefined;
     if (!acct) {
       return {
         configured: true,
@@ -264,15 +259,9 @@ async function fetchCfAnalytics(env: Env, days: number): Promise<CfAnalytics> {
         });
         cur.cpuTimeUs += cpu;
         if (typeof r.quantiles?.memoryUsageBytesP50 === "number")
-          cur.memoryP50Bytes = Math.max(
-            cur.memoryP50Bytes ?? 0,
-            r.quantiles.memoryUsageBytesP50,
-          );
+          cur.memoryP50Bytes = Math.max(cur.memoryP50Bytes ?? 0, r.quantiles.memoryUsageBytesP50);
         if (typeof r.quantiles?.memoryUsageBytesP99 === "number")
-          cur.memoryP99Bytes = Math.max(
-            cur.memoryP99Bytes ?? 0,
-            r.quantiles.memoryUsageBytesP99,
-          );
+          cur.memoryP99Bytes = Math.max(cur.memoryP99Bytes ?? 0, r.quantiles.memoryUsageBytesP99);
       }
     }
     let maxStoredBytes: number | null = null;
@@ -305,9 +294,7 @@ async function fetchCfAnalytics(env: Env, days: number): Promise<CfAnalytics> {
         subrequests: wSub,
         cpuP50Us: p50Max,
         cpuP99Us: p99Max,
-        byStatus: [...byStatus.values()].sort(
-          (a, b) => b.requests - a.requests,
-        ),
+        byStatus: [...byStatus.values()].sort((a, b) => b.requests - a.requests),
       },
       durableObjects: {
         requests: doReq,
@@ -333,10 +320,7 @@ async function fetchCfAnalytics(env: Env, days: number): Promise<CfAnalytics> {
   }
 }
 
-export async function adminReport(
-  env: Env,
-  daysInput = 7,
-): Promise<AdminReport> {
+export async function adminReport(env: Env, daysInput = 7): Promise<AdminReport> {
   const windowDays = daysInput === 1 || daysInput === 30 ? daysInput : 7;
   const registry = corpusClient(env, "_registry");
   const [listed, quotaRows, vectorize, cloudflare] = await Promise.all([
@@ -423,9 +407,7 @@ export async function adminReport(
       }
     }),
   );
-  corpora.sort(
-    (a, b) => (b.requests ?? 0) - (a.requests ?? 0) || b.dbBytes - a.dbBytes,
-  );
+  corpora.sort((a, b) => (b.requests ?? 0) - (a.requests ?? 0) || b.dbBytes - a.dbBytes);
 
   const totals = corpora.reduce(
     (acc, c) => ({
@@ -476,9 +458,7 @@ export function renderAdminHtml(r: AdminReport): string {
   const cf = r.cloudflare;
   const windowLinks = [1, 7, 30]
     .map((d) =>
-      d === r.windowDays
-        ? `<strong>${d}d</strong>`
-        : `<a href="/admin?days=${d}">${d}d</a>`,
+      d === r.windowDays ? `<strong>${d}d</strong>` : `<a href="/admin?days=${d}">${d}d</a>`,
     )
     .join(" &middot; ");
 

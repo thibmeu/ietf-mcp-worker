@@ -1,0 +1,9 @@
+{
+  "ignorePatterns": [
+    "skills/**",
+    "src/skills.json",
+    "tests/fixtures/**",
+    "dist/**",
+    "package-lock.json"
+  ]
+}
