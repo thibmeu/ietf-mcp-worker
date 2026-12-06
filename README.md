@@ -10,10 +10,11 @@ Based on [mnot/ietf-llm](https://github.com/mnot/ietf-llm) (`10465d5f`) and its
 
 ## Endpoints
 
-- **`/mcp`** — Hybrid MCP (default): 13 core direct tools (no Dynamic Worker
-  needed for routine lookups) plus `search` and `execute` (sandboxed JavaScript
-  calling `ietf.call(op, args)` for multi-step queries and specialized tools
-  such as `meeting_agenda`, `summarize`, and `list_topics`).
+- **`/mcp`** — Hybrid MCP (default): 16 core direct tools (including
+  `meeting_agenda`, `get_group_info`, and `format_ietf_comments` — no Dynamic
+  Worker needed for routine lookups or reviews) plus `search` and `execute`
+  (sandboxed JavaScript calling `ietf.call(op, args)` for multi-step queries and
+  specialized tools such as `summarize` and `list_topics`).
 - **`/mcp/classic`** — All direct tools without Code Mode.
 - **`/admin/*`** — Operator routes protected by Cloudflare Access
   (`ctx.access.getIdentity()`, optionally pinned via `OPERATOR_EMAIL` and

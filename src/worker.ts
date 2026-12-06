@@ -50,6 +50,9 @@ const DIRECT_IN_CODE_MODE = [
   "read_file_section",
   "get_draft",
   "get_rfc_info",
+  "get_group_info",
+  "meeting_agenda",
+  "format_ietf_comments",
   "gather_status",
   "start_gather",
   "read_ietf_interpretation_norms",
@@ -422,6 +425,28 @@ export async function mcp(
         }),
       );
   }
+  server.registerPrompt(
+    "ietf-comments",
+    {
+      description:
+        "Review an Internet-Draft and emit Discuss/Comments/Nits in mnot/ietf-comments Markdown format",
+    },
+    async () => ({
+      messages: [
+        {
+          role: "user",
+          content: {
+            type: "text",
+            text: [
+              "Before writing a review, read read_skill('ietf-reviewing/SKILL.md') and read_ietf_participation_norms().",
+              "Keep every point concise, direct, and actionable (state what the document says, why it matters, and what change or decision is needed; reference relevant RFCs/sections).",
+              "Format the final review with format_ietf_comments (with verifyQuotes: true when quoting the draft) so it conforms to https://github.com/mnot/ietf-comments/blob/main/format.md (## Discuss, ## Comments, ## Nits) and can be validated at https://mnot.github.io/ietf-comments/ or filed directly as GitHub issues.",
+            ].join("\n\n"),
+          },
+        },
+      ],
+    }),
+  );
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

@@ -222,6 +222,42 @@ export type Definition = {
 };
 
 const stripDraftRev = (draft: string) => draft.replace(/-\d{2}$/, "");
+function subscribeUrlFor(
+  subscribe: unknown,
+  listEmail: unknown,
+): string | null {
+  const raw = typeof subscribe === "string" ? subscribe.trim() : "";
+  if (/^https?:\/\//i.test(raw))
+    return raw.replace(
+      /^http:\/\/(www\.ietf\.org|mailman\d*\.ietf\.org)\//i,
+      "https://$1/",
+    );
+  if (/^[^\s@]+@[^\s@]+$/.test(raw)) return `mailto:${raw}?subject=subscribe`;
+  const email = typeof listEmail === "string" ? listEmail.trim() : "";
+  const ietfList = /^([a-z0-9][a-z0-9._-]+)@ietf\.org$/i.exec(email)?.[1];
+  if (ietfList) return `https://www.ietf.org/mailman/listinfo/${ietfList}`;
+  return null;
+}
+function extractBlockquotes(body: string): string[] {
+  const quotes: string[] = [];
+  let current: string[] = [];
+  for (const line of body.split("\n")) {
+    const m = /^>\s?(.*)$/.exec(line);
+    if (m) {
+      if (m[1].trim()) current.push(m[1].trim());
+    } else if (current.length) {
+      quotes.push(current.join(" "));
+      current = [];
+    }
+  }
+  if (current.length) quotes.push(current.join(" "));
+  return quotes;
+}
+const normalizeWs = (s: string) => s.replace(/\s+/g, " ").trim();
+const CommentEntry = z.object({
+  title: z.string().min(1).max(200),
+  body: z.string().min(1).max(12000),
+});
 function localDate(iso: string, timeZone: string): string | undefined {
   const d = new Date(iso);
   if (Number.isNaN(d.valueOf())) return undefined;
@@ -987,9 +1023,12 @@ export function definitions(
     },
     meeting_agenda: {
       description:
-        "Live sessions at one IETF meeting (or interim) from Datatracker, filtered by group acronyms and/or venue-local date. Times are UTC plus the venue timeZone.",
+        "Live sessions at one IETF meeting (or interim) from Datatracker plus the official Datatracker agendaUrl to open in a browser. Omit meeting to resolve the current or next IETF meeting automatically. Filterable by group acronyms and/or venue-local date.",
       schema: z.object({
-        meeting: z.string().regex(/^(\d{1,4}|interim-\d{4}-[a-z0-9-]+-\d{2})$/),
+        meeting: z
+          .string()
+          .regex(/^(\d{1,4}|interim-\d{4}-[a-z0-9-]+-\d{2})$/)
+          .optional(),
         groups: z
           .array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$/))
           .max(50)
@@ -998,33 +1037,67 @@ export function definitions(
       }),
       openWorld: true,
       run: async (a) => {
-        const source = `${DT}/meeting/${a.meeting}/agenda.json`;
+        let meeting = a.meeting;
+        let autoTimeZone: string | undefined;
+        if (!meeting) {
+          const cutoff = new Date(Date.now() - 7 * 86400_000)
+            .toISOString()
+            .slice(0, 10);
+          const listRes = await sharedFetch(
+            env,
+            api("meeting/meeting", {
+              type: "ietf",
+              date__gte: cutoff,
+              limit: "10",
+            }),
+            "application/json",
+            3600,
+          );
+          const upcoming = (
+            parsePage(listRes.body).rows as {
+              number?: string;
+              date?: string;
+              time_zone?: string;
+            }[]
+          )
+            .filter((m) => m.number && m.date)
+            .sort((x, y) => String(x.date).localeCompare(String(y.date)))[0];
+          if (!upcoming?.number)
+            throw new UserError(
+              `No current or upcoming IETF meeting found; see ${DT}/meeting/upcoming`,
+            );
+          meeting = String(upcoming.number);
+          autoTimeZone = upcoming.time_zone || undefined;
+        }
+        const source = `${DT}/meeting/${meeting}/agenda.json`;
         const [agendaOutcome, metaOutcome] = await Promise.allSettled([
           sharedFetch(env, source, "application/json", 300),
-          sharedFetch(
-            env,
-            api("meeting/meeting", { number: a.meeting }),
-            "application/json",
-            86400,
-          ),
+          autoTimeZone
+            ? Promise.resolve(null)
+            : sharedFetch(
+                env,
+                api("meeting/meeting", { number: meeting }),
+                "application/json",
+                86400,
+              ),
         ]);
         if (agendaOutcome.status === "rejected") {
           const error = agendaOutcome.reason;
           if (/\breturned 404\b/.test(String(error))) {
-            const label = /^\d+$/.test(a.meeting)
-              ? `IETF ${a.meeting}`
-              : a.meeting;
-            throw new UserError(`No published agenda for ${label}`);
+            const label = /^\d+$/.test(meeting) ? `IETF ${meeting}` : meeting;
+            throw new UserError(
+              `No published agenda for ${label}; see ${DT}/meeting/${meeting}/agenda/ or ${DT}/meeting/upcoming`,
+            );
           }
           throw error;
         }
         const agendaRes = agendaOutcome.value;
         const metaObj =
-          metaOutcome.status === "fulfilled"
+          metaOutcome.status === "fulfilled" && metaOutcome.value
             ? (parsePage(metaOutcome.value.body).rows[0] as
                 { time_zone?: string } | undefined)
             : undefined;
-        const timeZone = metaObj?.time_zone || "UTC";
+        const timeZone = autoTimeZone || metaObj?.time_zone || "UTC";
         type AgendaRow = {
           objtype?: string;
           status?: string;
@@ -1041,8 +1114,8 @@ export function definitions(
           AgendaRow[] | Record<string, AgendaRow[]>;
         const rows: AgendaRow[] = Array.isArray(raw)
           ? raw
-          : Array.isArray(raw?.[a.meeting])
-            ? raw[a.meeting]
+          : Array.isArray(raw?.[meeting])
+            ? raw[meeting]
             : ((Object.values(raw ?? {}).find(Array.isArray) as
                 AgendaRow[] | undefined) ?? []);
         const liveRows = rows.filter(
@@ -1085,8 +1158,13 @@ export function definitions(
           );
         const MAX_SESSIONS = 100;
         const truncated = matched.length > MAX_SESSIONS;
+        const agendaUrl = wanted?.length
+          ? `${DT}/meeting/${meeting}/agenda/?show=${encodeURIComponent(wanted.join(","))}`
+          : `${DT}/meeting/${meeting}/agenda/`;
         return {
-          meeting: a.meeting,
+          meeting,
+          agendaUrl,
+          upcomingMeetingsUrl: `${DT}/meeting/upcoming`,
           timeZone,
           sessions: truncated ? matched.slice(0, MAX_SESSIONS) : matched,
           notFound,
@@ -1103,10 +1181,151 @@ export function definitions(
     },
     get_group_info: {
       description:
-        "Current chartered group metadata from Datatracker, not evidence of discussion or consensus.",
+        "Current chartered group or public IETF mailing list metadata from Datatracker/Mailarchive, including clickable mailing list subscribeUrl and archiveUrl. Not evidence of discussion or consensus.",
       schema: z.object({ group: Name }),
       openWorld: true,
-      run: async (a) => live(api("group/group", { acronym: a.group })),
+      run: async (a) => {
+        const page = await live(api("group/group", { acronym: a.group }));
+        if (page.items.length)
+          return {
+            ...page,
+            items: page.items.map((g) => ({
+              ...g,
+              aboutUrl: `${DT}/group/${g.acronym ?? a.group}/about/`,
+              listEmail: g.list_email ?? null,
+              subscribeUrl: subscribeUrlFor(g.list_subscribe, g.list_email),
+              archiveUrl: g.list_archive ?? null,
+            })),
+          };
+        // Standalone public IETF mailing list (not a chartered group, e.g. ai-in-standards).
+        try {
+          const res = await sharedFetch(
+            env,
+            `https://mailarchive.ietf.org/api/v1/stats/msg_counts/?list=${encodeURIComponent(a.group)}`,
+            "application/json",
+            300,
+          );
+          const data = JSON.parse(res.body) as {
+            msg_counts?: Record<string, number>;
+          };
+          if (Object.hasOwn(data.msg_counts ?? {}, a.group))
+            return {
+              ...page,
+              items: [
+                {
+                  acronym: a.group,
+                  kind: "mailing_list",
+                  listEmail: `${a.group}@ietf.org`,
+                  subscribeUrl: `https://www.ietf.org/mailman/listinfo/${a.group}`,
+                  archiveUrl: `https://mailarchive.ietf.org/arch/browse/${a.group}/`,
+                  messageCount: data.msg_counts![a.group],
+                },
+              ],
+            };
+        } catch (err) {
+          if (!/\breturned 404\b/.test(String(err))) throw err;
+        }
+        return page;
+      },
+    },
+    format_ietf_comments: {
+      description:
+        "Format and validate draft review comments (Discuss, Comments, Nits) in mnot/ietf-comments Markdown format (https://github.com/mnot/ietf-comments) for direct GitHub issue filing or Datatracker submission. Optionally checks > blockquotes against the draft text.",
+      schema: z.object({
+        draft: z.string().regex(/^draft-[a-z0-9-]+$/),
+        title: z.string().min(1).max(200).optional(),
+        reviewer: z.string().min(1).max(120).optional(),
+        cc: z
+          .string()
+          .regex(/^@?[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/)
+          .optional(),
+        intro: z.string().max(4000).optional(),
+        discuss: z.array(CommentEntry).max(50).default([]),
+        comments: z.array(CommentEntry).max(100).default([]),
+        nits: z.array(CommentEntry).max(100).default([]),
+        verifyQuotes: z.boolean().default(false),
+        corpus: Name.optional(),
+      }),
+      openWorld: false,
+      run: async (a) => {
+        const warnings: string[] = [];
+        if (!/-\d{2}$/.test(a.draft))
+          warnings.push(
+            "Draft name omits a -NN revision suffix; ietf-comments expects the reviewed revision (e.g. draft-example-03).",
+          );
+        const heading =
+          a.title ??
+          (a.reviewer
+            ? `${a.reviewer} comments for ${a.draft}`
+            : `Review of ${a.draft}`);
+        const lines: string[] = [`# ${heading}`];
+        if (a.cc) lines.push(`CC @${a.cc.replace(/^@/, "")}`);
+        if (a.intro?.trim()) lines.push("", a.intro.trim());
+        const groups: [string, z.infer<typeof CommentEntry>[]][] = [
+          ["Discuss", a.discuss],
+          ["Comments", a.comments],
+          ["Nits", a.nits],
+        ];
+        for (const [label, entries] of groups) {
+          if (!entries.length) continue;
+          lines.push("", `## ${label}`);
+          for (const entry of entries)
+            lines.push("", `### ${entry.title.trim()}`, "", entry.body.trim());
+        }
+        const total = a.discuss.length + a.comments.length + a.nits.length;
+        if (total === 0)
+          warnings.push(
+            "Review has no discuss, comments, or nits entries yet.",
+          );
+        let quotesChecked = 0;
+        const quotesUnmatched: {
+          section: string;
+          title: string;
+          quote: string;
+        }[] = [];
+        if (a.verifyQuotes && total > 0) {
+          const doc = (await readDraft({
+            corpus: a.corpus,
+            id: a.draft,
+            start: 1,
+            lines: 50000,
+          })) as { text: string };
+          const haystack = normalizeWs(doc.text);
+          for (const [label, entries] of groups) {
+            for (const entry of entries) {
+              for (const q of extractBlockquotes(entry.body)) {
+                quotesChecked++;
+                if (!haystack.includes(normalizeWs(q)))
+                  quotesUnmatched.push({
+                    section: label,
+                    title: entry.title,
+                    quote: q.slice(0, 200),
+                  });
+              }
+            }
+          }
+          if (quotesUnmatched.length)
+            warnings.push(
+              `${quotesUnmatched.length} of ${quotesChecked} blockquote(s) did not match the draft text verbatim.`,
+            );
+        }
+        return {
+          draft: a.draft,
+          markdown: `${lines.join("\n")}\n`,
+          counts: {
+            discuss: a.discuss.length,
+            comments: a.comments.length,
+            nits: a.nits.length,
+            total,
+          },
+          warnings,
+          ...(a.verifyQuotes ? { quotesChecked, quotesUnmatched } : {}),
+          formatUrl:
+            "https://github.com/mnot/ietf-comments/blob/main/format.md",
+          validatorUrl: "https://mnot.github.io/ietf-comments/",
+          cliHint: `ietf-comments -g <owner/repo> ${a.draft}-review.md -a`,
+        };
+      },
     },
     list_milestones: {
       description:

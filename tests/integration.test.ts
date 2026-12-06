@@ -251,6 +251,9 @@ describe("public MCP", () => {
       "read_file_section",
       "get_draft",
       "get_rfc_info",
+      "get_group_info",
+      "meeting_agenda",
+      "format_ietf_comments",
       "gather_status",
       "start_gather",
       "read_ietf_interpretation_norms",
@@ -2688,5 +2691,174 @@ describe("audit hardening", () => {
       env,
     );
     expect(timed.headers.get("server-timing")).toMatch(/^mcp;dur=\d+\.\d+$/);
+  });
+
+  it("supports meaningful IETF participation: i-d-template guidance, official agenda URL, auto-meeting, subscribeUrl, and ietf-comments formatting", async () => {
+    // 1. Server instructions guide users to i-d-template, -00 problem framing, concise drafting, and ietf-comments.
+    const init = await rpc("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "test", version: "0.1.0" },
+    });
+    expect(init.body.result.instructions).toContain(
+      "https://github.com/martinthomson/i-d-template",
+    );
+    expect(init.body.result.instructions).toContain("-00");
+    expect(init.body.result.instructions).toContain(
+      "https://github.com/mnot/ietf-comments",
+    );
+    const prompts = await rpc("prompts/list", {});
+    expect(prompts.body.result.prompts.map((p: any) => p.name)).toContain(
+      "ietf-comments",
+    );
+
+    const defs = definitions(env);
+    const dt = fetchMock.get("https://datatracker.ietf.org");
+    const ma = fetchMock.get("https://mailarchive.ietf.org");
+
+    // 2. meeting_agenda auto-resolves current/upcoming IETF meeting and returns official agendaUrl.
+    const cutoff = new Date(Date.now() - 7 * 86400_000)
+      .toISOString()
+      .slice(0, 10);
+    dt.intercept({
+      path: `/api/v1/meeting/meeting/?date__gte=${cutoff}&limit=10&type=ietf`,
+    }).reply(
+      200,
+      JSON.stringify({
+        objects: [
+          { number: "129", date: "2027-07-17", time_zone: "Europe/Berlin" },
+          {
+            number: "128",
+            date: "2027-03-06",
+            time_zone: "Asia/Kuala_Lumpur",
+          },
+        ],
+      }),
+    );
+    dt.intercept({ path: "/meeting/128/agenda.json" }).reply(
+      200,
+      JSON.stringify([
+        {
+          objtype: "session",
+          status: "sched",
+          group: { acronym: "httpbis" },
+          name: "HTTP",
+          start: "2027-03-08T01:30:00Z",
+          duration: "2:00:00",
+          location: "Hall A",
+          agenda:
+            "https://datatracker.ietf.org/meeting/128/materials/agenda-128-httpbis",
+        },
+      ]),
+    );
+    const autoAgenda = (await invoke(defs, "meeting_agenda", {
+      groups: ["httpbis"],
+    })) as any;
+    expect(autoAgenda).toMatchObject({
+      meeting: "128",
+      timeZone: "Asia/Kuala_Lumpur",
+      agendaUrl:
+        "https://datatracker.ietf.org/meeting/128/agenda/?show=httpbis",
+      upcomingMeetingsUrl: "https://datatracker.ietf.org/meeting/upcoming",
+    });
+
+    // 3. get_group_info returns clickable subscribeUrl for W3C mailto lists, IETF Mailman lists, and standalone lists.
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=httpbis&limit=100",
+    }).reply(
+      200,
+      JSON.stringify({
+        objects: [
+          {
+            acronym: "httpbis",
+            name: "HTTP",
+            list_email: "ietf-http-wg@w3.org",
+            list_subscribe: "ietf-http-wg-request@w3.org",
+            list_archive: "https://lists.w3.org/Archives/Public/ietf-http-wg/",
+          },
+        ],
+      }),
+    );
+    const httpbisInfo = (await invoke(defs, "get_group_info", {
+      group: "httpbis",
+    })) as any;
+    expect(httpbisInfo.items[0]).toMatchObject({
+      aboutUrl: "https://datatracker.ietf.org/group/httpbis/about/",
+      listEmail: "ietf-http-wg@w3.org",
+      subscribeUrl: "mailto:ietf-http-wg-request@w3.org?subject=subscribe",
+      archiveUrl: "https://lists.w3.org/Archives/Public/ietf-http-wg/",
+    });
+
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=ai-in-standards&limit=100",
+    }).reply(200, JSON.stringify({ objects: [] }));
+    ma.intercept({
+      path: "/api/v1/stats/msg_counts/?list=ai-in-standards",
+    }).reply(200, JSON.stringify({ msg_counts: { "ai-in-standards": 146 } }));
+    const listInfo = (await invoke(defs, "get_group_info", {
+      group: "ai-in-standards",
+    })) as any;
+    expect(listInfo.items[0]).toMatchObject({
+      acronym: "ai-in-standards",
+      kind: "mailing_list",
+      listEmail: "ai-in-standards@ietf.org",
+      subscribeUrl: "https://www.ietf.org/mailman/listinfo/ai-in-standards",
+      archiveUrl: "https://mailarchive.ietf.org/arch/browse/ai-in-standards/",
+    });
+
+    // 4. format_ietf_comments emits valid mnot/ietf-comments Markdown and verifies > blockquotes.
+    fetchMock
+      .get("https://www.ietf.org")
+      .intercept({ path: "/archive/id/draft-example-review-02.txt" })
+      .reply(
+        200,
+        "1. Introduction\nClients MUST validate the token signature before reuse.\n",
+      );
+    const review = (await invoke(defs, "format_ietf_comments", {
+      draft: "draft-example-review-02",
+      reviewer: "SECDIR",
+      cc: "thibmeu",
+      intro: "Not Ready; one blocking replay issue below.",
+      discuss: [
+        {
+          title: "Replay protection missing",
+          body: "> Clients MUST validate the token signature before reuse.\n\nSection 1 omits replay window bounds.",
+        },
+      ],
+      comments: [
+        {
+          title: "Unmatched quote check",
+          body: "> This sentence does not exist in the draft.\n\nClarify lifetime.",
+        },
+      ],
+      nits: [{ title: "Typo", body: "s/recieve/receive/" }],
+      verifyQuotes: true,
+    })) as any;
+    expect(review.markdown).toContain(
+      "# SECDIR comments for draft-example-review-02\nCC @thibmeu",
+    );
+    expect(review.markdown).toContain(
+      "## Discuss\n\n### Replay protection missing",
+    );
+    expect(review.markdown).toContain(
+      "## Comments\n\n### Unmatched quote check",
+    );
+    expect(review.markdown).toContain("## Nits\n\n### Typo");
+    expect(review.counts).toEqual({
+      discuss: 1,
+      comments: 1,
+      nits: 1,
+      total: 3,
+    });
+    expect(review.quotesChecked).toBe(2);
+    expect(review.quotesUnmatched).toHaveLength(1);
+    expect(review.validatorUrl).toBe("https://mnot.github.io/ietf-comments/");
+
+    // Missing -NN revision suffix produces an explicit format warning.
+    const noRev = (await invoke(defs, "format_ietf_comments", {
+      draft: "draft-example-review",
+      comments: [{ title: "Clarify scope", body: "State goals in Section 1." }],
+    })) as any;
+    expect(noRev.warnings[0]).toContain("-NN revision suffix");
   });
 });

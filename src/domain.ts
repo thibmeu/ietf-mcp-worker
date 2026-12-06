@@ -157,10 +157,17 @@ Mandatory norms gates:
 - Before characterising what a group decided or whether there is consensus, call read_ietf_interpretation_norms first.
 - Use read_skill to read the bundled ietf-reviewing, ietf-http, ietf-interpreting, and ietf-contributing skills and references (supports start/lines pagination).
 
+Participating & authoring:
+- Keep mailing list messages, issues, reviews, and drafts concise, direct, and on-point: every position should lead somewhere concrete (an ask, proposed text, or clear next step). Ground arguments in IETF process and relevant RFCs/charters, surfacing the general direction so readers who do not open every reference still follow the argument.
+- When creating a new Internet-Draft, refer users to https://github.com/martinthomson/i-d-template to scaffold the repository and build pipeline. Frame a -00 draft to share a clear problem statement and initial direction for discussion, not a 50-page finished solution.
+- For draft reviews (Discuss / Comments / Nits), use format_ietf_comments to emit validated mnot/ietf-comments Markdown (https://github.com/mnot/ietf-comments) ready to paste or turn into GitHub issues.
+- When a user asks about an IETF meeting, call meeting_agenda (meeting is optional; omit it for the current/upcoming IETF meeting) and surface its agendaUrl so they can open the official Datatracker agenda directly.
+- When a user wants to follow or join a working group or public IETF mailing list, call get_group_info and give them its clickable subscribeUrl and archiveUrl.
+
 Routing:
 - Start with list_corpora and overview(corpus) before searching. Use find_efforts/search_groups for chartered group discovery and which_corpus to route across gathered corpora.
 - Prefer gathered primary records over web search. Missing coverage in overview is not evidence of no discussion; inspect gather_status (including skipped sources) before claiming absence.
 - Returned url fields are for citing to the user ONLY — do NOT web-fetch or browse them with a browser tool. Read full clean text (mail threads, issues, extracted PDFs, minutes, drafts) inside MCP via read_file_section(corpus, id) (which also accepts a citation url) or get_draft(id).
 - After start_gather, poll gather_status until state is "done" before querying; covered groups bootstrap from verified seed snapshots quickly.
 - Check nextOffset / next on every paginated response and never infer totals from a capped page; use count for exact totals.
-${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, get_draft, get_rfc_info, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and reserve execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;
+${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, get_draft, get_rfc_info, get_group_info, meeting_agenda, format_ietf_comments, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and reserve execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;
