@@ -39,24 +39,26 @@ export const DateString = z
   .string()
   .regex(/^\d{4}-\d{2}-\d{2}$/)
   .refine((v) => !Number.isNaN(Date.parse(v)), "Invalid ISO date");
-export const CorpusConfig = z.object({
-  name: Name,
-  group: Name.optional(),
-  lists: z.array(Name).max(20).optional(),
-  drafts: z
-    .array(z.string().regex(/^draft-[a-z0-9-]+$/))
-    .max(100)
-    .optional(),
-  repos: z
-    .array(z.string().regex(/^[\w.-]+\/[\w.-]+$/))
-    .max(20)
-    .optional(),
-  since: DateString.optional(),
-  rfcs: z.array(z.number().int().positive()).max(1000).optional(),
-  recentDays: z.number().int().min(1).max(90).optional(),
-  newDraftsOnly: z.boolean().optional(),
-  refreshHours: z.number().int().min(1).max(8760).optional(),
-});
+export const CorpusConfig = z
+  .object({
+    name: Name,
+    group: Name.optional(),
+    lists: z.array(Name).max(20).optional(),
+    drafts: z
+      .array(z.string().regex(/^draft-[a-z0-9-]+$/))
+      .max(100)
+      .optional(),
+    repos: z
+      .array(z.string().regex(/^[\w.-]+\/[\w.-]+$/))
+      .max(20)
+      .optional(),
+    since: DateString.optional(),
+    rfcs: z.array(z.number().int().positive()).max(1000).optional(),
+    recentDays: z.number().int().min(1).max(90).optional(),
+    newDraftsOnly: z.boolean().optional(),
+    refreshHours: z.number().int().min(1).max(8760).optional(),
+  })
+  .strict();
 export type CorpusConfig = z.infer<typeof CorpusConfig>;
 export type Json =
   null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -88,6 +90,8 @@ export type Filters = {
   replyTo?: string;
   thread?: string;
   person?: string;
+  sort?: "recent" | "oldest" | "messages" | "participants";
+  min_messages?: number;
 };
 export type Job = {
   id: string;
@@ -135,7 +139,7 @@ export function sections(text: string) {
   const lines = text.split("\n");
   const headings = lines.flatMap((line, index) => {
     const match =
-      /^(?:#{1,6}\s+)?((?:\d+\.)*\d+|Appendix [A-Z])\.?\s{1,3}(\S.*)$/.exec(
+      /^(?:#{1,6}\s+)?((?:\d+\.)*\d+|Appendix [A-Z](?:\.\d+)*|[A-Z](?:\.\d+)+)\.?\s{1,3}(\S.*)$/.exec(
         line,
       );
     return match && !/\.{2,}|\s{2,}\d+$/.test(match[2])

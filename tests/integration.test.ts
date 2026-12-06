@@ -1885,15 +1885,13 @@ describe("audit hardening", () => {
       "draft_authors",
     );
 
-    // Public start_gather schema strips since so anonymous callers cannot pin a window.
-    expect(
-      (
-        defs.start_gather.schema.parse({
-          name: "httpbis",
-          since: "2099-01-01",
-        }) as Record<string, unknown>
-      ).since,
-    ).toBeUndefined();
+    // Public start_gather schema rejects unknown keys like since so anonymous callers cannot pin a window.
+    expect(() =>
+      defs.start_gather.schema.parse({
+        name: "httpbis",
+        since: "2099-01-01",
+      }),
+    ).toThrow();
 
     // Unpublished corpus throws on lexical search instead of returning silent [].
     await expect(
@@ -3054,5 +3052,131 @@ describe("audit hardening", () => {
     expect(report.quotas.find((q: any) => q.kind === "execute")).toMatchObject({
       used: 1,
     });
+  });
+
+  it("groups read_digest kind=threads with sort/min_messages, rejects unknown args, and reads appendix subsections", async () => {
+    const wgStub = env.CORPUS.get(env.CORPUS.idFromName("digest-wg"));
+    await runInDurableObject(wgStub, async (_i, s) => {
+      await seedPublished(s, "digest-wg", "v1", [
+        {
+          id: "threads/t1/1",
+          kind: "threads",
+          text: "First msg in busy thread",
+          date: "2026-01-01T10:00:00Z",
+        },
+        {
+          id: "threads/t1/2",
+          kind: "threads",
+          text: "Second msg in busy thread",
+          date: "2026-01-02T10:00:00Z",
+        },
+        {
+          id: "threads/t1/3",
+          kind: "threads",
+          text: "Third msg in busy thread",
+          date: "2026-01-03T10:00:00Z",
+        },
+        {
+          id: "threads/t2/1",
+          kind: "threads",
+          text: "Single recent msg",
+          date: "2026-02-01T10:00:00Z",
+        },
+        {
+          id: "drafts/draft-wg-app-00",
+          kind: "drafts",
+          text: "1. Intro\nIntro text\nAppendix A.  Examples\nTop text\nA.1.  First\nSub one\nA.2.  Second\nSub two\nAppendix B.  More\nEnd",
+          date: "2026-01-15",
+        },
+      ]);
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='t1', title='Busy thread', author='Alice' WHERE id='threads/t1/1'",
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='t1', title='Busy thread', author='Bob' WHERE id='threads/t1/2'",
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='t1', title='Busy thread', author='Carol' WHERE id='threads/t1/3'",
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='t2', title='Recent single', author='Dave' WHERE id='threads/t2/1'",
+      );
+    });
+
+    const defs = definitions(env);
+    // Default sort is recent (t2 then t1) and groups messages into threads.
+    const recent = (await invoke(defs, "read_digest", {
+      corpus: "digest-wg",
+      kind: "threads",
+    })) as any;
+    expect(
+      recent.items.map((t: any) => [t.thread, t.messages, t.participants]),
+    ).toEqual([
+      ["t2", 1, 1],
+      ["t1", 3, 3],
+    ]);
+
+    // sort="messages" and min_messages=2 filters out t2 and ranks busiest first.
+    const busy = (await invoke(defs, "read_digest", {
+      corpus: "digest-wg",
+      kind: "threads",
+      sort: "messages",
+      min_messages: 2,
+    })) as any;
+    expect(busy.items).toHaveLength(1);
+    expect(busy.items[0]).toMatchObject({
+      thread: "t1",
+      subject: "Busy thread",
+      messages: 3,
+      participants: 3,
+    });
+
+    // Rejects thread-only options on non-thread kinds.
+    await expect(
+      invoke(defs, "read_digest", {
+        corpus: "digest-wg",
+        kind: "issues",
+        min_messages: 2,
+      }),
+    ).rejects.toThrow(/kind='threads'/);
+
+    // Rejects unknown arguments on invoke() and over MCP tools/call.
+    await expect(
+      invoke(defs, "overview", { corpus: "digest-wg", bogusArg: true }),
+    ).rejects.toThrow();
+    const badCall = await rpc("tools/call", {
+      name: "overview",
+      arguments: { corpus: "digest-wg", unknown_param: 123 },
+    });
+    expect(badCall.body.result.isError).toBe(true);
+
+    // Appendix outline includes A.1 / A.2, Appendix A spans its subsections, and A.1 extracts cleanly.
+    const outline = (await invoke(defs, "get_draft", {
+      corpus: "digest-wg",
+      id: "draft-wg-app-00",
+      section: "outline",
+    })) as any;
+    expect(outline.outline.map((h: any) => h.section)).toEqual([
+      "1",
+      "Appendix A",
+      "A.1",
+      "A.2",
+      "Appendix B",
+    ]);
+    const appA = (await invoke(defs, "get_draft", {
+      corpus: "digest-wg",
+      id: "draft-wg-app-00",
+      section: "A",
+    })) as any;
+    expect(appA.text).toContain("A.1.  First");
+    expect(appA.text).toContain("Sub two");
+    expect(appA.text).not.toContain("Appendix B");
+    const sub1 = (await invoke(defs, "get_draft", {
+      corpus: "digest-wg",
+      id: "draft-wg-app-00",
+      section: "A.1",
+    })) as any;
+    expect(sub1.text).toContain("Sub one");
+    expect(sub1.text).not.toContain("Sub two");
   });
 });

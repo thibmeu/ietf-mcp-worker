@@ -28,11 +28,15 @@ it("marks bounded reads and ignores table-of-contents entries", () => {
   });
   expect(
     sections(
-      "1. Intro .... 2\n2. Body    14\n1. Intro\nbody\n2. Changes from RFC 9110",
+      "1. Intro .... 2\n2. Body    14\n1. Intro\nbody\n2. Changes from RFC 9110\nAppendix A.  Examples\nA.1.  First Example\nA.1.2.  Nested Detail\nAppendix B.1.  Notes\nA. Not a subsection",
     ),
   ).toEqual([
     { section: "1", title: "Intro", line: 3 },
     { section: "2", title: "Changes from RFC 9110", line: 5 },
+    { section: "Appendix A", title: "Examples", line: 6 },
+    { section: "A.1", title: "First Example", line: 7 },
+    { section: "A.1.2", title: "Nested Detail", line: 8 },
+    { section: "Appendix B.1", title: "Notes", line: 9 },
   ]);
 });
 it("strips mail list footers and short signatures while keeping inline replies below signatures", () => {

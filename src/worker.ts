@@ -336,7 +336,9 @@ export async function mcp(
       {
         description:
           "Discover IETF operations and their input schemas by keyword. Empty query lists available operations.",
-        inputSchema: { query: z.string().max(200).default("") },
+        inputSchema: z
+          .object({ query: z.string().max(200).default("") })
+          .strict(),
         annotations: {
           readOnlyHint: true,
           destructiveHint: false,
@@ -351,7 +353,7 @@ export async function mcp(
       {
         description:
           "Run an async JavaScript function in an isolated Worker for multi-step joins, loops, filtering, or specialized operations discovered via search. Prefer the direct tools for single lookups. Only API: await ietf.call(operationName, args). Example: async () => { const p = await ietf.call('list_corpora', {}); return p.map(x => x.name); }. No network, filesystem, secrets or imports. At most 40 host calls, 10 seconds and 24,000 output characters.",
-        inputSchema: { code: z.string().min(1).max(16000) },
+        inputSchema: z.object({ code: z.string().min(1).max(16000) }).strict(),
         annotations: {
           readOnlyHint: false,
           destructiveHint: false,

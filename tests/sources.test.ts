@@ -85,6 +85,20 @@ it("includes mail, transcripts, polls, resources and governance in group gathers
   expect(tasks.find((t) => t.type === "milestones")?.url).toContain(
     "/api/v1/group/groupmilestone/",
   );
+  expect(tasks.some((t) => t.url.includes("/api/v1/doc/docextresource/"))).toBe(
+    true,
+  );
+  // Default mail window is 24 months when since is omitted.
+  const defaultGroup = initialTasks({
+    name: "webbotauth",
+    group: "webbotauth",
+  });
+  const since = String(
+    defaultGroup.find((t) => t.type === "group")?.data?.since,
+  );
+  const ageDays = (Date.now() - Date.parse(since)) / 86400_000;
+  expect(ageDays).toBeGreaterThan(720);
+  expect(ageDays).toBeLessThan(740);
 });
 it("discovers GitHub organization repos and captures PR review comments and timestamps", async () => {
   const orgRes = await Effect.runPromise(
@@ -185,4 +199,62 @@ it("discovers GitHub organization repos and captures PR review comments and time
     date: "2026-01-02T12:00:00Z",
     text: "[APPROVED]",
   });
+});
+it("falls back to probing ietf-wg-<group> and <group> GitHub orgs when groupextresource has none", async () => {
+  const emptyRes = await Effect.runPromise(
+    processTask({
+      type: "resources",
+      url: "https://datatracker.ietf.org/api/v1/group/groupextresource/?group__acronym=webbotauth",
+      data: { group: "webbotauth" },
+    }).pipe(
+      Effect.provideService(Upstream, {
+        get: () =>
+          Effect.succeed({
+            body: JSON.stringify({ objects: [] }),
+            type: "application/json",
+            status: 200,
+            fetchedAt: 0,
+          }),
+      }),
+    ),
+  );
+  expect(emptyRes.tasks.map((t) => t.data?.org)).toEqual([
+    "ietf-wg-webbotauth",
+    "webbotauth",
+  ]);
+  const orgRepos = await Effect.runPromise(
+    processTask(emptyRes.tasks[1]).pipe(
+      Effect.provideService(Upstream, {
+        get: () =>
+          Effect.succeed({
+            body: JSON.stringify([
+              {
+                full_name: "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+                fork: false,
+                archived: false,
+                has_issues: true,
+              },
+              {
+                full_name: "webbotauth/old",
+                fork: false,
+                archived: true,
+                has_issues: true,
+              },
+              {
+                full_name: "webbotauth/no-issues",
+                fork: false,
+                archived: false,
+                has_issues: false,
+              },
+            ]),
+            type: "application/json",
+            status: 200,
+            fetchedAt: 0,
+          }),
+      }),
+    ),
+  );
+  expect(orgRepos.tasks.map((t) => t.data?.repo)).toEqual([
+    "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+  ]);
 });

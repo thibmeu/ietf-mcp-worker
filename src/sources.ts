@@ -25,7 +25,7 @@ export const api = (path: string, params: Record<string, string> = {}) => {
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const defaultSince = () => {
   const d = new Date();
-  d.setUTCFullYear(d.getUTCFullYear() - 1);
+  d.setUTCFullYear(d.getUTCFullYear() - 2);
   return d.toISOString().slice(0, 10);
 };
 export function initialTasks(config: CorpusConfig): Task[] {
@@ -66,6 +66,11 @@ export function initialTasks(config: CorpusConfig): Task[] {
       {
         type: "resources",
         url: api("group/groupextresource", { group__acronym: config.group }),
+        data: { group: config.group },
+      },
+      {
+        type: "resources",
+        url: api("doc/docextresource", { doc__group__acronym: config.group }),
       },
       {
         type: "poll-list",
@@ -215,8 +220,7 @@ export function processTask(
       return { docs, tasks };
     }
     const page = yield* attempt(async () => parsePage(response.body));
-    if (page.next)
-      tasks.push({ ...task, url: new URL(page.next, task.url).href });
+    let foundGithub = Boolean(task.data?.foundGithub);
     for (const row of page.rows) {
       const title = String(
         row.title ?? row.name ?? row.desc ?? row.id ?? task.type,
@@ -296,7 +300,7 @@ export function processTask(
             tasks.push({
               type: "mail",
               url: list,
-              data: { since: task.data?.since ?? "2025-01-01" },
+              data: { since: task.data?.since ?? defaultSince() },
             });
         }
       } else if (task.type === "charter") {
@@ -369,27 +373,40 @@ export function processTask(
           url: row.value ?? row.url ?? task.url,
           metadata: row,
         });
+        const kindSlug = slug(row.name);
         const link = String(row.value ?? row.url ?? "")
           .trim()
           .replace(/\.git$/, "");
-        const repoMatch = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/.exec(
-          link,
-        );
-        const orgMatch = /^https:\/\/github\.com\/([\w.-]+)\/?$/.exec(link);
-        if (repoMatch)
+        const repoMatch =
+          /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/?$/i.exec(link) ??
+          (kindSlug === "github_repo"
+            ? /^([\w.-]+\/[\w.-]+)$/.exec(link)
+            : null);
+        const orgMatch =
+          /^https?:\/\/github\.com\/([\w.-]+)\/?$/i.exec(link) ??
+          (kindSlug === "github_org" ? /^([\w.-]+)$/.exec(link) : null);
+        if (repoMatch) {
+          foundGithub = true;
           tasks.push({
             type: "github",
             url: `https://api.github.com/repos/${repoMatch[1]}/issues?state=all&per_page=100&page=1`,
             data: { repo: repoMatch[1] },
           });
-        else if (orgMatch)
+        } else if (orgMatch) {
+          foundGithub = true;
           tasks.push({
             type: "github-org",
             url: `https://api.github.com/orgs/${orgMatch[1]}/repos?per_page=100&type=public&page=1`,
             data: { org: orgMatch[1] },
           });
+        }
       } else if (task.type === "github-org") {
-        if (!row.fork && row.full_name)
+        if (
+          !row.fork &&
+          !row.archived &&
+          row.has_issues !== false &&
+          row.full_name
+        )
           tasks.push({
             type: "github",
             url: `https://api.github.com/repos/${row.full_name}/issues?state=all&per_page=100&page=1`,
@@ -545,6 +562,29 @@ export function processTask(
           metadata: row,
         });
       }
+    }
+    if (page.next)
+      tasks.push({
+        ...task,
+        url: new URL(page.next, task.url).href,
+        ...(task.type === "resources"
+          ? { data: { ...task.data, foundGithub } }
+          : {}),
+      });
+    // Fallback when a group has no GitHub org/repo listed in Datatracker groupextresource.
+    if (
+      task.type === "resources" &&
+      !page.next &&
+      !foundGithub &&
+      typeof task.data?.group === "string"
+    ) {
+      const g = task.data.group;
+      for (const org of [`ietf-wg-${g}`, g])
+        tasks.push({
+          type: "github-org",
+          url: `https://api.github.com/orgs/${org}/repos?per_page=100&type=public&page=1`,
+          data: { org },
+        });
     }
     // GitHub pages have no JSON next pointer; a full page needs one more request.
     if (

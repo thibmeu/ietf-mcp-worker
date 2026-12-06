@@ -333,15 +333,23 @@ export class Corpus extends DurableObject<Env> {
           "Daily shared gather budget reached; existing corpora remain readable.",
         );
     }
-    const bare =
+    const bareGroup =
       config.group === config.name &&
       !config.lists?.length &&
       !config.repos?.length &&
       !config.drafts?.length &&
       !config.rfcs?.length &&
       !config.recentDays;
+    const bareList =
+      !config.group &&
+      config.lists?.length === 1 &&
+      config.lists[0] === config.name &&
+      !config.repos?.length &&
+      !config.drafts?.length &&
+      !config.rfcs?.length &&
+      !config.recentDays;
     const seedName =
-      !this.active() && (bare || config.name === "groups")
+      !this.active() && (bareGroup || bareList || config.name === "groups")
         ? config.name === "groups"
           ? "_groups"
           : config.name
@@ -1242,6 +1250,7 @@ export class Corpus extends DurableObject<Env> {
     const clause = where(filters);
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
+    const order = filters.sort === "recent" ? "date DESC, id DESC" : "date, id";
     if (chars !== undefined) {
       const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
       const textExpr =
@@ -1251,7 +1260,7 @@ export class Corpus extends DurableObject<Env> {
       const rows = this.ctx.storage.sql
         .exec<Stored & { partial: number }>(
           `SELECT version,id,kind,title,${textExpr},url,date,author,thread,replyTo,state,labels,metadata,hash
-           FROM documents WHERE version=?${clause.sql} ORDER BY date,id LIMIT ? OFFSET ?`,
+           FROM documents WHERE version=?${clause.sql} ORDER BY ${order} LIMIT ? OFFSET ?`,
           ...(cap === 0 ? [] : [cap, cap]),
           version,
           ...clause.bindings,
@@ -1269,7 +1278,7 @@ export class Corpus extends DurableObject<Env> {
     }
     const rows = this.ctx.storage.sql
       .exec<Stored>(
-        `SELECT * FROM documents WHERE version=?${clause.sql} ORDER BY date,id LIMIT ? OFFSET ?`,
+        `SELECT * FROM documents WHERE version=?${clause.sql} ORDER BY ${order} LIMIT ? OFFSET ?`,
         version,
         ...clause.bindings,
         limit + 1,
@@ -1530,6 +1539,74 @@ export class Corpus extends DurableObject<Env> {
       .toArray();
     return {
       labels: rows.slice(0, limit),
+      ...continuation(rows.length > limit, offset + limit),
+      version,
+    };
+  }
+  threads(filters: Filters = {}) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
+    const clause = where({ ...filters, kind: "threads" });
+    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
+    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
+    const minMessages = Math.max(
+      1,
+      Math.min(10_000, filters.min_messages ?? 1),
+    );
+    const orderBy =
+      filters.sort === "oldest"
+        ? "firstDate ASC, threadKey ASC"
+        : filters.sort === "messages"
+          ? "messages DESC, lastDate DESC, threadKey ASC"
+          : filters.sort === "participants"
+            ? "participants DESC, lastDate DESC, threadKey ASC"
+            : "lastDate DESC, threadKey DESC";
+    const rows = this.ctx.storage.sql
+      .exec<{
+        threadKey: string;
+        subject: string;
+        messages: number;
+        participants: number;
+        firstDate: string;
+        lastDate: string;
+        firstId: string;
+        url: string;
+      }>(
+        `SELECT
+           CASE WHEN thread != '' THEN thread ELSE id END AS threadKey,
+           min(title) AS subject,
+           count(*) AS messages,
+           count(DISTINCT CASE WHEN author != '' THEN author END) AS participants,
+           min(date) AS firstDate,
+           max(date) AS lastDate,
+           min(id) AS firstId,
+           min(url) AS url
+         FROM documents
+         WHERE version=?${clause.sql}
+         GROUP BY threadKey
+         HAVING count(*) >= ?
+         ORDER BY ${orderBy}
+         LIMIT ? OFFSET ?`,
+        version,
+        ...clause.bindings,
+        minMessages,
+        limit + 1,
+        offset,
+      )
+      .toArray();
+    return {
+      items: rows.slice(0, limit).map((r) => ({
+        thread: r.threadKey,
+        subject: r.subject,
+        messages: r.messages,
+        participants: r.participants,
+        firstDate: r.firstDate,
+        lastDate: r.lastDate,
+        firstId: r.firstId,
+        url: r.url,
+      })),
       ...continuation(rows.length > limit, offset + limit),
       version,
     };

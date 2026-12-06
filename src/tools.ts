@@ -254,10 +254,12 @@ function extractBlockquotes(body: string): string[] {
   return quotes;
 }
 const normalizeWs = (s: string) => s.replace(/\s+/g, " ").trim();
-const CommentEntry = z.object({
-  title: z.string().min(1).max(200),
-  body: z.string().min(1).max(12000),
-});
+const CommentEntry = z
+  .object({
+    title: z.string().min(1).max(200),
+    body: z.string().min(1).max(12000),
+  })
+  .strict();
 function localDate(iso: string, timeZone: string): string | undefined {
   const d = new Date(iso);
   if (Number.isNaN(d.valueOf())) return undefined;
@@ -292,12 +294,18 @@ function renderDocument(
     const outline = sections(d.text);
     if (args.section === "outline")
       return { id: d.id, url: d.url, version: d.version, outline };
-    const heading = outline.find((h) => h.section === args.section);
+    const heading = outline.find(
+      (h) =>
+        h.section === args.section || h.section === `Appendix ${args.section}`,
+    );
     if (!heading)
       return { id: d.id, url: d.url, error: "Section not found", outline };
+    const subPrefix = `${heading.section.replace(/^Appendix /, "")}.`;
     const next = outline.find(
       (h) =>
-        h.line > heading.line && !h.section.startsWith(heading.section + "."),
+        h.line > heading.line &&
+        !h.section.startsWith(heading.section + ".") &&
+        !h.section.startsWith(subPrefix),
     );
     return {
       id: d.id,
@@ -659,9 +667,23 @@ export function definitions(
     },
     read_digest: {
       description:
-        "Structured catalogue of issues, pulls, threads, people, meetings, ballots or timeline. Paginated and filterable.",
-      schema: selection,
+        "Structured catalogue of issues, pulls, threads (grouped into threads with message/participant counts), people, meetings, ballots or timeline. Supports sort (recent/oldest; plus messages/participants for threads) and min_messages for threads.",
+      schema: selection.extend({
+        sort: z
+          .enum(["recent", "oldest", "messages", "participants"])
+          .optional(),
+        min_messages: z.number().int().min(1).max(10000).optional(),
+      }),
       run: async (a) => {
+        if (a.kind === "threads") return stub(a.corpus).threads(a);
+        if (
+          a.min_messages !== undefined ||
+          a.sort === "messages" ||
+          a.sort === "participants"
+        )
+          throw new UserError(
+            "min_messages and messages/participants sort apply only when kind='threads'",
+          );
         const page = await stub(a.corpus).query(a, 0);
         return {
           ...page,
@@ -1955,6 +1977,8 @@ export function definitions(
       },
     };
   }
+  for (const def of Object.values(defs))
+    if (def.schema instanceof z.ZodObject) def.schema = def.schema.strict();
   return defs;
 }
 
