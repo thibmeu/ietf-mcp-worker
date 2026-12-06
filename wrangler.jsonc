@@ -5,7 +5,7 @@
   "compatibility_date": "2026-11-14",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
-  "routes": [{ "pattern": "ietf-mcp.thibmeu.com", "custom_domain": true }],
+  "routes": [{ "pattern": "ietf-mcp.thibmeu.com/*", "zone_name": "thibmeu.com" }],
   "vars": {
     "DAILY_EXECUTIONS": "100",
     "DAILY_GATHERS": "20",
