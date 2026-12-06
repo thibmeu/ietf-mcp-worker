@@ -111,32 +111,108 @@ const SEED_CHUNK = 1_000_000;
 const SKIP_KINDS_SQL = [...SKIP_INDEX_KINDS].map((k) => `'${k}'`).join(",");
 const SEARCH_STOP_WORDS = new Set([
   "a",
+  "about",
+  "after",
+  "all",
+  "also",
   "an",
   "and",
+  "any",
   "are",
   "as",
   "at",
   "be",
+  "because",
+  "been",
+  "before",
+  "being",
+  "between",
+  "both",
   "but",
   "by",
+  "can",
+  "could",
+  "did",
+  "do",
+  "does",
+  "each",
+  "few",
   "for",
   "from",
+  "had",
+  "has",
+  "have",
+  "how",
+  "if",
   "in",
   "into",
   "is",
   "it",
+  "its",
+  "just",
+  "like",
+  "many",
+  "may",
+  "might",
+  "more",
+  "most",
+  "much",
+  "must",
+  "no",
   "not",
+  "now",
   "of",
   "on",
+  "only",
   "or",
+  "other",
+  "our",
+  "out",
+  "over",
+  "own",
+  "same",
+  "shall",
+  "should",
+  "so",
+  "some",
+  "such",
+  "than",
   "that",
   "the",
+  "their",
+  "them",
+  "then",
+  "there",
+  "these",
+  "they",
   "this",
+  "those",
+  "through",
   "to",
+  "under",
+  "until",
+  "up",
+  "use",
+  "used",
+  "using",
+  "versus",
+  "very",
   "vs",
   "was",
+  "we",
   "were",
+  "what",
+  "when",
+  "where",
+  "which",
+  "while",
+  "who",
+  "why",
+  "will",
   "with",
+  "would",
+  "you",
+  "your",
 ]);
 
 function searchGroupKey(
@@ -188,6 +264,8 @@ export class Corpus extends DurableObject<Env> {
     leadership: { name: string; role: string; email?: string; affiliation?: string }[];
     seedPeople: SeedPerson[];
     byKey: Map<string, { roles: string[]; affiliation?: string }>;
+    exactAuthors: { author: string; roles: string[] }[];
+    hasMetadataRole: boolean;
   };
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -797,6 +875,16 @@ export class Corpus extends DurableObject<Env> {
         if (m.person) pushRole(`id:${slug(m.person)}`, label);
         if (m.email) pushRole(`email:${slug(m.email).toLowerCase()}`, label);
       }
+      for (const row of this.ctx.storage.sql
+        .exec<{ metadata: string }>(
+          "SELECT metadata FROM documents WHERE version=? AND kind='draft-authors'",
+          version,
+        )
+        .toArray()) {
+        const m = JSON.parse(row.metadata) as { person?: string; email?: string };
+        if (m.person) pushRole(`id:${slug(m.person)}`, "Author");
+        if (m.email) pushRole(`email:${slug(m.email).toLowerCase()}`, "Author");
+      }
       await this.writeDocs(version, peopleDocuments(consolidate(identities, links), rolesByKey));
     }
   }
@@ -1313,9 +1401,11 @@ export class Corpus extends DurableObject<Env> {
       }
     }
 
-    // 2. Datatracker group/role records + consolidated people records (cold-gathered corpora).
+    // 2. Datatracker group/role + doc/documentauthor + consolidated people records (cold-gathered corpora).
     const dtRolesByPerson = new Map<string, string[]>();
     const dtRolesByEmail = new Map<string, string[]>();
+    const dtAffByPerson = new Map<string, string>();
+    const dtAffByEmail = new Map<string, string>();
     const dtRoleRows = this.ctx.storage.sql
       .exec<{ metadata: string }>(
         "SELECT metadata FROM documents WHERE version=? AND kind='roles'",
@@ -1337,6 +1427,30 @@ export class Corpus extends DurableObject<Env> {
       if (["Chair", "Area Director", "Secretary"].includes(role))
         dtRawLeadership.push({ role, personId: pid, email });
     }
+    for (const row of this.ctx.storage.sql
+      .exec<{ metadata: string }>(
+        "SELECT metadata FROM documents WHERE version=? AND kind='draft-authors'",
+        version,
+      )
+      .toArray()) {
+      const m = JSON.parse(row.metadata) as {
+        person?: string;
+        email?: string;
+        affiliation?: string;
+      };
+      const pid = m.person ? slug(m.person) : "";
+      const email = m.email ? slug(m.email).toLowerCase() : "";
+      const aff = typeof m.affiliation === "string" ? m.affiliation.trim() : "";
+      if (pid) {
+        dtRolesByPerson.set(pid, [...new Set([...(dtRolesByPerson.get(pid) ?? []), "Author"])]);
+        if (aff && !dtAffByPerson.has(pid)) dtAffByPerson.set(pid, aff);
+      }
+      if (email) {
+        dtRolesByEmail.set(email, [...new Set([...(dtRolesByEmail.get(email) ?? []), "Author"])]);
+        if (aff && !dtAffByEmail.has(email)) dtAffByEmail.set(email, aff);
+        addKey(email, ["Author"], aff || undefined);
+      }
+    }
     const nameByPersonId = new Map<string, string>();
     const nameByEmail = new Map<string, string>();
     for (const row of this.ctx.storage.sql
@@ -1355,15 +1469,22 @@ export class Corpus extends DurableObject<Env> {
       if (m.personId) nameByPersonId.set(m.personId, row.title);
       for (const e of m.emails ?? []) nameByEmail.set(e.toLowerCase(), row.title);
       const roles = new Set<string>(m.roles ?? []);
-      if (m.personId) for (const r of dtRolesByPerson.get(m.personId) ?? []) roles.add(r);
-      for (const e of m.emails ?? [])
-        for (const r of dtRolesByEmail.get(e.toLowerCase()) ?? []) roles.add(r);
+      let aff: string | undefined;
+      if (m.personId) {
+        for (const r of dtRolesByPerson.get(m.personId) ?? []) roles.add(r);
+        aff = dtAffByPerson.get(m.personId);
+      }
+      for (const e of m.emails ?? []) {
+        const el = e.toLowerCase();
+        for (const r of dtRolesByEmail.get(el) ?? []) roles.add(r);
+        if (!aff) aff = dtAffByEmail.get(el);
+      }
       const list = [...roles];
-      if (!list.length) continue;
-      addKey(row.title, list);
-      for (const a of m.aliases ?? []) addKey(a, list);
-      for (const e of m.emails ?? []) addKey(e, list);
-      for (const g of m.github ?? []) addKey(g, list);
+      if (!list.length && !aff) continue;
+      addKey(row.title, list, aff);
+      for (const a of m.aliases ?? []) addKey(a, list, aff);
+      for (const e of m.emails ?? []) addKey(e, list, aff);
+      for (const g of m.github ?? []) addKey(g, list, aff);
     }
     for (const entry of dtRawLeadership) {
       const name =
@@ -1379,7 +1500,40 @@ export class Corpus extends DurableObject<Env> {
       }
     }
 
-    this.cachedRoles = { version, leadership, seedPeople, byKey };
+    // Pre-resolve exact document author strings once per snapshot so role filters hit by_author index.
+    const exactAuthors: { author: string; roles: string[] }[] = [];
+    for (const { author } of this.ctx.storage.sql
+      .exec<{ author: string }>(
+        "SELECT DISTINCT author FROM documents WHERE version=? AND author!=''",
+        version,
+      )
+      .toArray()) {
+      const found = new Set<string>();
+      const checkAuthor = (k: string | undefined) => {
+        if (!k) return;
+        const hit = byKey.get(k.trim().toLowerCase());
+        if (hit) for (const r of hit.roles) found.add(r);
+      };
+      checkAuthor(author);
+      checkAuthor(mailAddress(author));
+      checkAuthor(
+        author
+          .replace(/<[^>]*>\s*$/, "")
+          .replace(/\s+via\s+.*$/i, "")
+          .replace(/["']/g, "")
+          .trim(),
+      );
+      if (found.size) exactAuthors.push({ author, roles: [...found] });
+    }
+    const hasMetadataRole =
+      this.ctx.storage.sql
+        .exec(
+          `SELECT 1 FROM documents WHERE version=? AND instr(metadata, '"role":')>0 LIMIT 1`,
+          version,
+        )
+        .toArray().length > 0;
+
+    this.cachedRoles = { version, leadership, seedPeople, byKey, exactAuthors, hasMetadataRole };
     return this.cachedRoles;
   }
   private lookupRoles(version: string, author: string, metadata?: Record<string, unknown>) {
@@ -1426,23 +1580,35 @@ export class Corpus extends DurableObject<Env> {
     if (!filters.role) return base;
     const needle = filters.role.trim().toLowerCase();
     const idx = this.roleIndex(version);
-    const matchedKeys: string[] = [];
+    const authors = idx.exactAuthors
+      .filter((a) => a.roles.some((r) => r.toLowerCase().includes(needle)))
+      .map((a) => a.author)
+      .slice(0, 200);
+    const titleKeys: string[] = [];
     for (const [k, v] of idx.byKey) {
-      if (v.roles.some((r) => r.toLowerCase().includes(needle))) matchedKeys.push(k);
+      if (v.roles.some((r) => r.toLowerCase().includes(needle))) titleKeys.push(k);
     }
-    const keys = matchedKeys.slice(0, 200);
-    const parts: string[] = [
-      `instr(lower(coalesce(json_extract(${prefix}metadata,'$.role'),'')), ?)>0`,
-      `EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE instr(lower(value), ?)>0)`,
-    ];
-    const bindings: (string | number)[] = [...base.bindings, needle, needle];
+    const keys = titleKeys.slice(0, 200);
+    const parts: string[] = [];
+    const bindings: (string | number)[] = [...base.bindings];
+    if (authors.length) {
+      parts.push(`${prefix}author IN (${authors.map(() => "?").join(",")})`);
+      bindings.push(...authors);
+    }
     if (keys.length) {
       parts.push(
-        `(${keys.map(() => `instr(lower(${prefix}author), ?)>0`).join(" OR ")})`,
         `(${prefix}kind='people' AND lower(${prefix}title) IN (${keys.map(() => "?").join(",")}))`,
       );
-      bindings.push(...keys, ...keys);
+      bindings.push(...keys);
     }
+    if (idx.hasMetadataRole) {
+      parts.push(`instr(lower(coalesce(json_extract(${prefix}metadata,'$.role'),'')), ?)>0`);
+      bindings.push(needle);
+    }
+    parts.push(
+      `(${prefix}labels != '[]' AND EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE instr(lower(value), ?)>0))`,
+    );
+    bindings.push(needle);
     return {
       sql: `${base.sql} AND (${parts.join(" OR ")})`,
       bindings,
@@ -2082,16 +2248,24 @@ export class Corpus extends DurableObject<Env> {
           maxRows,
         )
         .toArray();
-    // Prefer documents matching all tokens; fall back to OR if sparse.
+    // Prefer documents matching all tokens; fall back to OR sorted by distinct term coverage then BM25.
     const andRows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), pool);
     const andIds = new Set(andRows.map((r) => r.id));
     const rows = [...andRows];
     if (tokens.length > 1 && rows.length < pool) {
-      for (const row of runFts(tokens.map((t) => `"${t}"`).join(" OR "), pool)) {
-        if (!andIds.has(row.id)) {
-          rows.push(row);
-          if (rows.length >= pool) break;
-        }
+      const lowerTokens = [...new Set(tokens.map((t) => t.toLowerCase()))];
+      const orRows = runFts(tokens.map((t) => `"${t}"`).join(" OR "), Math.min(200, pool * 2))
+        .filter((r) => !andIds.has(r.id))
+        .map((r) => {
+          const hay = `${r.title}\n${r.text}`.toLowerCase();
+          let matched = 0;
+          for (const tok of lowerTokens) if (hay.includes(tok)) matched++;
+          return { row: r, matched };
+        })
+        .sort((a, b) => b.matched - a.matched || a.row.score - b.row.score);
+      for (const { row } of orRows) {
+        rows.push(row);
+        if (rows.length >= pool) break;
       }
     }
     type SearchItem = ReturnType<typeof unpack> & {

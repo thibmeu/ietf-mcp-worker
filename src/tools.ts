@@ -488,7 +488,9 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     const hasPostFilter = Boolean(
       a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
     );
-    const topK = hasPostFilter ? MAX_TOPK : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+    const topK = hasPostFilter
+      ? Math.min(MAX_TOPK, Math.max(a.limit * 3, 25))
+      : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
     let matches: VectorizeMatches;
     try {
       matches = await withTimeout(

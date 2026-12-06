@@ -101,6 +101,10 @@ export function initialTasks(config: CorpusConfig): Task[] {
         url: api("group/role", { group__acronym: config.group }),
       },
       {
+        type: "draft-authors",
+        url: api("doc/documentauthor", { document__group__acronym: config.group }),
+      },
+      {
         type: "resources",
         url: api("group/groupextresource", { group__acronym: config.group }),
         data: { group: config.group },

@@ -7,7 +7,16 @@ export const QUERY_PREFIX = "Represent this sentence for searching relevant pass
 export const MAX_CHUNK_CHARS = 1200;
 export const MAX_TOPK = 50;
 export const EMBED_TIMEOUT_MS = 2500;
-export const SKIP_INDEX_KINDS = new Set(["people", "topics", "pulls", "digests"]);
+export const SKIP_INDEX_KINDS = new Set([
+  "people",
+  "topics",
+  "pulls",
+  "digests",
+  "roles",
+  "draft-authors",
+  "attendance",
+  "resources",
+]);
 
 export class EmbedTimeoutError extends Error {
   constructor(ms: number) {

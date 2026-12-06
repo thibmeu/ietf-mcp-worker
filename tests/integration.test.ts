@@ -3732,12 +3732,24 @@ describe("audit hardening", () => {
           ph,
         );
       }
-      h99 = s.storage.sql
+      const h99Row = s.storage.sql
         .exec<{ hash: string }>(
           "SELECT hash FROM documents WHERE version='v1' AND id=?",
           "issues/ux-wg/spec/99",
         )
-        .one().hash;
+        .one();
+      h99 = h99Row.hash;
+      // Add a Datatracker draft-authors record so Alice gets Author role + affiliation on find_replies/search.
+      const daMeta = JSON.stringify({
+        person: "/api/v1/person/person/22222/",
+        email: "/api/v1/person/email/alice@example.org/",
+        affiliation: "ExampleLabs",
+      });
+      s.storage.sql.exec(
+        "INSERT INTO documents VALUES ('v1','draft-authors/1','draft-authors','Alice',?, '', '', '', '', '', '', '[]', ?, 'da1')",
+        daMeta,
+        daMeta,
+      );
       s.storage.sql.exec(
         "INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
         "issues/ux-wg/spec/99",
@@ -3819,12 +3831,27 @@ describe("audit hardening", () => {
     expect(issue14.threadHits).toBe(2);
     expect(chairHits.warning).toMatch(/consensus/i);
 
-    // 8. Hyphenated plain-language query "Signature-Agent URI-vs-JWKS" ranks issue #14 #1 via RRF.
+    // 8. Hyphenated & plain-language queries ("Signature-Agent URI-vs-JWKS" and "should Signature-Agent be a URI or JWKS") rank issue #14 #1 via stop-word stripping + term coverage + RRF.
     const plainHits = (await invoke(semDefs, "search_corpus", {
       corpus: "ux-wg",
       query: "Signature-Agent URI-vs-JWKS",
     })) as any;
     expect(plainHits.items[0].id).toBe("issues/ux-wg/spec/14");
+    const nlHits = (await invoke(semDefs, "search_corpus", {
+      corpus: "ux-wg",
+      query: "should Signature-Agent be a URI or JWKS",
+    })) as any;
+    expect(nlHits.items[0].id).toBe("issues/ux-wg/spec/14");
+
+    // 8b. Cold-gathered draft-authors enrich Author role & affiliation on find_replies and search_corpus(role="Author").
+    const uxReplies = (await invoke(defs, "find_replies", {
+      corpus: "ux-wg",
+      messageId: "<zzz-first@example.org>",
+      include_thread: true,
+    })) as any;
+    expect(uxReplies.anchor.roles).toContain("Author");
+    expect(uxReplies.anchor.affiliation).toBe("ExampleLabs");
+    expect(uxReplies.items.find((x: any) => x.id.includes("aaa-reply"))?.roles).toContain("Chair");
 
     // 9. Embedding timeout falls back cleanly to lexical with reason="embedding_timeout".
     const { EmbedTimeoutError } = await import("../src/embeddings");
