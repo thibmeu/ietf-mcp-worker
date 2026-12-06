@@ -555,7 +555,7 @@ export default {
               bytes: LANDING_BYTES,
               etag: LANDING_ETAG,
               type: "text/html; charset=utf-8",
-              csp: "default-src 'none'; style-src 'self'; frame-ancestors 'none'",
+              csp: "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'",
             }
           : url.pathname === "/style.css"
             ? {

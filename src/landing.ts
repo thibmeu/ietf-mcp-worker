@@ -1,170 +1,210 @@
-export const LANDING_CSS = `:root {
-  --font: ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-  --line-height: 1.4rem;
-  --border: 2px;
-  --bg: #ffffff;
-  --bg-alt: #f2f2f2;
-  --fg: #111111;
-  --fg-alt: #555555;
+/**
+ * Styling adapted from The Monospace Web by Oskar Wickström (MIT License)
+ * https://github.com/owickstrom/the-monospace-web
+ */
+export const LANDING_CSS = `html, body, div, span, h1, h2, h3, p, pre, a, code, em, strong, table, tbody, thead, tr, th, td, footer, time {
+  padding: 0;
+  border: 0;
+  font-size: 100%;
+  font: inherit;
+  vertical-align: baseline;
 }
+footer { display: block; }
+table { border-collapse: collapse; border-spacing: 0; }
+
+:root {
+  --font-family: "JetBrains Mono", monospace;
+  --line-height: 1.20rem;
+  --border-thickness: 2px;
+  --text-color: #000;
+  --text-color-alt: #666;
+  --background-color: #fff;
+  --background-color-alt: #eee;
+  --font-weight-normal: 500;
+  --font-weight-medium: 600;
+  --font-weight-bold: 800;
+
+  font-family: var(--font-family);
+  font-optical-sizing: auto;
+  font-weight: var(--font-weight-normal);
+  font-style: normal;
+  font-variant-numeric: tabular-nums lining-nums;
+  font-size: 16px;
+}
+
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #111111;
-    --bg-alt: #1c1c1c;
-    --fg: #eeeeee;
-    --fg-alt: #aaaaaa;
+    --text-color: #fff;
+    --text-color-alt: #aaa;
+    --background-color: #000;
+    --background-color-alt: #111;
   }
 }
+
 * { box-sizing: border-box; }
+* + * { margin-top: var(--line-height); }
+
 html {
-  font-family: var(--font);
-  font-size: 15px;
-  line-height: var(--line-height);
-  background: var(--bg);
-  color: var(--fg);
-  -webkit-text-size-adjust: 100%;
-}
-body {
-  max-width: 78ch;
-  margin: 0 auto;
-  padding: calc(var(--line-height) * 1.5) 2ch calc(var(--line-height) * 2);
-}
-h1, h2, h3 {
-  font-size: 1rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  margin: calc(var(--line-height) * 1.5) 0 calc(var(--line-height) * 0.5);
-}
-h1 { font-size: 1.35rem; margin: 0; text-transform: none; letter-spacing: 0; }
-p, ul, pre, table { margin: 0 0 var(--line-height); }
-ul { padding-left: 2.5ch; }
-li { margin-bottom: 0.35rem; }
-a { color: inherit; text-underline-offset: 2px; }
-a:hover { background: var(--fg); color: var(--bg); text-decoration: none; }
-code, pre { font-family: var(--font); font-size: 0.95em; }
-code { background: var(--bg-alt); padding: 0.05rem 0.35ch; }
-pre {
-  background: var(--bg-alt);
-  border: var(--border) solid var(--fg);
-  padding: 0.7rem 1.2ch;
-  overflow-x: auto;
-}
-pre code { background: none; padding: 0; }
-table {
+  display: flex;
   width: 100%;
+  margin: 0;
+  padding: 0;
+  flex-direction: column;
+  align-items: center;
+  background: var(--background-color);
+  color: var(--text-color);
+}
+
+body {
+  position: relative;
+  width: 100%;
+  margin: 0;
+  padding: var(--line-height) 2ch;
+  max-width: calc(min(80ch, round(down, 100%, 1ch)));
+  line-height: var(--line-height);
+  overflow-x: hidden;
+}
+
+@media screen and (max-width: 480px) {
+  :root { font-size: 14px; }
+  body { padding: var(--line-height) 1ch; }
+}
+
+h1, h2 {
+  font-weight: var(--font-weight-bold);
+  margin: calc(var(--line-height) * 2) 0 var(--line-height);
+  line-height: var(--line-height);
+  text-transform: uppercase;
+}
+h1 {
+  font-size: 2rem;
+  line-height: calc(2 * var(--line-height));
+  margin-bottom: calc(var(--line-height) * 2);
+}
+h2 { font-size: 1rem; }
+
+a { text-decoration-thickness: var(--border-thickness); }
+a:link, a:visited { color: var(--text-color); }
+
+p {
+  margin-bottom: var(--line-height);
+  word-break: break-word;
+  word-wrap: break-word;
+}
+em { font-style: italic; }
+strong { font-weight: var(--font-weight-bold); }
+pre, code { font-family: var(--font-family); }
+code { font-weight: var(--font-weight-medium); }
+pre {
+  white-space: pre;
+  overflow-x: auto;
+  margin: var(--line-height) 0;
+  padding: calc(var(--line-height) / 2) 1ch;
+  background: var(--background-color-alt);
+  border: var(--border-thickness) solid var(--text-color);
+}
+
+table {
+  position: relative;
+  top: calc(var(--line-height) / 2);
+  width: calc(round(down, 100%, 1ch));
   border-collapse: collapse;
-  border: var(--border) solid var(--fg);
+  margin: 0 0 calc(var(--line-height) * 2);
 }
 th, td {
-  border: 1px solid var(--fg);
-  padding: 0.45rem 1ch;
-  text-align: left;
+  border: var(--border-thickness) solid var(--text-color);
+  padding:
+    calc((var(--line-height) / 2))
+    calc(1ch - var(--border-thickness) / 2)
+    calc((var(--line-height) / 2) - (var(--border-thickness)));
+  line-height: var(--line-height);
   vertical-align: top;
+  text-align: left;
 }
-th { background: var(--bg-alt); text-transform: uppercase; font-size: 0.85rem; }
-.header td { border: var(--border) solid var(--fg); padding: 0.6rem 1.2ch; }
-.subtitle { display: block; color: var(--fg-alt); margin-top: 0.25rem; }
-.label { color: var(--fg-alt); text-transform: uppercase; font-size: 0.8rem; display: block; }
-.scroll { overflow-x: auto; }
+table tbody tr:first-child > * {
+  padding-top: calc((var(--line-height) / 2) - var(--border-thickness));
+}
+th { font-weight: 700; }
+.width-min { width: 0%; }
+.width-auto { width: 100%; }
+
+.header { margin-bottom: calc(var(--line-height) * 2); }
+.header h1 { margin: 0; }
+.header tr td:last-child { text-align: right; }
+.subtitle { display: block; margin-top: 0; color: var(--text-color-alt); }
+.nowrap { white-space: pre; }
+.muted { color: var(--text-color-alt); }
+
+.icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin: 0 0.4ch 0 0;
+  vertical-align: -0.15em;
+  fill: currentColor;
+}
+
 footer {
   margin-top: calc(var(--line-height) * 2);
   padding-top: var(--line-height);
-  border-top: var(--border) solid var(--fg);
-  color: var(--fg-alt);
-  font-size: 0.9rem;
+  border-top: var(--border-thickness) solid var(--text-color);
+  color: var(--text-color-alt);
 }
 footer p { margin: 0; }
+footer a:link, footer a:visited { color: inherit; }
 `;
+
+const GITHUB_ICON = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>`;
 
 export const LANDING_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ietf-mcp-worker — Shared IETF Research MCP</title>
+  <title>IETF MCP</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,500;0,600;0,700;0,800;1,500&amp;display=swap">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <table class="header">
-    <tr>
-      <td colspan="2">
-        <h1>ietf-mcp-worker</h1>
-        <span class="subtitle">Shared IETF/IRTF research MCP server on Cloudflare Workers</span>
-      </td>
-    </tr>
-    <tr>
-      <td>
-        <span class="label">Endpoint (default)</span>
-        <code>https://ietf-mcp.thibmeu.com/mcp</code>
-      </td>
-      <td>
-        <span class="label">Transport &amp; Auth</span>
-        Streamable HTTP · public read, no auth
-      </td>
-    </tr>
-    <tr>
-      <td>
-        <span class="label">Classic Endpoint</span>
-        <code>https://ietf-mcp.thibmeu.com/mcp/classic</code>
-      </td>
-      <td>
-        <span class="label">Source</span>
-        <a href="https://github.com/thibmeu/ietf-mcp-worker">github.com/thibmeu/ietf-mcp-worker</a>
-      </td>
-    </tr>
-  </table>
+<table class="header">
+  <tr>
+    <td colspan="2" rowspan="2" class="width-auto">
+      <h1 class="title">IETF MCP</h1>
+      <span class="subtitle">A fast and minimal MCP server for IETF content</span>
+    </td>
+    <th>Version</th>
+    <td class="width-min">v0.1.0</td>
+  </tr>
+  <tr>
+    <th>Updated</th>
+    <td class="width-min"><time class="nowrap">2026-12-06</time></td>
+  </tr>
+  <tr>
+    <th class="width-min">GitHub</th>
+    <td class="width-auto"><a href="https://github.com/thibmeu/ietf-mcp-worker">${GITHUB_ICON}thibmeu/ietf-mcp-worker</a></td>
+    <th class="width-min">License</th>
+    <td>MIT</td>
+  </tr>
+</table>
 
-  <h2>What it is</h2>
-  <p>
-    A shared Model Context Protocol (MCP) server for researching and participating in IETF and IRTF efforts.
-    Public readers share gathered corpora, upstream fetches, and embeddings across charters, Internet-Drafts,
-    RFCs, mailing lists, GitHub issues/PRs, and meeting records, alongside live Datatracker lookups.
-  </p>
-  <ul>
-    <li><strong><code>/mcp</code></strong> — Hybrid mode (default): 16 core direct tools (including <code>meeting_agenda</code>, <code>get_group_info</code>, and <code>format_ietf_comments</code>) plus <code>search</code> and sandboxed JavaScript <code>execute</code> for multi-step queries.</li>
-    <li><strong><code>/mcp/classic</code></strong> — All direct tools without Code Mode.</li>
-    <li><strong>Participation ready</strong> — Built-in IETF interpretation/participation norms, official agenda links, mailing list subscribe links, and <a href="https://github.com/mnot/ietf-comments">mnot/ietf-comments</a> review formatting.</li>
-  </ul>
+<p>Access all IETF public data (mailing, documents, RFCs, GitHub, meetings).</p>
 
-  <h2>Configure</h2>
-  <p><strong>Web apps (remote MCP connector, no auth):</strong></p>
-  <ul>
-    <li><strong>ChatGPT</strong> — Enable Developer Mode and add <code>https://ietf-mcp.thibmeu.com/mcp</code> as a custom MCP server.</li>
-    <li><strong>Claude (web &amp; Desktop)</strong> — Open Settings &rarr; Connectors &rarr; Add custom connector and enter <code>https://ietf-mcp.thibmeu.com/mcp</code>.</li>
-  </ul>
+<h2>Configure</h2>
+<pre><code>https://ietf-mcp.thibmeu.com/mcp</code></pre>
+<p>
+  <a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp">Claude</a> &middot;
+  <a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt">ChatGPT</a> &middot;
+  <a href="https://code.claude.com/docs/en/mcp">Claude Code</a> &middot;
+  <a href="https://developers.openai.com/codex/mcp">Codex</a> &middot;
+  <a href="https://opencode.ai/docs/mcp-servers/">OpenCode</a> &middot;
+  <a href="https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md">Pi</a> &middot;
+  <a href="https://antigravity.google/docs/mcp/">Antigravity</a>
+</p>
+<p class="muted"><em>Or ask an AI agent.</em></p>
 
-  <p><strong>Local CLI &amp; coding agents:</strong></p>
-  <div class="scroll">
-    <table>
-      <thead>
-        <tr><th>Client</th><th>Command</th></tr>
-      </thead>
-      <tbody>
-        <tr><td>Claude Code</td><td><code>claude mcp add --transport http ietf https://ietf-mcp.thibmeu.com/mcp</code></td></tr>
-        <tr><td>Codex</td><td><code>codex mcp add ietf --url https://ietf-mcp.thibmeu.com/mcp</code></td></tr>
-        <tr><td>OpenCode</td><td><code>opencode mcp add ietf --global --url https://ietf-mcp.thibmeu.com/mcp</code></td></tr>
-        <tr><td>Pi</td><td><code>pi mcp add ietf --url https://ietf-mcp.thibmeu.com/mcp</code></td></tr>
-        <tr><td>Antigravity</td><td><code>agy mcp add ietf https://ietf-mcp.thibmeu.com/mcp</code></td></tr>
-      </tbody>
-    </table>
-  </div>
-
-  <h2>Participating in the IETF</h2>
-  <ul>
-    <li>Creating a new Internet-Draft? Scaffold with <a href="https://github.com/martinthomson/i-d-template">martinthomson/i-d-template</a>; aim a <code>-00</code> draft at sharing a concrete problem and direction.</li>
-    <li>Reviewing a draft? Use <code>format_ietf_comments</code> for validated <a href="https://github.com/mnot/ietf-comments">mnot/ietf-comments</a> Markdown (<code>Discuss</code> / <code>Comments</code> / <code>Nits</code>).</li>
-    <li>Attending a meeting or joining a list? Use <code>meeting_agenda</code> for the official Datatracker agenda link and <code>get_group_info</code> for clickable mailing list subscribe links.</li>
-  </ul>
-
-  <footer>
-    <p>
-      <a href="https://github.com/thibmeu/ietf-mcp-worker">GitHub</a> &middot;
-      <a href="https://github.com/thibmeu/ietf-mcp-worker/issues">Issues</a> &middot;
-      MIT license (vendored skills CC-BY-4.0) &middot;
-      style inspired by <a href="https://owickstrom.github.io/the-monospace-web/">The Monospace Web</a>
-    </p>
-  </footer>
+<footer>
+  <p>design: <a href="https://owickstrom.github.io/the-monospace-web/">The Monospace Web</a></p>
+</footer>
 </body>
 </html>
 `;

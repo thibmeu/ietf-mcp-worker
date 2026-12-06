@@ -2075,7 +2075,7 @@ describe("audit hardening", () => {
     expect(css.headers.get("content-type")).toBe("text/css; charset=utf-8");
     expect(css.headers.get("cache-control")).toContain("public");
     expect(css.headers.get("etag")).toMatch(/^"[0-9a-f]{8}-\d+"$/);
-    expect(await css.text()).toContain("ui-monospace");
+    expect(await css.text()).toContain("JetBrains Mono");
 
     const headLanding = await worker.fetch(
       new Request("https://test/", { method: "HEAD" }),
@@ -2195,7 +2195,7 @@ describe("audit hardening", () => {
 
     // Observatory security headers and HTTP -> HTTPS 301 redirect (preserving localhost).
     expect(landing.headers.get("content-security-policy")).toBe(
-      "default-src 'none'; style-src 'self'; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'",
     );
     expect(health.headers.get("content-security-policy")).toBe(
       "default-src 'none'; frame-ancestors 'none'",
