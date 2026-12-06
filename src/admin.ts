@@ -102,7 +102,7 @@ const FULL_QUERY = `query ($accountTag: string!, $start: Time!, $end: Time!, $st
         sum { requests errors responseBodySize }
         dimensions { objectId }
       }
-      doPer: durableObjectsPeriodicGroups(limit: 200, filter: { scriptName: $script, datetime_geq: $start, datetime_leq: $end }) {
+      doPer: durableObjectsPeriodicGroups(limit: 200, filter: { datetime_geq: $start, datetime_leq: $end }) {
         sum { cpuTime }
         quantiles { memoryUsageBytesP50 memoryUsageBytesP99 }
         dimensions { objectId }
@@ -113,7 +113,7 @@ const FULL_QUERY = `query ($accountTag: string!, $start: Time!, $end: Time!, $st
       ai: aiInferenceAdaptiveGroups(limit: 100, filter: { date_geq: $startDate, date_leq: $endDate }) {
         count
         sum { totalNeurons }
-        dimensions { model }
+        dimensions { modelId }
       }
     }
   }
@@ -130,7 +130,7 @@ const FALLBACK_QUERY = `query ($accountTag: string!, $start: Time!, $end: Time!,
       doInv: durableObjectsInvocationsAdaptiveGroups(limit: 100, filter: { scriptName: $script, datetime_geq: $start, datetime_leq: $end }) {
         sum { requests errors responseBodySize }
       }
-      doPer: durableObjectsPeriodicGroups(limit: 100, filter: { scriptName: $script, datetime_geq: $start, datetime_leq: $end }) {
+      doPer: durableObjectsPeriodicGroups(limit: 100, filter: { datetime_geq: $start, datetime_leq: $end }) {
         sum { cpuTime }
       }
       doStore: durableObjectsStorageGroups(limit: 100, filter: { date_geq: $startDate, date_leq: $endDate }) {
@@ -139,7 +139,7 @@ const FALLBACK_QUERY = `query ($accountTag: string!, $start: Time!, $end: Time!,
       ai: aiInferenceAdaptiveGroups(limit: 100, filter: { date_geq: $startDate, date_leq: $endDate }) {
         count
         sum { totalNeurons }
-        dimensions { model }
+        dimensions { modelId }
       }
     }
   }
@@ -276,7 +276,7 @@ async function fetchCfAnalytics(env: Env, days: number): Promise<CfAnalytics> {
     for (const r of acct.ai ?? []) {
       const count = Number(r.count ?? 0);
       const neurons = Number(r.sum?.totalNeurons ?? 0);
-      const model = String(r.dimensions?.model ?? "unknown");
+      const model = String(r.dimensions?.modelId ?? r.dimensions?.model ?? "unknown");
       aiReq += count;
       aiNeurons += neurons;
       const cur = aiByModel.get(model) ?? { model, requests: 0, neurons: 0 };
