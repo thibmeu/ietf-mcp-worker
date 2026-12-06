@@ -6,6 +6,8 @@ import { mcpInstructions, publicError, UserError } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { definitions, discover, invoke, type Definition } from "./tools";
 import { LANDING_CSS, LANDING_HTML } from "./landing";
+import { OG_PNG_BASE64 } from "./og";
+import { adminReport, renderAdminHtml } from "./admin";
 import skills from "./skills.json";
 export { Corpus } from "./corpus";
 export { SharedFetch } from "./fetch";
@@ -20,6 +22,7 @@ const LAST_MODIFIED_MS = Math.floor(Date.parse(LAST_MODIFIED) / 1000) * 1000;
 const NOT_FOUND_BYTES = new TextEncoder().encode("Not found\n");
 const LANDING_BYTES = new TextEncoder().encode(LANDING_HTML);
 const STYLE_BYTES = new TextEncoder().encode(LANDING_CSS);
+const OG_BYTES = Uint8Array.from(atob(OG_PNG_BASE64), (c) => c.charCodeAt(0));
 function fnvEtag(bytes: Uint8Array): string {
   let h = 0x811c9dc5;
   for (const b of bytes) h = Math.imul(h ^ b, 0x01000193);
@@ -27,6 +30,9 @@ function fnvEtag(bytes: Uint8Array): string {
 }
 const LANDING_ETAG = fnvEtag(LANDING_BYTES);
 const STYLE_ETAG = fnvEtag(STYLE_BYTES);
+const OG_ETAG = fnvEtag(OG_BYTES);
+const HTML_CSP =
+  "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'";
 const HEALTH_BYTES = new TextEncoder().encode(
   JSON.stringify({ status: "ok", service: "ietf-mcp-worker" }),
 );
@@ -539,6 +545,10 @@ export default {
       );
     }
     const isMcp = url.pathname === "/mcp" || url.pathname === "/mcp/classic";
+    const isAdminDashboard =
+      url.pathname === "/admin" ||
+      url.pathname === "/admin/" ||
+      url.pathname === "/admin/analytics";
     const adminOp =
       url.pathname === "/admin/gather"
         ? "start_gather"
@@ -547,7 +557,7 @@ export default {
           : url.pathname === "/admin/index"
             ? "index_corpus"
             : undefined;
-    const isAdmin = adminOp !== undefined;
+    const isAdmin = adminOp !== undefined || isAdminDashboard;
     if (!isMcp && !isAdmin) {
       const staticAsset =
         url.pathname === "/"
@@ -555,7 +565,7 @@ export default {
               bytes: LANDING_BYTES,
               etag: LANDING_ETAG,
               type: "text/html; charset=utf-8",
-              csp: "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'",
+              csp: HTML_CSP,
             }
           : url.pathname === "/style.css"
             ? {
@@ -564,7 +574,14 @@ export default {
                 type: "text/css; charset=utf-8",
                 csp: undefined,
               }
-            : undefined;
+            : url.pathname === "/og.png"
+              ? {
+                  bytes: OG_BYTES,
+                  etag: OG_ETAG,
+                  type: "image/png",
+                  csp: undefined,
+                }
+              : undefined;
       if (!staticAsset)
         return finalize(textResponse(NOT_FOUND_BYTES, 404, isHead));
       if (method === "OPTIONS")
@@ -636,11 +653,19 @@ export default {
         ),
         { cors: true, allow: "POST, OPTIONS" },
       );
-    if (isAdmin && method === "OPTIONS")
+    if (isAdminDashboard && method === "OPTIONS")
+      return finalize(new Response(null, { status: 204 }), {
+        allow: "GET, HEAD, OPTIONS",
+      });
+    if (isAdminDashboard && method !== "GET" && !isHead)
+      return finalize(textResponse("GET required", 405, isHead), {
+        allow: "GET, HEAD, OPTIONS",
+      });
+    if (adminOp && method === "OPTIONS")
       return finalize(new Response(null, { status: 204 }), {
         allow: "POST, OPTIONS",
       });
-    if (isAdmin && method !== "POST")
+    if (adminOp && method !== "POST")
       return finalize(textResponse("POST required", 405, isHead), {
         allow: "POST, OPTIONS",
       });
@@ -699,6 +724,33 @@ export default {
       request = new Request(request, { body });
     }
     try {
+      if (isAdminDashboard) {
+        const days = Number(url.searchParams.get("days") ?? "7");
+        const report = await adminReport(env, days);
+        if (url.pathname === "/admin/analytics") {
+          const bytes = new TextEncoder().encode(JSON.stringify(report));
+          return finalize(
+            new Response(isHead ? null : bytes, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Length": String(bytes.byteLength),
+              },
+            }),
+          );
+        }
+        const bytes = new TextEncoder().encode(renderAdminHtml(report));
+        return finalize(
+          new Response(isHead ? null : bytes, {
+            status: 200,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Content-Length": String(bytes.byteLength),
+            },
+          }),
+          { csp: HTML_CSP },
+        );
+      }
       if (adminOp) {
         const defs = definitions(env, true);
         return finalize(

@@ -9,6 +9,8 @@ export interface Env {
   VECTORS?: VectorizeIndex;
   CF_ACCESS_AUD?: string;
   OPERATOR_EMAIL?: string;
+  CF_ACCOUNT_ID?: string;
+  CF_API_TOKEN?: string;
   GITHUB_TOKEN?: string;
   EMBEDDINGS?: string;
   DAILY_EXECUTIONS?: string;
@@ -37,6 +39,8 @@ export type CorpusClient = Client<
   | "resolveChunks"
   | "kickIndex"
   | "overview"
+  | "stats"
+  | "quotas"
   | "reserveExecution"
   | "scan"
   | "grep"

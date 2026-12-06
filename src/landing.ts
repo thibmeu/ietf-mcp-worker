@@ -161,7 +161,24 @@ export const LANDING_HTML = `<!DOCTYPE html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>IETF MCP</title>
+  <title>IETF MCP — Fast, minimal MCP server for IETF public data</title>
+  <meta name="description" content="Access all IETF public data (mailing lists, Internet-Drafts, RFCs, GitHub, meetings) from Claude, ChatGPT, Codex, and other MCP clients.">
+  <link rel="canonical" href="https://ietf-mcp.thibmeu.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="IETF MCP">
+  <meta property="og:url" content="https://ietf-mcp.thibmeu.com/">
+  <meta property="og:title" content="IETF MCP — Fast, minimal MCP server for IETF public data">
+  <meta property="og:description" content="Access all IETF public data (mailing lists, Internet-Drafts, RFCs, GitHub, meetings) via https://ietf-mcp.thibmeu.com/mcp.">
+  <meta property="og:image" content="https://ietf-mcp.thibmeu.com/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:alt" content="IETF MCP — A fast and minimal MCP server for IETF content (https://ietf-mcp.thibmeu.com/mcp)">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="IETF MCP — Fast, minimal MCP server for IETF public data">
+  <meta name="twitter:description" content="Access all IETF public data (mailing lists, Internet-Drafts, RFCs, GitHub, meetings) via https://ietf-mcp.thibmeu.com/mcp.">
+  <meta name="twitter:image" content="https://ietf-mcp.thibmeu.com/og.png">
+  <meta name="twitter:image:alt" content="IETF MCP — A fast and minimal MCP server for IETF content (https://ietf-mcp.thibmeu.com/mcp)">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,500;0,600;0,700;0,800;1,500&amp;display=swap">
   <link rel="stylesheet" href="/style.css">
 </head>

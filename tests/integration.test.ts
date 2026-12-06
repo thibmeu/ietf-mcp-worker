@@ -2067,8 +2067,19 @@ describe("audit hardening", () => {
       new TextEncoder().encode(landingBody).byteLength,
     );
     expect(landingBody).toContain('href="/style.css"');
+    expect(landingBody).toContain(
+      'property="og:image" content="https://ietf-mcp.thibmeu.com/og.png"',
+    );
+    expect(landingBody).toContain('name="description"');
     expect(landingBody).toContain("https://github.com/thibmeu/ietf-mcp-worker");
     expect(landingBody).toContain("https://ietf-mcp.thibmeu.com/mcp");
+
+    const og = await worker.fetch(new Request("https://test/og.png"), env);
+    expect(og.status).toBe(200);
+    expect(og.headers.get("content-type")).toBe("image/png");
+    expect(og.headers.get("cache-control")).toContain("public");
+    const ogBytes = new Uint8Array(await og.arrayBuffer());
+    expect(Array.from(ogBytes.slice(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
 
     const css = await worker.fetch(new Request("https://test/style.css"), env);
     expect(css.status).toBe(200);
@@ -2881,5 +2892,136 @@ describe("audit hardening", () => {
       comments: [{ title: "Clarify scope", body: "State goals in Section 1." }],
     })) as any;
     expect(noRev.warnings[0]).toContain("-NN revision suffix");
+  });
+
+  it("serves Access-protected /admin HTML and /admin/analytics JSON backed by DO SQLite and Cloudflare GraphQL Analytics", async () => {
+    // Unauthenticated callers are rejected with 401.
+    const unauth = await worker.fetch(new Request("https://test/admin"), env);
+    expect(unauth.status).toBe(401);
+    const unauthJson = await worker.fetch(
+      new Request("https://test/admin/analytics"),
+      env,
+    );
+    expect(unauthJson.status).toBe(401);
+
+    const adminCtx = {
+      access: {
+        aud: "a",
+        getIdentity: async () => ({ email: "op@example.com" }),
+      },
+    } as unknown as ExecutionContext;
+
+    // Seed a registered corpus and charge 1 execution quota.
+    await corpusClient(env, "_registry").register({
+      name: "stats-wg",
+      group: "stats-wg",
+    });
+    await corpusClient(env, "_registry").reserveExecution(100, "execute");
+    const wgStub = env.CORPUS.get(env.CORPUS.idFromName("stats-wg"));
+    await runInDurableObject(wgStub, async (_i, s) => {
+      await seedPublished(s, "stats-wg", "v1", [
+        {
+          id: "threads/1",
+          kind: "threads",
+          text: "Admin metrics test body",
+          date: "2026-06-01",
+        },
+      ]);
+    });
+
+    // Without CF_API_TOKEN, /admin still renders live DO storage, docs, and quotas cleanly.
+    const htmlRes = await worker.fetch(
+      new Request("https://test/admin"),
+      env,
+      adminCtx,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-type")).toBe(
+      "text/html; charset=utf-8",
+    );
+    expect(htmlRes.headers.get("cache-control")).toBe("no-store");
+    const html = await htmlRes.text();
+    expect(html).toContain("IETF MCP Admin");
+    expect(html).toContain("stats-wg");
+    expect(html).toContain("CF_API_TOKEN");
+
+    // With CF_API_TOKEN + CF_ACCOUNT_ID, /admin/analytics queries Cloudflare GraphQL and maps objectId -> corpus name.
+    const objectId = env.CORPUS.idFromName("stats-wg").toString();
+    fetchMock
+      .get("https://api.cloudflare.com")
+      .intercept({ path: "/client/v4/graphql" })
+      .reply(
+        200,
+        JSON.stringify({
+          data: {
+            viewer: {
+              accounts: [
+                {
+                  workers: [
+                    {
+                      sum: { requests: 1234, errors: 2, subrequests: 456 },
+                      quantiles: { cpuTimeP50: 4200, cpuTimeP99: 18500 },
+                      dimensions: { status: "success" },
+                    },
+                  ],
+                  doInv: [
+                    {
+                      sum: { requests: 88, errors: 1, responseBodySize: 50000 },
+                      dimensions: { objectId },
+                    },
+                  ],
+                  doPer: [
+                    {
+                      sum: { cpuTime: 25000 },
+                      quantiles: {
+                        memoryUsageBytesP50: 1000000,
+                        memoryUsageBytesP99: 2000000,
+                      },
+                      dimensions: { objectId },
+                    },
+                  ],
+                  doStore: [{ max: { storedBytes: 999999 } }],
+                  ai: [
+                    {
+                      count: 42,
+                      sum: { totalNeurons: 320 },
+                      dimensions: { model: "@cf/baai/bge-small-en-v1.5" },
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    const jsonRes = await worker.fetch(
+      new Request("https://test/admin/analytics?days=7"),
+      { ...env, CF_ACCOUNT_ID: "acct-1", CF_API_TOKEN: "tok-1" },
+      adminCtx,
+    );
+    expect(jsonRes.status).toBe(200);
+    expect(jsonRes.headers.get("content-type")).toBe("application/json");
+    expect(jsonRes.headers.get("cache-control")).toBe("no-store");
+    const report = (await jsonRes.json()) as any;
+    expect(report.windowDays).toBe(7);
+    expect(report.cloudflare.workers).toMatchObject({
+      requests: 1234,
+      errors: 2,
+      subrequests: 456,
+    });
+    expect(report.cloudflare.ai).toMatchObject({ requests: 42, neurons: 320 });
+    const row = report.corpora.find((c: any) => c.name === "stats-wg");
+    expect(row).toMatchObject({
+      name: "stats-wg",
+      objectId,
+      documents: 1,
+      requests: 88,
+      errors: 1,
+      cpuTimeUs: 25000,
+    });
+    expect(row.dbBytes).toBeGreaterThan(0);
+    expect(report.quotas.find((q: any) => q.kind === "execute")).toMatchObject({
+      used: 1,
+    });
   });
 });

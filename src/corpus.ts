@@ -211,6 +211,16 @@ export class Corpus extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM quota WHERE substr(day,-10)<?", day);
     return rows.length > 0;
   }
+  quotas() {
+    const day = new Date().toISOString().slice(0, 10);
+    return this.ctx.storage.sql
+      .exec<{ day: string; used: number }>(
+        "SELECT day, used FROM quota WHERE substr(day,-10)=?",
+        day,
+      )
+      .toArray()
+      .map((r) => ({ kind: r.day.slice(0, -11), used: r.used }));
+  }
   summary(key: string) {
     return (
       this.ctx.storage.sql
@@ -1703,6 +1713,34 @@ export class Corpus extends DurableObject<Env> {
       indexing: this.indexingStats(version),
       warning:
         "Coverage is gathered material only; missing records are not evidence of no discussion.",
+    };
+  }
+  async stats() {
+    this.ensurePublication();
+    const pub = this.ctx.storage.sql
+      .exec<{ version: string; published: string }>(
+        "SELECT version, published FROM publication LIMIT 1",
+      )
+      .toArray()[0];
+    const version = pub?.version;
+    const documents = version
+      ? this.ctx.storage.sql
+          .exec<{ n: number }>(
+            "SELECT count(*) n FROM documents WHERE version=?",
+            version,
+          )
+          .one().n
+      : 0;
+    const indexing = this.indexingStats(version);
+    const job = await this.reconcileDeadJob();
+    return {
+      version: version ?? null,
+      published: pub?.published ?? null,
+      dbBytes: this.ctx.storage.sql.databaseSize,
+      documents,
+      indexing,
+      jobState: job?.state ?? null,
+      jobFinished: job?.finished ?? null,
     };
   }
 }
