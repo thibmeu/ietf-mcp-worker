@@ -146,6 +146,7 @@ Mandatory norms gates:
 Routing:
 - Start with list_corpora and overview(corpus) before searching. Use find_efforts/search_groups for chartered group discovery and which_corpus to route across gathered corpora.
 - Prefer gathered primary records over web search. Missing coverage in overview is not evidence of no discussion; inspect gather_status (including skipped sources) before claiming absence.
+- Returned url fields are for citing to the user ONLY — do NOT web-fetch or browse them with a browser tool. Read full clean text (mail threads, issues, extracted PDFs, minutes, drafts) inside MCP via read_file_section(corpus, id) (which also accepts a citation url) or get_draft(id).
 - After start_gather, poll gather_status until state is "done" before querying; covered groups bootstrap from verified seed snapshots quickly.
 - Check nextOffset / next on every paginated response and never infer totals from a capped page; use count for exact totals.
 ${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, get_draft, get_rfc_info, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and reserve execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;

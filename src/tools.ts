@@ -296,7 +296,10 @@ export function definitions(
     };
   }
   async function readDocument(args: z.infer<typeof read>) {
-    const d = await stub(args.corpus).get(args.id);
+    const d = await stub(args.corpus).get(
+      args.id,
+      /^https?:\/\//i.test(args.id),
+    );
     if (!d) throw new UserError("Document not in the published snapshot");
     return renderDocument(d, args);
   }
@@ -309,8 +312,13 @@ export function definitions(
   }) {
     const clean = args.id
       .trim()
+      .replace(
+        /^https?:\/\/(?:(?:www\.)?ietf\.org\/archive\/id|datatracker\.ietf\.org\/doc(?:\/html)?)\//i,
+        "",
+      )
+      .replace(/\/+$/, "")
       .replace(/^drafts\//, "")
-      .replace(/\.txt$/, "");
+      .replace(/\.(?:txt|html)$/i, "");
     if (args.corpus) {
       try {
         const c = stub(args.corpus);
@@ -530,7 +538,7 @@ export function definitions(
     },
     read_file_section: {
       description:
-        "Verbatim bounded source read; section='outline' lists sections. Reports partial reads.",
+        "Read verbatim clean text (mail threads, issues, extracted PDFs, minutes, drafts) from the corpus snapshot by record id or citation url. Use this instead of web-browsing returned URLs; section='outline' lists sections. Reports partial reads.",
       schema: read,
       run: readDocument,
     },
@@ -551,7 +559,7 @@ export function definitions(
     },
     grep_corpus: {
       description:
-        "Literal or regex search with explicit denominator, pagination, and coverage. No semantic inference. Literal mode is case-insensitive; regex mode uses linear-time RE2 syntax (no backreferences or lookahead), multiline, and scans up to 8 MB per page.",
+        "Literal or regex search with explicit denominator, pagination, and coverage. No semantic inference. Literal mode is case-insensitive; regex mode uses linear-time RE2 syntax (no backreferences or lookahead), multiline, and scans up to 8 MB per page. Returned url is for user citations only — read full text with read_file_section.",
       schema: selection.extend({
         pattern: text,
         regex: z.boolean().default(false),
@@ -631,7 +639,7 @@ export function definitions(
     },
     get_draft: {
       description:
-        "Read an Internet-Draft by gathered ID or draft name (e.g. 'draft-ietf-httpbis-...' with or without revision). Reads from the corpus snapshot first, falling back to live IETF archive if not gathered yet.",
+        "Read clean plain-text Internet-Draft by gathered ID, draft name, or Datatracker/ietf.org draft URL (e.g. 'draft-ietf-httpbis-...' with or without revision). Reads from the corpus snapshot first, falling back to live IETF archive if not gathered yet; prefer this over web browsing.",
       schema: z.object({
         corpus: Name.optional(),
         id: text,
@@ -1171,7 +1179,7 @@ export function definitions(
   };
   defs.search_corpus = {
     description:
-      "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured.",
+      "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text instead of web-fetching url.",
     schema: selection
       .omit({ file: true, offset: true })
       .extend({ query: text }),

@@ -515,6 +515,13 @@ describe("public gathering and derived records", () => {
     expect(multi).toMatchObject({ scanned: 2, total: 2, nextOffset: null });
     expect(multi.items).toHaveLength(1);
     expect(multi.items[0].id).toBe("rfcs/rfc9111");
+    // read_file_section resolves citation URLs directly against the snapshot.
+    expect(
+      await invoke(definitions(env), "read_file_section", {
+        corpus: "test-rfc-multi",
+        id: "https://www.rfc-editor.org/rfc/rfc9111.txt",
+      }),
+    ).toMatchObject({ id: "rfcs/rfc9111" });
   });
   it("returns the RFC reference graph in both directions", async () => {
     fetchMock
@@ -562,6 +569,15 @@ describe("public gathering and derived records", () => {
     expect(liveDraft).toMatchObject({
       id: "drafts/draft-example-thing-02",
       live: true,
+      text: "1. Overview\nHello draft",
+    });
+    // Datatracker draft URL resolves to the same cached plain-text draft without web scraping.
+    expect(
+      await invoke(definitions(env), "get_draft", {
+        id: "https://datatracker.ietf.org/doc/html/draft-example-thing/",
+      }),
+    ).toMatchObject({
+      id: "drafts/draft-example-thing-02",
       text: "1. Overview\nHello draft",
     });
     const status = (await invoke(definitions(env), "draft_status", {
