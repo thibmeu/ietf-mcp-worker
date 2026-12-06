@@ -57,6 +57,14 @@ const DIRECT_IN_CODE_MODE = [
   "read_skill",
 ] as const;
 
+const MCP_CACHE_TTL: Record<string, number> = {
+  "tools/list": 3_600_000,
+  "prompts/list": 86_400_000,
+  "resources/list": 86_400_000,
+  "resources/templates/list": 86_400_000,
+  "resources/read": 86_400_000,
+};
+
 function finalize(
   response: Response,
   opts: {
@@ -64,10 +72,22 @@ function finalize(
     cache?: string;
     cdnCache?: string;
     allow?: string;
+    https?: boolean;
   } = {},
 ): Response {
   const headers = new Headers(response.headers);
   headers.set("X-Content-Type-Options", "nosniff");
+  headers.set("X-Frame-Options", "DENY");
+  headers.set("Referrer-Policy", "no-referrer");
+  headers.set(
+    "Content-Security-Policy",
+    "default-src 'none'; frame-ancestors 'none'",
+  );
+  if (opts.https !== false)
+    headers.set(
+      "Strict-Transport-Security",
+      "max-age=63072000; includeSubDomains",
+    );
   if (!headers.has("Cache-Control"))
     headers.set("Cache-Control", opts.cache ?? "no-store");
   if (opts.cdnCache) headers.set("CDN-Cache-Control", opts.cdnCache);
@@ -80,6 +100,73 @@ function finalize(
     statusText: response.statusText,
     headers,
   });
+}
+
+async function withMcpCaching(
+  requestBody: Uint8Array | undefined,
+  response: Response,
+  operator: boolean,
+): Promise<Response> {
+  if (
+    !requestBody ||
+    response.status !== 200 ||
+    !(response.headers.get("content-type") ?? "").includes("application/json")
+  )
+    return response;
+  let reqJson: unknown;
+  try {
+    reqJson = JSON.parse(new TextDecoder().decode(requestBody));
+  } catch {
+    return response;
+  }
+  const reqs = Array.isArray(reqJson) ? reqJson : [reqJson];
+  const methodsById = new Map<string | number, string>();
+  for (const r of reqs) {
+    if (
+      r &&
+      typeof r === "object" &&
+      "method" in r &&
+      "id" in r &&
+      typeof r.method === "string" &&
+      (typeof r.id === "string" || typeof r.id === "number") &&
+      Object.hasOwn(MCP_CACHE_TTL, r.method)
+    )
+      methodsById.set(r.id, r.method);
+  }
+  if (!methodsById.size) return response;
+  const resJson = (await response.json()) as unknown;
+  const apply = (msg: unknown) => {
+    if (!msg || typeof msg !== "object" || !("id" in msg) || !("result" in msg))
+      return msg;
+    const m = msg as {
+      id: string | number;
+      result?: Record<string, unknown>;
+    };
+    const method = methodsById.get(m.id);
+    if (
+      !method ||
+      !m.result ||
+      typeof m.result !== "object" ||
+      m.result.resultType === "input_required"
+    )
+      return msg;
+    const cacheScope =
+      method === "tools/list" && operator ? "private" : "public";
+    return {
+      ...m,
+      result: {
+        ...m.result,
+        ttlMs: MCP_CACHE_TTL[method],
+        cacheScope,
+      },
+    };
+  };
+  const updated = Array.isArray(resJson) ? resJson.map(apply) : apply(resJson);
+  const bytes = new TextEncoder().encode(JSON.stringify(updated));
+  const headers = new Headers(response.headers);
+  headers.set("Content-Type", "application/json");
+  headers.set("Content-Length", String(bytes.byteLength));
+  return new Response(bytes, { status: response.status, headers });
 }
 
 function isNotModified(
@@ -181,7 +268,12 @@ async function isOperator(env: Env, ctx?: ExecutionContext): Promise<boolean> {
   }
 }
 
-export async function mcp(request: Request, env: Env, operator: boolean) {
+export async function mcp(
+  request: Request,
+  env: Env,
+  operator: boolean,
+  requestBody?: Uint8Array,
+) {
   const defs = definitions(env, operator);
   const workerLoader = env.LOADER;
   const classic =
@@ -311,14 +403,15 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
     for (const [name, def] of Object.entries(defs)) registerDirect(name, def);
   }
   for (const [path, text] of Object.entries(skills)) {
+    const mimeType = path.endsWith(".md") ? "text/markdown" : "text/plain";
     server.registerResource(
       path,
       `ietf-skill:///${path}`,
       {
         description: `Bundled IETF skill/reference: ${path}`,
-        mimeType: path.endsWith(".md") ? "text/markdown" : "text/plain",
+        mimeType,
       },
-      async (uri) => ({ contents: [{ uri: uri.href, text }] }),
+      async (uri) => ({ contents: [{ uri: uri.href, mimeType, text }] }),
     );
     if (path.endsWith("/SKILL.md"))
       server.registerPrompt(
@@ -335,7 +428,11 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
   });
   await server.connect(transport);
   try {
-    return await transport.handleRequest(request);
+    return await withMcpCaching(
+      requestBody,
+      await transport.handleRequest(request),
+      operator,
+    );
   } finally {
     await server.close();
   }
@@ -385,6 +482,18 @@ export default {
     const url = new URL(request.url);
     const method = request.method;
     const isHead = method === "HEAD";
+    if (
+      url.protocol === "http:" &&
+      url.hostname !== "localhost" &&
+      url.hostname !== "127.0.0.1"
+    ) {
+      const target = new URL(url.href);
+      target.protocol = "https:";
+      return finalize(
+        new Response(null, { status: 301, headers: { Location: target.href } }),
+        { cache: "public, max-age=3600", https: false },
+      );
+    }
     if (url.pathname === "/health") {
       if (method === "OPTIONS")
         return finalize(new Response(null, { status: 204 }), {
@@ -496,6 +605,7 @@ export default {
         return finalize(limited, { cors: isMcp });
       }
     }
+    let requestBody: Uint8Array | undefined;
     if (method === "POST") {
       const declared = Number(request.headers.get("content-length") ?? "0");
       if (Number.isFinite(declared) && declared > 64000) {
@@ -532,6 +642,7 @@ export default {
         body.set(chunk, offset);
         offset += chunk.length;
       }
+      requestBody = body;
       request = new Request(request, { body });
     }
     try {
@@ -541,7 +652,9 @@ export default {
           Response.json(await invoke(defs, adminOp, await request.json())),
         );
       }
-      return finalize(await mcp(request, env, operator), { cors: true });
+      return finalize(await mcp(request, env, operator, requestBody), {
+        cors: true,
+      });
     } catch (error) {
       console.error(
         JSON.stringify({

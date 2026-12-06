@@ -421,9 +421,13 @@ describe("public gathering and derived records", () => {
     dt.intercept({
       path: "/api/v1/group/group/?acronym=boguswg&limit=100",
     }).reply(200, JSON.stringify({ objects: [] }));
+    fetchMock
+      .get("https://mailarchive.ietf.org")
+      .intercept({ path: "/api/v1/stats/msg_counts/?list=boguswg" })
+      .reply(404, JSON.stringify({ error: "list not found" }));
     await expect(
       invoke(definitions(env), "start_gather", { name: "boguswg" }),
-    ).rejects.toThrow("Unknown IETF/IRTF group");
+    ).rejects.toThrow("Unknown IETF/IRTF group or mailing list");
     dt.intercept({
       path: "/api/v1/group/group/?acronym=pubwg&limit=100",
     }).reply(
@@ -2160,5 +2164,139 @@ describe("audit hardening", () => {
     expect(optAdmin.status).toBe(204);
     expect(optAdmin.headers.get("allow")).toBe("POST, OPTIONS");
     expect(optAdmin.headers.get("access-control-allow-origin")).toBeNull();
+
+    // Observatory security headers and HTTP -> HTTPS 301 redirect (preserving localhost).
+    expect(landing.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+    expect(landing.headers.get("strict-transport-security")).toBe(
+      "max-age=63072000; includeSubDomains",
+    );
+    expect(landing.headers.get("x-frame-options")).toBe("DENY");
+    expect(landing.headers.get("referrer-policy")).toBe("no-referrer");
+    const httpRedir = await worker.fetch(
+      new Request("http://ietf-mcp.thibmeu.com/health"),
+      env,
+    );
+    expect(httpRedir.status).toBe(301);
+    expect(httpRedir.headers.get("location")).toBe(
+      "https://ietf-mcp.thibmeu.com/health",
+    );
+    const localHttp = await worker.fetch(
+      new Request("http://localhost:8787/health"),
+      env,
+    );
+    expect(localHttp.status).toBe(200);
+  });
+
+  it("supports public gathering of archived IETF mailing lists like ai-in-standards", async () => {
+    const dt = fetchMock.get("https://datatracker.ietf.org");
+    dt.intercept({
+      path: "/api/v1/group/group/?acronym=ai-in-standards&limit=100",
+    }).reply(200, JSON.stringify({ objects: [] }));
+    fetchMock
+      .get("https://mailarchive.ietf.org")
+      .intercept({ path: "/api/v1/stats/msg_counts/?list=ai-in-standards" })
+      .reply(200, JSON.stringify({ msg_counts: { "ai-in-standards": 69 } }));
+    vi.spyOn(SharedFetch.prototype, "mail").mockResolvedValueOnce({
+      epoch: "7",
+      next: null,
+      docs: [
+        {
+          id: "threads/ai-in-standards/msg1",
+          kind: "threads",
+          title: "AI policy draft",
+          text: "Discussion on AI usage in IETF drafts.",
+          url: "https://mailarchive.ietf.org/arch/msg/ai-in-standards/msg1",
+          date: "2026-06-01T12:00:00Z",
+          author: "Alice <alice@example.org>",
+          thread: "msg1",
+        },
+      ],
+    });
+    dt.intercept({
+      path: "/api/v1/person/email/?address=alice%40example.org&limit=100",
+    }).reply(200, JSON.stringify({ objects: [] }));
+    const job = (await invoke(definitions(env), "start_gather", {
+      name: "ai-in-standards",
+    })) as { state: string; config: { lists?: string[] } };
+    expect(job.state).toBe("running");
+    expect(job.config.lists).toEqual(["ai-in-standards"]);
+    for (let i = 0; i < 4; i++) await alarm("ai-in-standards");
+    const c = corpusClient(env, "ai-in-standards");
+    expect((await c.status()).job).toMatchObject({ state: "done" });
+    expect((await c.count({ kind: "threads" })).count).toBe(1);
+    expect(
+      (await corpusClient(env, "_registry").list()).find(
+        (x) => x.name === "ai-in-standards",
+      )?.config,
+    ).toEqual({ name: "ai-in-standards", lists: ["ai-in-standards"] });
+  });
+
+  it("emits MCP 2026-07-28 caching hints (ttlMs and cacheScope) on list and markdown resource reads", async () => {
+    const publicTools = await rpc("tools/list", {});
+    expect(publicTools.body.result).toMatchObject({
+      ttlMs: 3_600_000,
+      cacheScope: "public",
+    });
+
+    const adminCtx = {
+      access: {
+        aud: "a",
+        getIdentity: async () => ({ email: "op@example.com" }),
+      },
+    } as unknown as ExecutionContext;
+    const opToolsRes = await worker.fetch(
+      new Request("https://test/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/list",
+          params: {},
+        }),
+      }),
+      env,
+      adminCtx,
+    );
+    const opTools = (await opToolsRes.json()) as any;
+    expect(opTools.result).toMatchObject({
+      ttlMs: 3_600_000,
+      cacheScope: "private",
+    });
+
+    const prompts = await rpc("prompts/list", {});
+    expect(prompts.body.result).toMatchObject({
+      ttlMs: 86_400_000,
+      cacheScope: "public",
+    });
+
+    const resources = await rpc("resources/list", {});
+    expect(resources.body.result).toMatchObject({
+      ttlMs: 86_400_000,
+      cacheScope: "public",
+    });
+
+    const templates = await rpc("resources/templates/list", {});
+    expect(templates.body.result).toMatchObject({
+      ttlMs: 86_400_000,
+      cacheScope: "public",
+    });
+
+    const mdSkill = await rpc("resources/read", {
+      uri: "ietf-skill:///ietf-http/SKILL.md",
+    });
+    expect(mdSkill.body.result).toMatchObject({
+      ttlMs: 86_400_000,
+      cacheScope: "public",
+    });
+    expect(mdSkill.body.result.contents[0]).toMatchObject({
+      uri: "ietf-skill:///ietf-http/SKILL.md",
+      mimeType: "text/markdown",
+    });
   });
 });

@@ -98,7 +98,7 @@ export function initialTasks(config: CorpusConfig): Task[] {
     tasks.push({
       type: "mail",
       url: list,
-      data: { since: config.since ?? "1990-01-01" },
+      data: { since: config.since ?? defaultSince() },
     });
   if (config.recentDays) {
     const cutoff = new Date(Date.now() - config.recentDays * 86400_000)
@@ -152,6 +152,12 @@ export function processTask(
       task.type === "text"
         ? "text/markdown, text/plain;q=0.9"
         : "application/json",
+      task.type === "text" &&
+        /^https:\/\/(?:raw\.githubusercontent\.com|www\.rfc-editor\.org\/rfc|www\.ietf\.org\/archive\/id)\//.test(
+          task.url,
+        )
+        ? 86400
+        : undefined,
     );
     const docs: Document[] = [],
       tasks: Task[] = [];

@@ -1509,7 +1509,7 @@ export function definitions(
   defs.start_gather = {
     description: operator
       ? "Operator shared gather. Duplicate requests join the active job."
-      : "Gather a chartered IETF/IRTF group corpus that is missing or more than a day old, e.g. {name:'httpbis'}. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups bootstrap from verified prebuilt snapshots within minutes. Poll gather_status.",
+      : "Gather a chartered IETF/IRTF group or public IETF mailing list that is missing or more than a day old, e.g. {name:'httpbis'}, {name:'ai-in-standards'}, or {name:'ietf-announce'}. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups bootstrap from verified prebuilt snapshots within minutes. Poll gather_status.",
     schema: operator ? CorpusConfig : z.object({ name: Name }),
     readOnly: false,
     openWorld: true,
@@ -1526,13 +1526,32 @@ export function definitions(
         if (known) {
           a = known.config;
         } else {
-          // Verify the requested acronym is a real IETF/IRTF group before allocating storage.
+          // Verify the requested name is a real IETF/IRTF group or archived mailing list before allocating storage.
           const check = await live(api("group/group", { acronym: a.name }));
-          if (!check.items.length)
-            throw new UserError(
-              `Unknown IETF/IRTF group "${a.name}". Custom corpora require operator authorization.`,
-            );
-          a = { name: a.name, group: a.name };
+          if (check.items.length) {
+            a = { name: a.name, group: a.name };
+          } else {
+            let isList = false;
+            try {
+              const res = await sharedFetch(
+                env,
+                `https://mailarchive.ietf.org/api/v1/stats/msg_counts/?list=${encodeURIComponent(a.name)}`,
+                "application/json",
+                300,
+              );
+              const data = JSON.parse(res.body) as {
+                msg_counts?: Record<string, number>;
+              };
+              isList = Object.hasOwn(data.msg_counts ?? {}, a.name);
+            } catch (err) {
+              if (!/\breturned 404\b/.test(String(err))) throw err;
+            }
+            if (!isList)
+              throw new UserError(
+                `Unknown IETF/IRTF group or mailing list "${a.name}". Custom corpora require operator authorization.`,
+              );
+            a = { name: a.name, lists: [a.name] };
+          }
         }
         publicBudget = Number(env.DAILY_GATHERS ?? "20");
       }

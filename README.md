@@ -69,8 +69,10 @@ For operator mutations, set
 ## Data model
 
 - **Public gathers:** Anyone can bootstrap a missing chartered IETF/IRTF group
-  with `start_gather` (verified against Datatracker, bounded by `DAILY_GATHERS`,
-  reusing snapshots fresher than 24 h). Covered groups bootstrap from the
+  or public IETF mailing list (e.g. `ai-in-standards`, `ietf-announce`,
+  `architecture-discuss`) with `start_gather` (verified against Datatracker and
+  Mailarchive, bounded by `DAILY_GATHERS`, reusing snapshots fresher than 24 h).
+  Covered groups bootstrap from the
   [ietf-llm seed store](https://seed-store.mnot.net/v11/index.json) via a single
   SHA-256-verified download, stage a pre-publish IMAP mail delta, and publish
   atomically as an immutable snapshot.
