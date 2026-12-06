@@ -1,0 +1,54 @@
+name: MCP issue or observation
+description: Report a bug, slow query, truncation, or retrieval issue with ietf-mcp-worker
+labels: ["mcp"]
+body:
+  - type: input
+    id: model
+    attributes:
+      label: LLM model
+      placeholder: "e.g., Claude Opus 4.6, GPT-5.4, Gemini 3.1 Pro"
+    validations:
+      required: true
+  - type: input
+    id: harness
+    attributes:
+      label: Client / harness and version
+      placeholder: "e.g., Claude Code 2.1.x, Codex 0.x, OpenCode, Pi, Antigravity, ChatGPT web, Claude web"
+    validations:
+      required: true
+  - type: dropdown
+    id: endpoint
+    attributes:
+      label: Endpoint / mode
+      options:
+        - "https://ietf-mcp.thibmeu.com/mcp (hybrid code mode)"
+        - "https://ietf-mcp.thibmeu.com/mcp/classic (all direct tools)"
+        - "Self-hosted / local"
+    validations:
+      required: true
+  - type: textarea
+    id: issue
+    attributes:
+      label: Actual issue
+      description: What happened vs. what you expected?
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Numbers & measurements
+      description: Latency, token/char counts, hit counts, indexing progress, HTTP status or error message.
+      placeholder: "e.g., grep_corpus took 1.8s, scanned 50/14765 docs, returned 24k truncated response"
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: Prompt, corpus name, and exact tool call(s) / arguments (or execute script).
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: strategy
+    attributes:
+      label: Recommended strategy / observations
+      description: Suggested fix, workaround, or comparison with another tool (e.g., mnot/ietf-llm).

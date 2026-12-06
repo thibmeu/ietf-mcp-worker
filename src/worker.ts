@@ -123,7 +123,14 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
   const classic =
     !workerLoader || new URL(request.url).pathname.endsWith("/classic");
   const server = new McpServer(
-    { name: "ietf-mcp-worker", version: "0.2.0" },
+    {
+      name: "ietf-mcp-worker",
+      title: "IETF Research MCP",
+      version: "0.2.0",
+      description:
+        "Shared IETF/IRTF research MCP server by Thibault Meunier — searches charters, drafts, RFCs, mailing lists, GitHub issues/PRs, and meeting records. Issues: https://github.com/thibmeu/ietf-mcp-worker/issues",
+      websiteUrl: "https://github.com/thibmeu/ietf-mcp-worker",
+    },
     { instructions: mcpInstructions(!classic) },
   );
   const registerDirect = (name: string, def: Definition) =>
@@ -318,7 +325,13 @@ export default {
     const isAdmin = adminOp !== undefined;
     if (!isMcp && !isAdmin)
       return new Response(
-        "IETF MCP server: connect via Streamable HTTP at /mcp (code mode) or /mcp/classic (direct tools).\n",
+        [
+          "IETF Research MCP (by Thibault Meunier)",
+          "Shared IETF/IRTF research MCP server — charters, drafts, RFCs, mailing lists, GitHub issues/PRs, and meeting records.",
+          "Connect via Streamable HTTP at /mcp (hybrid code mode) or /mcp/classic (all direct tools).",
+          "Source & issues: https://github.com/thibmeu/ietf-mcp-worker",
+          "",
+        ].join("\n"),
         { status: url.pathname === "/" ? 200 : 404 },
       );
     if (isMcp && request.method === "OPTIONS")

@@ -200,6 +200,11 @@ const filters = z.object({
 const corpus = z.object({ corpus: Name });
 const selection = corpus.extend(filters.shape);
 const text = z.string().min(1).max(1000);
+const RfcNumber = z.coerce.number().int().positive().max(99999);
+const slug = (uri: unknown) =>
+  typeof uri === "string"
+    ? (uri.replace(/\/+$/, "").split("/").pop() ?? uri)
+    : null;
 const read = corpus.extend({
   id: text,
   start: z.number().int().min(1).default(1),
@@ -546,7 +551,7 @@ export function definitions(
     },
     grep_corpus: {
       description:
-        "Literal or regex search with explicit denominator, pagination, and coverage. No semantic inference. Literal mode is case-insensitive; regex mode uses linear-time RE2 syntax (no backreferences or lookahead), multiline, and pages up to 50 records.",
+        "Literal or regex search with explicit denominator, pagination, and coverage. No semantic inference. Literal mode is case-insensitive; regex mode uses linear-time RE2 syntax (no backreferences or lookahead), multiline, and scans up to 8 MB per page.",
       schema: selection.extend({
         pattern: text,
         regex: z.boolean().default(false),
@@ -777,31 +782,97 @@ export function definitions(
       openWorld: true,
       run: async (a) => {
         const draft = stripDraftRev(a.name);
-        return {
-          document: await live(api("doc/document", { name: draft })),
-          reviews: await live(
+        const [document, reviews, ballots] = await Promise.all([
+          live(api("doc/document", { name: draft })),
+          live(
             api("review/reviewassignment", {
               review_request__doc__name: draft,
             }),
           ),
-          ballots: await live(
-            api("doc/ballotpositiondocevent", { doc__name: draft }),
-          ),
+          live(api("doc/ballotpositiondocevent", { doc__name: draft })),
+        ]);
+        return {
+          document: {
+            ...document,
+            items: document.items.map((d) => ({
+              name: d.name,
+              rev: d.rev,
+              title: d.title,
+              expires: d.expires,
+              pages: d.pages,
+              rfc: d.rfc,
+              stream: slug(d.stream),
+              intendedStdLevel: slug(d.intended_std_level),
+              group: slug(d.group),
+              shepherd: slug(d.shepherd),
+              ad: slug(d.ad),
+              states: Array.isArray(d.states) ? d.states.map(slug) : [],
+            })),
+          },
+          reviews: {
+            ...reviews,
+            items: reviews.items.map((r) => ({
+              id: r.id,
+              rev: r.reviewed_rev ?? null,
+              state: slug(r.state),
+              result: slug(r.result),
+              reviewer: slug(r.reviewer),
+              review: slug(r.review),
+              assigned: r.assigned_on ?? null,
+              completed: r.completed_on ?? null,
+              url: r.mailarch_url ?? null,
+            })),
+          },
+          ballots: {
+            ...ballots,
+            items: ballots.items.map((b) => ({
+              rev: b.rev ?? null,
+              position: slug(b.pos),
+              balloter: slug(b.balloter),
+              time: b.time ?? null,
+              desc: b.desc ?? null,
+              ...(typeof b.comment === "string" && b.comment
+                ? { comment: b.comment.slice(0, 300) }
+                : {}),
+              ...(typeof b.discuss === "string" && b.discuss
+                ? { discuss: b.discuss.slice(0, 300) }
+                : {}),
+            })),
+          },
         };
       },
     },
     meeting_schedule: {
       description:
-        "Live sessions for a group; follow next pages for complete schedules.",
+        "Live sessions for a group (newest first); follow next pages for complete schedules.",
       schema: z.object({ group: Name, since: DateString.optional() }),
       openWorld: true,
-      run: async (a) =>
-        live(
+      run: async (a) => {
+        const page = await live(
           api("meeting/session", {
             group__acronym: a.group,
+            order_by: "-id",
             ...(a.since ? { meeting__date__gte: a.since } : {}),
           }),
-        ),
+        );
+        return {
+          ...page,
+          items: page.items.map((s) => ({
+            id: s.id,
+            meeting: slug(s.meeting),
+            name: s.name ?? "",
+            short: s.short ?? "",
+            type: slug(s.type),
+            status: slug(s.status),
+            duration: s.requested_duration ?? null,
+            attendees: s.attendees ?? null,
+            ...(typeof s.agenda_note === "string" && s.agenda_note
+              ? { agendaNote: s.agenda_note.slice(0, 200) }
+              : {}),
+            materialsCount: Array.isArray(s.materials) ? s.materials.length : 0,
+          })),
+        };
+      },
     },
     meeting_agenda: {
       description:
@@ -943,12 +1014,38 @@ export function definitions(
         query: text,
         limit: z.number().int().min(1).max(100).default(20),
       }),
-      run: async (a) => stub("groups").search(a.query, a),
+      run: async (a) => {
+        const res = await stub("groups").search(a.query, a, 300);
+        return {
+          ...res,
+          items: res.items.map(
+            ({
+              id,
+              kind,
+              title,
+              url,
+              date,
+              score,
+              text: excerpt,
+              partial,
+            }) => ({
+              id,
+              kind,
+              title,
+              url,
+              date,
+              score,
+              excerpt,
+              partial,
+            }),
+          ),
+        };
+      },
     },
     get_rfc_info: {
       description:
         "RFC Editor metadata (status, updates, obsoletes) plus the full reference graph from rfc.fyi: this RFC's normative and informative references and every RFC citing it. Does not return RFC text.",
-      schema: z.object({ rfc: z.number().int().positive().max(99999) }),
+      schema: z.object({ rfc: RfcNumber }),
       openWorld: true,
       run: async (a) => {
         const r = await sharedFetch(
@@ -997,7 +1094,7 @@ export function definitions(
       description:
         "Verbatim published RFC section or outline from the gathered RFC corpus, with obsoleted/updated status guards when present.",
       schema: z.object({
-        rfc: z.number().int().positive().max(99999),
+        rfc: RfcNumber,
         section: z.string().default("outline"),
         lines: z.number().int().min(1).max(500).default(200),
       }),
@@ -1085,7 +1182,7 @@ export function definitions(
       "Search what RFCs say, semantically when AI is configured. Optionally scope to one RFC number. Does not establish absence.",
     schema: z.object({
       query: text,
-      rfc: z.number().int().positive().max(99999).optional(),
+      rfc: RfcNumber.optional(),
       limit: z.number().int().min(1).max(30).default(10),
     }),
     run: (a) =>
@@ -1214,31 +1311,61 @@ export function definitions(
     schema: z.object({ query: text }),
     run: async (a) => {
       const all = await registry.list();
+      const results = await Promise.all(
+        all.slice(0, 20).map(async (c) => {
+          try {
+            const res = await stub(c.name).search(a.query, { limit: 3 }, 0);
+            return {
+              corpus: c.name,
+              topScore: res.items[0]?.score ?? 0,
+              hits: res.items.map(({ id, kind, title, date, score }) => ({
+                id,
+                kind,
+                title,
+                date,
+                score,
+              })),
+            };
+          } catch (error) {
+            return { corpus: c.name, error: String(error) };
+          }
+        }),
+      );
+      results.sort(
+        (x, y) =>
+          ("topScore" in y ? (y.topScore ?? 0) : -1) -
+          ("topScore" in x ? (x.topScore ?? 0) : -1),
+      );
       return {
-        results: await Promise.all(
-          all.slice(0, 20).map(async (c) => {
-            try {
-              return {
-                corpus: c.name,
-                ...(await stub(c.name).search(a.query, { limit: 3 })),
-              };
-            } catch (error) {
-              return { corpus: c.name, error: String(error) };
-            }
-          }),
-        ),
+        results,
         omitted: Math.max(0, all.length - 20),
       };
     },
   };
   defs.list_topics = {
     description:
-      "Topic clusters for a corpus: spherical k-means over thread and issue embeddings (or the seed snapshot's topic map), labelled by distinguishing title terms. Clusters group related discussion; they are not decisions or positions.",
+      "Topic clusters for a corpus: spherical k-means over thread and issue embeddings (or the seed snapshot's topic map), labelled by distinguishing title terms. Use read_file_section on a topic id for the full member list. Clusters group related discussion; they are not decisions or positions.",
     schema: corpus.extend({
       limit: z.number().int().min(1).max(200).default(50),
       offset: z.number().int().min(0).max(100000).default(0),
     }),
-    run: async (a) => stub(a.corpus).query({ ...a, kind: "topics" }),
+    run: async (a) => {
+      const page = await stub(a.corpus).query({ ...a, kind: "topics" }, 0);
+      return {
+        ...page,
+        items: page.items.map(({ id, title, date, metadata }) => ({
+          id,
+          title,
+          date,
+          size: metadata.size ?? null,
+          terms: metadata.terms ?? [],
+          sampleMembers: Array.isArray(metadata.members)
+            ? metadata.members.slice(0, 5)
+            : [],
+          method: metadata.method ?? null,
+        })),
+      };
+    },
   };
   defs.find_person = {
     description:

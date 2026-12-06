@@ -14,8 +14,20 @@
     "format": "prettier --write \"src/*.ts\" \"scripts/*.{ts,mjs}\" \"tests/**/*.ts\" \"docs/*.md\" README.md package.json tsconfig.json vite.config.ts vitest.config.ts \"wrangler*.jsonc\"",
     "format:check": "prettier --check \"src/*.ts\" \"scripts/*.{ts,mjs}\" \"tests/**/*.ts\" \"docs/*.md\" README.md package.json tsconfig.json vite.config.ts vitest.config.ts \"wrangler*.jsonc\""
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "ietf",
+    "mcp",
+    "cloudflare-workers"
+  ],
+  "author": "Thibault Meunier <mail@thibaultmeunier.com>",
+  "homepage": "https://github.com/thibmeu/ietf-mcp-worker#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/thibmeu/ietf-mcp-worker.git"
+  },
+  "bugs": {
+    "url": "https://github.com/thibmeu/ietf-mcp-worker/issues"
+  },
   "license": "MIT",
   "type": "module",
   "dependencies": {

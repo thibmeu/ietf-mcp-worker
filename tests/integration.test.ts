@@ -494,6 +494,27 @@ describe("public gathering and derived records", () => {
         regex: true,
       }),
     ).rejects.toThrow("Invalid regex");
+    // Scans past non-matching records when limit is smaller than total docs (rfc9111 is cached by gather()).
+    const remote = fetchMock.get("https://www.rfc-editor.org");
+    remote
+      .intercept({ path: "/rfc/rfc9110.json" })
+      .reply(200, JSON.stringify({ title: "RFC 9110" }));
+    remote.intercept({ path: "/rfc/rfc9110.txt" }).reply(200, "No match here.");
+    await corpusClient(env, "test-rfc-multi").start({
+      name: "test-rfc-multi",
+      rfcs: [9110, 9111],
+    });
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("test-rfc-multi"));
+    for (let i = 0; i < 6; i++) await runDurableObjectAlarm(stub);
+    const multi = (await invoke(definitions(env), "grep_corpus", {
+      corpus: "test-rfc-multi",
+      pattern: "cache\\s+SECRETS",
+      regex: true,
+      limit: 1,
+    })) as any;
+    expect(multi).toMatchObject({ scanned: 2, total: 2, nextOffset: null });
+    expect(multi.items).toHaveLength(1);
+    expect(multi.items[0].id).toBe("rfcs/rfc9111");
   });
   it("returns the RFC reference graph in both directions", async () => {
     fetchMock
@@ -512,7 +533,7 @@ describe("public gathering and derived records", () => {
         }),
       );
     expect(
-      await invoke(definitions(env), "get_rfc_info", { rfc: 9111 }),
+      await invoke(definitions(env), "get_rfc_info", { rfc: "9111" }),
     ).toMatchObject({
       title: "HTTP Caching",
       references: { normative: [2119, 9110], informative: [] },

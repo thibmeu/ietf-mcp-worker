@@ -79,8 +79,8 @@ the sandbox is created. This bounds creation charges even if clients change IPs.
 Public gathers and summaries use the same atomic coordinator, under the `gather`
 and `summary` budgets. Summaries are cached in the corpus object, keyed by
 model and transcript hash, so repeated requests cost nothing. Regex search uses
-RE2 (linear time), so a hostile pattern cannot backtrack. Each call scans at
-most 50 records and 8 MB of text.
+RE2 (linear time), so a hostile pattern cannot backtrack. Each call scans up to
+8 MB of text (1.5 s) per page until `limit` matching records are found.
 
 The HTTP limiter is per IP and regional, not globally exact. Read operations
 are bounded but broad substring searches still scan corpus text. Do not treat

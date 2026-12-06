@@ -20,9 +20,29 @@ Based on [mnot/ietf-llm](https://github.com/mnot/ietf-llm) (`10465d5f`) and its
   `CF_ACCESS_AUD`) for custom corpora, `stop_gather`, refresh schedules, and the
   `rfcs`/`groups` mirrors.
 
-Connect any Streamable HTTP MCP client (including ChatGPT and Claude custom
-connectors; CORS is enabled) to `https://ietf-mcp.thibmeu.com/mcp` or
-`http://localhost:8787/mcp`.
+Connect any Streamable HTTP MCP client (CORS is enabled) to
+`https://ietf-mcp.thibmeu.com/mcp` (or `/mcp/classic` for all direct tools, or
+`http://localhost:8787/mcp` locally).
+
+## Connect
+
+**Web apps (remote MCP connector, no auth):**
+
+- **ChatGPT:** Enable Developer Mode and add `https://ietf-mcp.thibmeu.com/mcp`
+  as a custom MCP server ([OpenAI guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)).
+- **Claude (web & Desktop):** Open **Customize / Settings → Connectors → Add
+  custom connector** and enter `https://ietf-mcp.thibmeu.com/mcp`
+  ([Anthropic guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp)).
+
+**Local CLI & coding agents:**
+
+| Client          | Command                                                                 | Docs                                                                                       |
+| --------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **Claude Code** | `claude mcp add --transport http ietf https://ietf-mcp.thibmeu.com/mcp` | [Claude Code MCP](https://code.claude.com/docs/en/mcp)                                     |
+| **Codex**       | `codex mcp add ietf --url https://ietf-mcp.thibmeu.com/mcp`             | [Codex MCP](https://developers.openai.com/codex/mcp)                                       |
+| **OpenCode**    | `opencode mcp add ietf --global --url https://ietf-mcp.thibmeu.com/mcp` | [OpenCode MCP](https://opencode.ai/docs/mcp-servers/)                                      |
+| **Pi**          | `pi mcp add ietf --url https://ietf-mcp.thibmeu.com/mcp`                | [Pi MCP](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) |
+| **Antigravity** | `agy mcp add ietf https://ietf-mcp.thibmeu.com/mcp`                     | [Antigravity MCP](https://antigravity.google/docs/mcp/)                                    |
 
 ## Run locally & CLI
 
@@ -90,6 +110,8 @@ npm run deploy
   100,000 pagination offset cap.
 
 More detail: [architecture](docs/architecture.md) · [costs](docs/costs.md) ·
-[coverage](docs/coverage.md) · [validation](docs/validation.md).
+[coverage](docs/coverage.md) · [validation](docs/validation.md) ·
+[report an issue](https://github.com/thibmeu/ietf-mcp-worker/issues/new/choose).
 
-MIT licensed; vendored skill text is CC-BY-4.0 ([skills/VENDORED.md](skills/VENDORED.md)).
+By Thibault Meunier · MIT licensed; vendored skill text is CC-BY-4.0
+([skills/VENDORED.md](skills/VENDORED.md)).

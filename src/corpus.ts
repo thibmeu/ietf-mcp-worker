@@ -130,8 +130,15 @@ export class Corpus extends DurableObject<Env> {
       version TEXT, id TEXT, kind TEXT, title TEXT, text TEXT, url TEXT, date TEXT,
       author TEXT, thread TEXT, replyTo TEXT, state TEXT, labels TEXT, metadata TEXT, hash TEXT,
       PRIMARY KEY(version,id))`);
+    ctx.storage.sql.exec("DROP INDEX IF EXISTS by_kind_date");
     ctx.storage.sql.exec(
-      "CREATE INDEX IF NOT EXISTS by_kind_date ON documents(version,kind,date)",
+      "CREATE INDEX IF NOT EXISTS by_kind_date_id ON documents(version,kind,date,id)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS by_kind_state ON documents(version,kind,state,date,id)",
+    );
+    ctx.storage.sql.exec(
+      "CREATE INDEX IF NOT EXISTS by_date ON documents(version,date,id,kind,hash)",
     );
     ctx.storage.sql.exec(
       "CREATE INDEX IF NOT EXISTS by_url ON documents(version,url)",
@@ -969,7 +976,7 @@ export class Corpus extends DurableObject<Env> {
              AND NOT EXISTS (
                SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash
              )
-           ORDER BY d.date DESC, d.id
+           ORDER BY d.date DESC, d.id DESC
            LIMIT 20`,
           version,
         )
@@ -1283,8 +1290,9 @@ export class Corpus extends DurableObject<Env> {
     };
   }
   /**
-   * Linear-time (RE2) regex scan over one page of published records. Stops early
-   * at a byte budget; nextOffset resumes exactly where scanning stopped.
+   * Linear-time (RE2) regex scan over published records, advancing through
+   * batches until `limit` matching records are collected or the byte/time
+   * budget is hit. `nextOffset` resumes at the exact next unscanned record.
    */
   scan(pattern: string, ignoreCase: boolean, filters: Filters = {}) {
     let re: RE2JS;
@@ -1296,81 +1304,95 @@ export class Corpus extends DurableObject<Env> {
     } catch (error) {
       throw new Error(`Invalid regex: ${(error as Error).message}`);
     }
+    this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
     const base = where({ ...filters, contains: undefined });
-    const offset = filters.offset ?? 0;
-    const page = this.query({
-      ...filters,
-      contains: undefined,
-      limit: Math.min(50, filters.limit ?? 50),
-    });
+    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
+    const maxMatches = Math.max(1, Math.min(200, filters.limit ?? 50));
     const total = this.ctx.storage.sql
       .exec<{ n: number }>(
         `SELECT count(*) n FROM documents WHERE version=?${base.sql}`,
-        page.version,
+        version,
         ...base.bindings,
       )
       .one().n;
+    const BATCH = 100;
+    const MAX_BYTES = 8_000_000;
+    const MAX_MS = 1_500;
+    const startedAt = Date.now();
     const items = [];
     let scanned = 0,
       bytes = 0;
-    for (const d of page.items) {
-      if (bytes > 8_000_000) break;
-      scanned++;
-      bytes += d.text.length;
-      const m = re.matcher(d.text);
-      const hits: { line: number; text: string }[] = [];
-      let line = 1,
-        counted = 0;
-      while (hits.length < 5 && m.find()) {
-        const start = m.start();
-        for (
-          let i = d.text.indexOf("\n", counted);
-          i !== -1 && i < start;
-          i = d.text.indexOf("\n", i + 1)
-        ) {
-          line++;
-          counted = i + 1;
+    scanLoop: while (
+      offset + scanned < total &&
+      items.length < maxMatches &&
+      bytes < MAX_BYTES &&
+      (scanned === 0 || Date.now() - startedAt < MAX_MS)
+    ) {
+      const rows = this.ctx.storage.sql
+        .exec<Pick<Stored, "id" | "url" | "title" | "date" | "text">>(
+          `SELECT id,url,title,date,text FROM documents WHERE version=?${base.sql} ORDER BY date,id LIMIT ? OFFSET ?`,
+          version,
+          ...base.bindings,
+          BATCH,
+          offset + scanned,
+        )
+        .toArray();
+      if (!rows.length) break;
+      for (const d of rows) {
+        if (
+          scanned > 0 &&
+          (bytes >= MAX_BYTES || Date.now() - startedAt >= MAX_MS)
+        )
+          break scanLoop;
+        scanned++;
+        bytes += d.text.length;
+        const m = re.matcher(d.text);
+        const hits: { line: number; text: string }[] = [];
+        let line = 1,
+          counted = 0;
+        while (hits.length < 5 && m.find()) {
+          const start = m.start();
+          for (
+            let i = d.text.indexOf("\n", counted);
+            i !== -1 && i < start;
+            i = d.text.indexOf("\n", i + 1)
+          ) {
+            line++;
+            counted = i + 1;
+          }
+          const from = d.text.lastIndexOf("\n", start - 1) + 1;
+          const end = d.text.indexOf("\n", m.end());
+          hits.push({
+            line,
+            text: d.text.slice(
+              from,
+              Math.min(end < 0 ? d.text.length : end, from + 400),
+            ),
+          });
         }
-        const from = d.text.lastIndexOf("\n", start - 1) + 1;
-        const end = d.text.indexOf("\n", m.end());
-        hits.push({
-          line,
-          text: d.text.slice(
-            from,
-            Math.min(end < 0 ? d.text.length : end, from + 400),
-          ),
-        });
+        if (hits.length) {
+          items.push({
+            id: d.id,
+            url: d.url,
+            title: d.title,
+            date: d.date,
+            hits,
+          });
+          if (items.length >= maxMatches) break scanLoop;
+        }
       }
-      if (hits.length)
-        items.push({
-          id: d.id,
-          url: d.url,
-          title: d.title,
-          date: d.date,
-          hits,
-        });
+      if (rows.length < BATCH) break;
     }
-    const hasMore = scanned < page.items.length || page.nextOffset !== null;
-    const candidate =
-      scanned < page.items.length
-        ? offset + scanned
-        : (page.nextOffset ?? offset + page.items.length);
+    const next = offset + scanned;
     return {
       items,
       scanned,
       total,
-      ...(scanned < page.items.length
-        ? continuation(true, candidate)
-        : page.nextOffset !== null
-          ? { nextOffset: page.nextOffset }
-          : "truncated" in page && page.truncated
-            ? {
-                nextOffset: null,
-                truncated: true,
-                reason: page.reason,
-              }
-            : continuation(hasMore, candidate)),
-      version: page.version,
+      ...continuation(next < total, next),
+      version,
     };
   }
   count(filters: Filters = {}) {
@@ -1400,22 +1422,29 @@ export class Corpus extends DurableObject<Env> {
       .toArray()[0];
     return row ? { ...unpack(row), version: row.version } : null;
   }
-  search(query: string, filters: Filters = {}) {
+  search(query: string, filters: Filters = {}, chars = 1200) {
     this.ensurePublication();
     const tokens = query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 30) ?? [];
     if (!tokens.length) return { items: [], mode: "lexical" };
     const version = this.active() ?? "";
     const clause = where(filters, "documents.");
     const limit = Math.min(100, filters.limit ?? 20);
-    const runFts = (expr: string, cap: number) =>
+    const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
+    const textExpr =
+      cap === 0
+        ? "'' text, (length(documents.text) > 0) partial"
+        : "substr(documents.text, 1, ?) text, (length(documents.text) > ?) partial";
+    const runFts = (expr: string, maxRows: number) =>
       this.ctx.storage.sql
-        .exec<Stored & { score: number }>(
-          `SELECT documents.*, bm25(search, 0, 0, 5.0, 1.0) score FROM search JOIN documents USING(version,id)
-      WHERE search MATCH ? AND documents.version=?${clause.sql} ORDER BY score LIMIT ?`,
+        .exec<Stored & { score: number; partial: number }>(
+          `SELECT documents.version,documents.id,documents.kind,documents.title,${textExpr},documents.url,documents.date,documents.author,documents.thread,documents.replyTo,documents.state,documents.labels,documents.metadata,documents.hash,bm25(search, 0, 0, 5.0, 1.0) score
+           FROM search JOIN documents USING(version,id)
+           WHERE search MATCH ? AND documents.version=?${clause.sql} ORDER BY score LIMIT ?`,
+          ...(cap === 0 ? [] : [cap, cap]),
           expr,
           version,
           ...clause.bindings,
-          cap,
+          maxRows,
         )
         .toArray();
     // Prefer documents matching all tokens; fall back to OR if sparse.
@@ -1437,8 +1466,7 @@ export class Corpus extends DurableObject<Env> {
       items: rows.map((row) => ({
         ...unpack(row),
         score: -row.score,
-        text: row.text.slice(0, 1200),
-        partial: row.text.length > 1200,
+        partial: Boolean(row.partial),
       })),
       mode: "lexical",
       exhaustive: false,
