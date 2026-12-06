@@ -489,9 +489,10 @@ export default {
     ) {
       const target = new URL(url.href);
       target.protocol = "https:";
+      // Never cache the HTTP -> HTTPS redirect: Workers Cache keys ignore scheme, so caching 301 would loop HTTPS.
       return finalize(
         new Response(null, { status: 301, headers: { Location: target.href } }),
-        { cache: "public, max-age=3600", https: false },
+        { https: false },
       );
     }
     if (url.pathname === "/health") {

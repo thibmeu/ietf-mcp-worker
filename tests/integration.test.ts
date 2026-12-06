@@ -2182,6 +2182,7 @@ describe("audit hardening", () => {
     expect(httpRedir.headers.get("location")).toBe(
       "https://ietf-mcp.thibmeu.com/health",
     );
+    expect(httpRedir.headers.get("cache-control")).toBe("no-store");
     const localHttp = await worker.fetch(
       new Request("http://localhost:8787/health"),
       env,
