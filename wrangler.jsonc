@@ -26,6 +26,7 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Corpus", "SharedFetch"] }],
   "worker_loaders": [{ "binding": "LOADER" }],
+  "services": [{ "binding": "EVAL", "service": "ietf-mcp-eval" }],
   "ratelimits": [
     {
       "name": "RATE_LIMIT",

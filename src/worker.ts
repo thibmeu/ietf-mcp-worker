@@ -1,8 +1,10 @@
 import { DynamicWorkerExecutor } from "@cloudflare/codemode";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
+import { RpcTarget } from "cloudflare:workers";
 import { z } from "zod";
 import { mcpInstructions, publicError, UserError } from "./domain";
+import type { EvalOutcome } from "./eval-worker";
 import { corpusClient, type Env } from "./env";
 import { definitions, discover, invoke, type Definition } from "./tools";
 import { LANDING_CSS, LANDING_HTML, LANDING_MD } from "./landing";
@@ -11,6 +13,15 @@ import { adminReport, renderAdminHtml } from "./admin";
 import skills from "./skills.json";
 export { Corpus } from "./corpus";
 export { SharedFetch } from "./fetch";
+
+class HostBridge extends RpcTarget {
+  constructor(private readonly fn: (name: unknown, args: unknown) => Promise<unknown>) {
+    super();
+  }
+  call(name: unknown, args: unknown) {
+    return this.fn(name, args);
+  }
+}
 
 declare const __BUILD_TIME__: string | undefined;
 
@@ -327,47 +338,41 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
         },
       },
       async ({ code }) => {
-        const daily = Number(env.DAILY_EXECUTIONS ?? "100");
-        if (
-          !Number.isSafeInteger(daily) ||
-          daily < 1 ||
-          !(await corpusClient(env, "_registry").reserveExecution(daily))
-        )
-          return {
-            ...result({
-              error:
-                "Daily shared code-execution safety budget reached. Direct tools remain available.",
-            }),
-            isError: true,
-          };
         let calls = 0;
-        const limits = { cpuMs: 100, subRequests: 50 };
-        const loader: WorkerLoader = {
-          load: (code) => workerLoader.load({ ...code, limits }),
-          get: (name, getCode) =>
-            workerLoader.get(name, async () => ({
-              ...(await getCode()),
-              limits,
-            })),
+        const callHost = async (name: unknown, args: unknown) => {
+          if (++calls > 40) throw new UserError("Host call budget exhausted");
+          if (typeof name !== "string") throw new UserError("Operation name must be a string");
+          return invoke(defs, name, args);
         };
-        const executor = new DynamicWorkerExecutor({
-          loader,
-          timeout: 10000,
-          globalOutbound: null,
-        });
-        const execution = await executor.execute(code, [
-          {
-            name: "ietf",
-            fns: {
-              call: async (name, args) => {
-                if (++calls > 40) throw new UserError("Host call budget exhausted");
-                if (typeof name !== "string")
-                  throw new UserError("Operation name must be a string");
-                return invoke(defs, name, args);
-              },
-            },
-          },
-        ]);
+        const daily = Number(env.DAILY_EXECUTIONS ?? "100");
+        const useDynamic =
+          Number.isSafeInteger(daily) &&
+          daily >= 1 &&
+          (await corpusClient(env, "_registry").reserveExecution(daily));
+        const execution: EvalOutcome = useDynamic
+          ? await (() => {
+              const limits = { cpuMs: 100, subRequests: 50 };
+              const loader: WorkerLoader = {
+                load: (c) => workerLoader.load({ ...c, limits }),
+                get: (name, getCode) =>
+                  workerLoader.get(name, async () => ({
+                    ...(await getCode()),
+                    limits,
+                  })),
+              };
+              const executor = new DynamicWorkerExecutor({
+                loader,
+                timeout: 10000,
+                globalOutbound: null,
+              });
+              return executor.execute(code, [{ name: "ietf", fns: { call: callHost } }]);
+            })()
+          : env.EVAL
+            ? await env.EVAL.eval(code, new HostBridge(callHost))
+            : {
+                error:
+                  "Daily shared code-execution safety budget reached. Direct tools remain available.",
+              };
         const logs = execution.logs?.length ? execution.logs : undefined;
         return execution.error
           ? {

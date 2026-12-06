@@ -5,5 +5,5 @@ export default defineConfig({
   define: {
     __BUILD_TIME__: JSON.stringify(new Date().toUTCString()),
   },
-  plugins: [cloudflare()],
+  plugins: [cloudflare({ auxiliaryWorkers: [{ configPath: "./wrangler.eval.jsonc" }] })],
 });

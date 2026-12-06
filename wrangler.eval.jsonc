@@ -1,0 +1,8 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ietf-mcp-eval",
+  "main": "src/eval-worker.ts",
+  "compatibility_date": "2026-11-14",
+  "workers_dev": false,
+  "limits": { "cpu_ms": 10000 },
+}

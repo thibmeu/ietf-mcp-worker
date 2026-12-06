@@ -26,17 +26,19 @@
     "lint": "oxlint --deny-warnings src scripts tests vite.config.ts vitest.config.ts",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
-    "check": "npm run format:check && npm run lint && npm run typecheck && npm test && npm run build",
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm test",
     "bench": "node scripts/bench.ts",
-    "deploy": "npm run build && wrangler deploy",
+    "deploy": "npm run build && wrangler deploy -c dist/ietf_mcp_eval/wrangler.json && wrangler deploy",
     "deploy:temporary": "wrangler deploy --temporary --config wrangler.preview.jsonc",
     "skills": "node scripts/skills.mjs"
   },
   "dependencies": {
     "@cloudflare/codemode": "^0.5.6",
+    "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "effect": "^4.1.4",
     "postal-mime": "^4.2.1",
+    "quickjs-emscripten-core": "^0.32.0",
     "re2js": "^2.10.0",
     "unpdf": "^2.2.0",
     "zod": "^4.6.7"

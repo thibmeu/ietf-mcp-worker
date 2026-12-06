@@ -3119,4 +3119,88 @@ describe("audit hardening", () => {
     });
     expect(liveFallback.text).toContain("Live ietfminutes.org markdown");
   });
+
+  it("hands off execute to QuickJS WASM when DAILY_EXECUTIONS is exhausted", async () => {
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("qjs-wg"));
+    await runInDurableObject(stub, async (_i, s) => {
+      await seedPublished(s, "qjs-wg", "v1", [
+        { id: "threads/1", kind: "threads", text: "QuickJS fallback test", date: "2026-06-01" },
+      ]);
+    });
+    await corpusClient(env, "_registry").register({ name: "qjs-wg", group: "qjs-wg" });
+    // Fake LOADER so code mode is active, with DAILY_EXECUTIONS="0" forcing QuickJS handoff.
+    let dynamicCalled = false;
+    const fallbackEnv: Env = {
+      ...env,
+      DAILY_EXECUTIONS: "0",
+      LOADER: {
+        load: () => {
+          dynamicCalled = true;
+          throw new Error("Dynamic Worker should not be called when budget is exhausted");
+        },
+        get: () => {
+          dynamicCalled = true;
+          throw new Error("Dynamic Worker should not be called when budget is exhausted");
+        },
+      } as unknown as WorkerLoader,
+    };
+    const callExec = async (code: string) => {
+      const res = await worker.fetch(
+        new Request("https://test/mcp", {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "execute", arguments: { code } },
+          }),
+        }),
+        fallbackEnv,
+        { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
+      );
+      const body = (await res.json()) as any;
+      const raw = body.result.content[0].text as string;
+      let data: any = raw;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        // Plain string tool outputs (e.g. "undefined") are not JSON-encoded.
+      }
+      return { isError: body.result?.isError ?? false, data };
+    };
+
+    // Async function calling ietf.call + Promise.all + console.log.
+    const ok = await callExec(
+      `async () => {
+        console.log("hi");
+        const [list, ov] = await Promise.all([
+          ietf.call("list_corpora", {}),
+          ietf.call("overview", { corpus: "qjs-wg" }),
+        ]);
+        return { hasWg: list.some(c => c.name === "qjs-wg"), threads: ov.coverage.find(c => c.kind === "threads")?.documents };
+      }`,
+    );
+    expect(dynamicCalled).toBe(false);
+    expect(ok.isError).toBe(false);
+    expect(ok.data).toEqual({ result: { hasWg: true, threads: 1 }, logs: ["hi"] });
+
+    // Bare statements work too.
+    const bare = await callExec(`const x = 6 * 7; return x;`);
+    expect(bare.isError).toBe(false);
+    expect(bare.data).toBe(42);
+
+    // Sandbox isolation: no network/fetch and enforces 40-call host cap.
+    const noFetch = await callExec(`async () => typeof fetch`);
+    expect(noFetch.data).toBe("undefined");
+
+    const overCap = await callExec(
+      `async () => { for (let i = 0; i < 42; i++) await ietf.call("list_corpora", {}); }`,
+    );
+    expect(overCap.isError).toBe(true);
+    expect(overCap.data.error).toContain("Host call budget exhausted");
+  });
 });

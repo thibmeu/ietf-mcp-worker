@@ -1,9 +1,11 @@
 import type { Corpus } from "./corpus";
+import type EvalWorker from "./eval-worker";
 import type { SharedFetch } from "./fetch";
 export interface Env {
   CORPUS: DurableObjectNamespace;
   UPSTREAM: DurableObjectNamespace;
   LOADER?: WorkerLoader;
+  EVAL?: Service<EvalWorker>;
   RATE_LIMIT: RateLimit;
   AI?: Ai;
   VECTORS?: VectorizeIndex;
