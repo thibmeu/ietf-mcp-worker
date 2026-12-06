@@ -14,6 +14,20 @@ export class UserError extends Error {
   }
 }
 
+export function publicError(error: unknown, operator: boolean): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (operator || error instanceof UserError || error instanceof z.ZodError)
+    return message;
+  // Pass through concise domain errors from DO RPC, hide internal/runtime faults.
+  if (
+    /SQLITE_|TypeError|RangeError|ReferenceError|SyntaxError|\bat\s+\S+:\d+/i.test(
+      message,
+    )
+  )
+    return "Operation failed";
+  return message.slice(0, 300);
+}
+
 export const attempt = <A>(work: () => Promise<A>) =>
   Effect.tryPromise({
     try: work,

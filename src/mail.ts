@@ -37,7 +37,7 @@ export function cleanMailBody(raw: string): string {
   return text.trimEnd();
 }
 
-function stripHtml(html: string): string {
+export function stripHtml(html: string): string {
   return html
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
@@ -183,9 +183,13 @@ export async function readMailbox(
       const mail = await PostalMime.parse(literal.bytes);
       const id = mail.messageId ?? `${list}/${epoch}/${uid}`;
       const refs = mail.references?.split(/\s+/).filter(Boolean) ?? [];
-      const archived = mail.headers
+      const rawArchived = mail.headers
         .find((h) => h.key === "archived-at")
-        ?.value.replace(/[<>]/g, "");
+        ?.value.replace(/[<>]/g, "")
+        .trim();
+      const archived = rawArchived?.startsWith("https://mailarchive.ietf.org/")
+        ? rawArchived
+        : undefined;
       const parsedDate = mail.date ? new Date(mail.date) : null;
       const isoDate =
         parsedDate && !Number.isNaN(parsedDate.valueOf())

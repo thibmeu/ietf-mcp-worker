@@ -15,7 +15,13 @@ import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
 import { initialTasks, processTask, Upstream } from "./sources";
 import { fetchMail } from "./mail";
-import { SKIP_INDEX_KINDS, embed, indexDocument, vectorId } from "./embeddings";
+import {
+  SKIP_INDEX_KINDS,
+  embed,
+  indexDocuments,
+  vectorId,
+  type IndexableDoc,
+} from "./embeddings";
 import { RE2JS } from "re2js";
 import { api } from "./sources";
 import { publicUrl, USER_AGENT } from "./fetch";
@@ -894,6 +900,7 @@ export class Corpus extends DurableObject<Env> {
         "DELETE FROM documents WHERE version != ?",
         version,
       );
+      this.ctx.storage.sql.exec("DELETE FROM tasks");
       this.ctx.storage.sql.exec("DELETE FROM identity_links");
       this.ctx.storage.sql.exec("DELETE FROM seed_blob");
     });
@@ -951,10 +958,20 @@ export class Corpus extends DurableObject<Env> {
       }
     }
 
-    // 2. Index active, eligible documents not yet in Vectorize.
+    // 2. Index active, eligible documents not yet in Vectorize (keyset-paged, 32-chunk batched).
     const corpusName = initial?.config?.name;
     if (!version || !corpusName || this.env.EMBEDDINGS !== "on" || !this.env.AI)
       return;
+
+    const saved = await this.ctx.storage.get<{
+      version: string;
+      date: string;
+      id: string;
+    }>("index_cursor");
+    let cursor =
+      saved?.version === version
+        ? { date: saved.date, id: saved.id }
+        : undefined;
 
     while (Date.now() - startedAt < BUDGET_MS) {
       if (
@@ -963,51 +980,72 @@ export class Corpus extends DurableObject<Env> {
       )
         return;
       const pending = this.ctx.storage.sql
-        .exec<{
-          id: string;
-          kind: string;
-          text: string;
-          date: string;
-          hash: string;
-        }>(
+        .exec<IndexableDoc & { date: string }>(
           `SELECT id, kind, text, date, hash FROM documents d
            WHERE d.version = ?
              AND d.kind NOT IN (${SKIP_KINDS_SQL})
+             ${cursor ? "AND (d.date, d.id) < (?, ?)" : ""}
              AND NOT EXISTS (
                SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash
              )
            ORDER BY d.date DESC, d.id DESC
-           LIMIT 20`,
+           LIMIT 32`,
           version,
+          ...(cursor ? [cursor.date, cursor.id] : []),
         )
         .toArray();
-      if (!pending.length) return;
+      if (!pending.length) {
+        if (saved) await this.ctx.storage.delete("index_cursor");
+        return;
+      }
+      // Group small documents together to fill 32-chunk Workers AI / Vectorize batches.
+      const groups: (IndexableDoc & { date: string })[][] = [];
+      let current: (IndexableDoc & { date: string })[] = [];
+      let chars = 0;
       for (const doc of pending) {
+        if (current.length && chars + doc.text.length > 32_000) {
+          groups.push(current);
+          current = [];
+          chars = 0;
+        }
+        current.push(doc);
+        chars += doc.text.length;
+      }
+      if (current.length) groups.push(current);
+
+      for (const group of groups) {
         if (
           (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
           this.active() !== version
         )
           return;
-        const chunks = await indexDocument(this.env, corpusName, doc);
+        const counts = await indexDocuments(this.env, corpusName, group);
         // Record immediately after upsert so a concurrent publish still sweeps these IDs.
-        this.ctx.storage.sql.exec(
-          "INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)",
-          doc.id,
-          doc.hash,
-          chunks,
-          corpusName,
-        );
+        for (const doc of group) {
+          this.ctx.storage.sql.exec(
+            "INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)",
+            doc.id,
+            doc.hash,
+            counts.get(doc.id) ?? 0,
+            corpusName,
+          );
+        }
+        const last = group.at(-1)!;
+        cursor = { date: last.date, id: last.id };
         if (
           (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
           this.active() !== version
         )
           return;
         if (Date.now() - startedAt >= BUDGET_MS) {
+          await this.ctx.storage.put("index_cursor", { version, ...cursor });
           await this.ctx.storage.setAlarm(Date.now() + 250);
           return;
         }
       }
     }
+    if (cursor)
+      await this.ctx.storage.put("index_cursor", { version, ...cursor });
     await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private async tick() {
@@ -1424,9 +1462,11 @@ export class Corpus extends DurableObject<Env> {
   }
   search(query: string, filters: Filters = {}, chars = 1200) {
     this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
     const tokens = query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 30) ?? [];
     if (!tokens.length) return { items: [], mode: "lexical" };
-    const version = this.active() ?? "";
     const clause = where(filters, "documents.");
     const limit = Math.min(100, filters.limit ?? 20);
     const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
@@ -1474,21 +1514,16 @@ export class Corpus extends DurableObject<Env> {
   }
   private indexingStats(version: string | undefined) {
     if (!version) return { indexed: 0, eligible: 0 };
-    const eligible = this.ctx.storage.sql
-      .exec<{ n: number }>(
-        `SELECT count(*) n FROM documents WHERE version=? AND kind NOT IN (${SKIP_KINDS_SQL})`,
+    const row = this.ctx.storage.sql
+      .exec<{ eligible: number; done: number }>(
+        `SELECT count(*) eligible,
+                coalesce(sum(EXISTS (SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash)), 0) done
+         FROM documents d
+         WHERE d.version=? AND d.kind NOT IN (${SKIP_KINDS_SQL})`,
         version,
       )
-      .one().n;
-    const indexed = this.ctx.storage.sql
-      .exec<{ n: number }>(
-        `SELECT count(*) n FROM documents d
-         WHERE d.version=? AND d.kind NOT IN (${SKIP_KINDS_SQL})
-           AND EXISTS (SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash)`,
-        version,
-      )
-      .one().n;
-    return { indexed, eligible };
+      .one();
+    return { indexed: row.done, eligible: row.eligible };
   }
   /**
    * Single-RPC batch resolution for Vectorize hits: reuses SQL `where(filters)`

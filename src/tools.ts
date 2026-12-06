@@ -5,6 +5,7 @@ import {
   grounding,
   hash,
   Name,
+  publicError,
   sections,
   UserError,
   windowText,
@@ -18,6 +19,7 @@ import {
   embedPassageQuery,
   embedQuery,
   MAX_TOPK,
+  SKIP_INDEX_KINDS,
 } from "./embeddings";
 import type { ChunkHit } from "./corpus";
 
@@ -250,10 +252,10 @@ function renderDocument(
   >,
   args: { start: number; lines: number; section?: string },
 ) {
-  const outline = sections(d.text);
-  if (args.section === "outline")
-    return { id: d.id, url: d.url, version: d.version, outline };
   if (args.section) {
+    const outline = sections(d.text);
+    if (args.section === "outline")
+      return { id: d.id, url: d.url, version: d.version, outline };
     const heading = outline.find((h) => h.section === args.section);
     if (!heading)
       return { id: d.id, url: d.url, error: "Section not found", outline };
@@ -324,13 +326,18 @@ export function definitions(
         const c = stub(args.corpus);
         let doc = (await c.get(args.id)) ?? (await c.get(`drafts/${clean}`));
         if (!doc && !/-\d{2}$/.test(clean)) {
-          const matches = await c.query({
-            kind: "drafts",
-            file: `drafts/${clean}-*`,
-            limit: 200,
-          });
-          doc =
-            matches.items.sort((a, b) => b.id.localeCompare(a.id))[0] ?? null;
+          const matches = await c.query(
+            {
+              kind: "drafts",
+              file: `drafts/${clean}-[0-9][0-9]`,
+              limit: 200,
+            },
+            0,
+          );
+          const latest = matches.items.sort((a, b) =>
+            b.id.localeCompare(a.id),
+          )[0];
+          doc = latest ? await c.get(latest.id) : null;
         }
         if (doc) return renderDocument(doc, args);
       } catch {
@@ -365,7 +372,11 @@ export function definitions(
   async function lexicalFallback(
     a: z.infer<typeof selection> & { query: string },
     reason:
-      "disabled" | "embed_failed" | "vectorize_failed" | "unindexed_corpus",
+      | "disabled"
+      | "embed_failed"
+      | "vectorize_failed"
+      | "unindexed_corpus"
+      | "unindexed_kind",
     warning: string,
     extra?: {
       excludeId?: string;
@@ -394,6 +405,13 @@ export function definitions(
       excludeId?: string;
     },
   ) {
+    if (a.kind && SKIP_INDEX_KINDS.has(a.kind))
+      return lexicalFallback(
+        a,
+        "unindexed_kind",
+        `Kind "${a.kind}" is not vector-indexed; this result uses lexical ranking.`,
+        { excludeId: opts?.excludeId },
+      );
     if (!env.AI || !env.VECTORS || env.EMBEDDINGS !== "on")
       return lexicalFallback(
         a,
@@ -676,7 +694,9 @@ export function definitions(
         const draft = stripDraftRev(a.name);
         const [dt, queue] = await Promise.all([
           live(api("doc/document", { name: draft })),
-          loadRfcQueue(env).catch((err) => ({ error: String(err) })),
+          loadRfcQueue(env).catch((err) => ({
+            error: publicError(err, operator),
+          })),
         ]);
         if ("error" in queue)
           return { ...dt, rfcEditorQueueError: queue.error };
@@ -1056,28 +1076,41 @@ export function definitions(
       schema: z.object({ rfc: RfcNumber }),
       openWorld: true,
       run: async (a) => {
-        const r = await sharedFetch(
-          env,
-          `https://www.rfc-editor.org/rfc/rfc${a.rfc}.json`,
-        );
-        // The graph is 1.8 MB; keep the parsed copy and reverse index per isolate for an hour.
-        if (!rfcGraph || Date.now() - rfcGraph.at > 3600_000) {
-          const g = await sharedFetch(
-            env,
-            "https://rfc.fyi/var/refs.json",
-            "application/json",
-            86400,
-          );
-          rfcGraph = buildRfcGraph(JSON.parse(g.body));
-        }
+        const loadGraph = async (): Promise<RfcGraph> => {
+          // The graph is 1.8 MB; keep the parsed copy and reverse index per isolate for an hour.
+          if (!rfcGraph || Date.now() - rfcGraph.at > 3600_000) {
+            const g = await sharedFetch(
+              env,
+              "https://rfc.fyi/var/refs.json",
+              "application/json",
+              86400,
+            );
+            rfcGraph = buildRfcGraph(JSON.parse(g.body));
+          }
+          return rfcGraph;
+        };
+        const [r, graph] = await Promise.all([
+          sharedFetch(env, `https://www.rfc-editor.org/rfc/rfc${a.rfc}.json`),
+          loadGraph().catch((err) => ({ error: publicError(err, operator) })),
+        ]);
+        const base = JSON.parse(r.body);
+        if ("error" in graph)
+          return {
+            ...base,
+            references: null,
+            citedBy: null,
+            graphSource: "https://rfc.fyi/var/refs.json",
+            graphError: graph.error,
+            fetchedAt: r.fetchedAt,
+          };
         const key = String(a.rfc);
-        const own = rfcGraph.refs[key] ?? {};
-        const citedNormative = rfcGraph.citedNormative.get(key) ?? [];
-        const citedInformative = rfcGraph.citedInformative.get(key) ?? [];
+        const own = graph.refs[key] ?? {};
+        const citedNormative = graph.citedNormative.get(key) ?? [];
+        const citedInformative = graph.citedInformative.get(key) ?? [];
         const numbers = (x?: string[]) =>
           (x ?? []).map(Number).sort((p, q) => p - q);
         return {
-          ...JSON.parse(r.body),
+          ...base,
           references: {
             normative: numbers(own.normative),
             informative: numbers(own.informative),
@@ -1109,13 +1142,9 @@ export function definitions(
       run: async (a) => {
         const id = `rfcs/rfc${a.rfc}`;
         const doc = await stub("rfcs").get(id);
-        const body = await readDocument({
-          ...a,
-          corpus: "rfcs",
-          id,
-          start: 1,
-        });
-        const meta = doc?.metadata as
+        if (!doc) throw new UserError("Document not in the published snapshot");
+        const body = renderDocument(doc, { ...a, start: 1 });
+        const meta = doc.metadata as
           { obsoleted_by?: string[]; updated_by?: string[] } | undefined;
         const statusNotes: string[] = [];
         if (meta?.obsoleted_by?.length)
@@ -1247,7 +1276,7 @@ export function definitions(
               )),
             };
           } catch (error) {
-            return { corpus, error: String(error) };
+            return { corpus, error: publicError(error, operator) };
           }
         }),
       );
@@ -1256,9 +1285,11 @@ export function definitions(
   defs.read_topic = {
     description:
       "Chronological passages about a topic, with original citations and explicit non-exhaustive ranking.",
-    schema: selection.omit({ file: true }).extend({ query: text }),
+    schema: selection
+      .omit({ file: true, offset: true })
+      .extend({ query: text }),
     run: async (a) => {
-      const result = await semantic(a);
+      const result = await semantic({ ...a, offset: 0 });
       return {
         ...result,
         items: result.items.sort((x, y) => x.date.localeCompare(y.date)),
@@ -1280,7 +1311,7 @@ export function definitions(
               lines: 100,
             });
           } catch (error) {
-            return { id, error: String(error) };
+            return { id, error: publicError(error, operator) };
           }
         }),
       ),
@@ -1335,7 +1366,7 @@ export function definitions(
               })),
             };
           } catch (error) {
-            return { corpus: c.name, error: String(error) };
+            return { corpus: c.name, error: publicError(error, operator) };
           }
         }),
       );
@@ -1361,17 +1392,22 @@ export function definitions(
       const page = await stub(a.corpus).query({ ...a, kind: "topics" }, 0);
       return {
         ...page,
-        items: page.items.map(({ id, title, date, metadata }) => ({
-          id,
-          title,
-          date,
-          size: metadata.size ?? null,
-          terms: metadata.terms ?? [],
-          sampleMembers: Array.isArray(metadata.members)
-            ? metadata.members.slice(0, 5)
-            : [],
-          method: metadata.method ?? null,
-        })),
+        items: page.items.map(({ id, title, date, metadata }) => {
+          const members = Array.isArray(metadata.members)
+            ? metadata.members
+            : Array.isArray(metadata.exemplars)
+              ? metadata.exemplars
+              : [];
+          return {
+            id,
+            title,
+            date,
+            size: metadata.size ?? null,
+            terms: metadata.terms ?? [],
+            sampleMembers: members.slice(0, 5),
+            method: metadata.method ?? null,
+          };
+        }),
       };
     },
   };
@@ -1382,12 +1418,21 @@ export function definitions(
       query: z.string().min(2).max(200),
       limit: z.number().int().min(1).max(50).default(10),
     }),
-    run: async (a) =>
-      stub(a.corpus).query({
+    run: async (a) => {
+      const c = stub(a.corpus);
+      const res = await c.query({
         kind: "people",
         contains: a.query,
         limit: a.limit,
-      }),
+      });
+      if (!res.items.length && (await c.count({ kind: "people" })).count === 0)
+        return {
+          ...res,
+          reason: "no_people_records" as const,
+          note: "This corpus has no consolidated people records (seeded snapshots omit people until a full refresh); filter by author instead.",
+        };
+      return res;
+    },
   };
   defs.summarize = {
     description: `Machine-generated summary (${SUMMARY_MODEL}) of one record and everything threaded under it: a mail thread, or an issue/PR with its comments. Shared and cached per content. Cite the numbered sources, not the summary; it never establishes consensus.`,
@@ -1465,9 +1510,7 @@ export function definitions(
     description: operator
       ? "Operator shared gather. Duplicate requests join the active job."
       : "Gather a chartered IETF/IRTF group corpus that is missing or more than a day old, e.g. {name:'httpbis'}. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups bootstrap from verified prebuilt snapshots within minutes. Poll gather_status.",
-    schema: operator
-      ? CorpusConfig
-      : z.object({ name: Name, since: DateString.optional() }),
+    schema: operator ? CorpusConfig : z.object({ name: Name }),
     readOnly: false,
     openWorld: true,
     run: async (a) => {
@@ -1489,11 +1532,7 @@ export function definitions(
             throw new UserError(
               `Unknown IETF/IRTF group "${a.name}". Custom corpora require operator authorization.`,
             );
-          a = {
-            name: a.name,
-            group: a.name,
-            ...(a.since ? { since: a.since } : {}),
-          };
+          a = { name: a.name, group: a.name };
         }
         publicBudget = Number(env.DAILY_GATHERS ?? "20");
       }
@@ -1548,10 +1587,15 @@ export async function invoke(
   return definition.run(definition.schema.parse(args));
 }
 export function discover(defs: Record<string, Definition>, query = "") {
+  const tokens = query
+    .toLowerCase()
+    .split(/[\s_]+/)
+    .filter(Boolean);
   return Object.entries(defs)
-    .filter(([name, d]) =>
-      `${name} ${d.description}`.toLowerCase().includes(query.toLowerCase()),
-    )
+    .filter(([name, d]) => {
+      const hay = `${name.replace(/_/g, " ")} ${d.description}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    })
     .map(([name, d]) => ({
       name,
       description: d.description,

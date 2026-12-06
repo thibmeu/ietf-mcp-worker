@@ -68,24 +68,13 @@ if (command === "help") {
       .map((x) => x.text)
       .join("\n");
     let parsed: any;
-    async function admin(path: string, body: unknown) {
-      const target = new URL(base);
-      target.pathname = path;
-      const response = await fetch(target, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...headers },
-        body: JSON.stringify(body),
-      });
-      const text = await response.text();
-      if (!response.ok) throw new Error(`${response.status}: ${text}`);
-      return JSON.parse(text);
-    }
     try {
       parsed = JSON.parse(text);
     } catch {
       parsed = text;
     }
-    if (response.isError || (parsed?.partial && parsed.reason))
+    if (response.isError) throw new Error(text);
+    if (parsed?.partial && parsed.reason && command !== "export")
       throw new Error(text);
     return parsed;
   }
@@ -105,7 +94,10 @@ if (command === "help") {
     if (command === "stdio") {
       const server = new Server(
         { name: "ietf-mcp-stdio", version: "0.1.0" },
-        { capabilities: { tools: {}, resources: {}, prompts: {} } },
+        {
+          instructions: client.getInstructions(),
+          capabilities: { tools: {}, resources: {}, prompts: {} },
+        },
       );
       server.setRequestHandler(ListToolsRequestSchema, () =>
         client.listTools(),
@@ -151,14 +143,20 @@ if (command === "help") {
         sameSnapshot(page.version);
         for (const item of page.items) {
           let start = 1;
+          let lines = 100;
           const parts = [];
           while (true) {
             const chunk = await call("read_file_section", {
               corpus: args[0],
               id: item.id,
               start,
-              lines: 100,
+              lines,
             });
+            if (chunk?.partial && chunk.reason) {
+              if (lines <= 1) throw new Error(JSON.stringify(chunk));
+              lines = Math.max(1, Math.floor(lines / 2));
+              continue;
+            }
             sameSnapshot(chunk.version);
             parts.push(chunk.text);
             if (chunk.end >= chunk.totalLines) break;

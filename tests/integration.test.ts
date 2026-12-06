@@ -9,7 +9,7 @@ import worker from "../src/worker";
 import { UserError } from "../src/domain";
 import { corpusClient, type Env } from "../src/env";
 import { sharedFetch } from "../src/fetch";
-import { definitions, invoke } from "../src/tools";
+import { definitions, discover, invoke } from "../src/tools";
 import { Corpus } from "../src/corpus";
 import { SharedFetch } from "../src/fetch";
 import { POOLING, QUERY_PREFIX } from "../src/embeddings";
@@ -1800,5 +1800,231 @@ describe("RFC Editor queue and recent drafts", () => {
     expect((await c.search("Fresh recent")).items[0].id).toBe(
       "drafts/draft-test-recent-00",
     );
+  });
+});
+
+describe("audit hardening", () => {
+  it("strips Authorization on cross-origin redirects and enforces the 8 MiB fetch body cap", async () => {
+    const stub = env.UPSTREAM.get(env.UPSTREAM.idFromName("redirect-test"));
+    const seenHeaders: Record<string, string | undefined>[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const h = new Headers(init?.headers);
+      seenHeaders.push({ url, auth: h.get("authorization") ?? undefined });
+      if (url === "https://api.github.com/repos/o/r/issues")
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: "https://raw.githubusercontent.com/o/r/main/x.txt",
+          },
+        });
+      if (url === "https://raw.githubusercontent.com/o/r/main/x.txt")
+        return new Response("ok", { status: 200 });
+      if (url === "https://www.ietf.org/huge.txt")
+        return new Response(new Uint8Array(8 * 1024 * 1024 + 1), {
+          status: 200,
+        });
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const out = await runInDurableObject(stub, async (_inst, state) => {
+      const sf = new SharedFetch(state, { ...env, GITHUB_TOKEN: "secret-tok" });
+      const ok = await sf.get(
+        "https://api.github.com/repos/o/r/issues",
+        "text/plain",
+        60,
+      );
+      let capError = "";
+      try {
+        await sf.get("https://www.ietf.org/huge.txt", "text/plain", 60);
+      } catch (e) {
+        capError = String(e);
+      }
+      return { body: ok.body, capError };
+    });
+    expect(out.body).toBe("ok");
+    expect(seenHeaders[0].auth).toBe("Bearer secret-tok");
+    expect(seenHeaders[1].auth).toBeUndefined();
+    expect(out.capError).toContain("8 MiB");
+  });
+
+  it("fixes discover multi-word queries, unindexed kinds, unpublished search, draft prefix matching, seeded topics/people, public since, and rfc.fyi outages", async () => {
+    const defs = definitions(env);
+    expect(discover(defs, "meeting agenda").map((d) => d.name)).toContain(
+      "meeting_agenda",
+    );
+    expect(discover(defs, "rfc queue").map((d) => d.name)).toContain(
+      "rfc_editor_queue",
+    );
+    expect(discover(defs, "draft authors").map((d) => d.name)).toContain(
+      "draft_authors",
+    );
+
+    // Public start_gather schema strips since so anonymous callers cannot pin a window.
+    expect(
+      (
+        defs.start_gather.schema.parse({
+          name: "httpbis",
+          since: "2099-01-01",
+        }) as Record<string, unknown>
+      ).since,
+    ).toBeUndefined();
+
+    // Unpublished corpus throws on lexical search instead of returning silent [].
+    await expect(
+      invoke(defs, "search_groups", { query: "http" }),
+    ).rejects.toThrow(/No published snapshot/);
+
+    // Batch indexing, unindexed kind fallback, draft prefix isolation, seeded topics & people note.
+    const vec = mockVectorize();
+    const embedBatches: number[] = [];
+    const ai = {
+      run: async (_m: string, a: { text: string[] }) => {
+        embedBatches.push(a.text.length);
+        return { data: a.text.map(fakeVec) };
+      },
+    } as unknown as Ai;
+    const upstream = {
+      idFromName: (n: string) => n,
+      get: () => ({
+        embeddings: async (texts: string[]) =>
+          (
+            (await ai.run("@cf/baai/bge-small-en-v1.5", { text: texts })) as {
+              data: number[][];
+            }
+          ).data,
+      }),
+    } as unknown as DurableObjectNamespace;
+
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("hardening-wg"));
+    await runInDurableObject(stub, async (_inst, state) => {
+      const corpus = new Corpus(state, {
+        ...env,
+        AI: ai,
+        VECTORS: vec.index,
+        EMBEDDINGS: "on",
+        UPSTREAM: upstream,
+      });
+      await seedPublished(state, "hardening-wg", "v1", [
+        {
+          id: "threads/1",
+          kind: "threads",
+          text: "Cache thread one",
+          date: "2026-01-01",
+        },
+        {
+          id: "threads/2",
+          kind: "threads",
+          text: "Cache thread two",
+          date: "2026-01-02",
+        },
+        {
+          id: "pulls/o/r/1",
+          kind: "pulls",
+          text: "Fix cache PR body",
+          date: "2026-01-03",
+        },
+        {
+          id: "drafts/draft-foo-02",
+          kind: "drafts",
+          text: "Right draft body",
+          date: "2026-01-04",
+        },
+        {
+          id: "drafts/draft-foo-extra-00",
+          kind: "drafts",
+          text: "Sibling draft body",
+          date: "2026-01-05",
+        },
+      ]);
+      state.storage.sql.exec(
+        "INSERT INTO documents VALUES ('v1','topics/0','topics','Cache','Terms: cache','','2026-01-01','','','','','[]',?,'h')",
+        JSON.stringify({
+          size: 2,
+          terms: ["cache"],
+          exemplars: ["threads/1", "threads/2"],
+        }),
+      );
+      await corpus.alarm();
+      expect(corpus.overview().indexing).toEqual({ indexed: 4, eligible: 4 });
+    });
+    // All 4 eligible docs fit in one batched embed() call instead of 4 separate calls.
+    expect(embedBatches).toEqual([4]);
+
+    const semDefs = definitions({
+      ...env,
+      AI: ai,
+      VECTORS: vec.index,
+      EMBEDDINGS: "on",
+    });
+    const prSearch = (await invoke(semDefs, "search_corpus", {
+      corpus: "hardening-wg",
+      kind: "pulls",
+      query: "cache",
+    })) as any;
+    expect(prSearch).toMatchObject({
+      mode: "lexical_fallback",
+      reason: "unindexed_kind",
+    });
+    expect(prSearch.items.map((x: any) => x.id)).toEqual(["pulls/o/r/1"]);
+
+    const draft = (await invoke(semDefs, "get_draft", {
+      corpus: "hardening-wg",
+      id: "draft-foo",
+    })) as any;
+    expect(draft.id).toBe("drafts/draft-foo-02");
+    expect(draft.text).toBe("Right draft body");
+
+    const topics = (await invoke(semDefs, "list_topics", {
+      corpus: "hardening-wg",
+    })) as any;
+    expect(topics.items[0].sampleMembers).toEqual(["threads/1", "threads/2"]);
+
+    const people = (await invoke(semDefs, "find_person", {
+      corpus: "hardening-wg",
+      query: "Alice",
+    })) as any;
+    expect(people.reason).toBe("no_people_records");
+
+    // get_rfc_info returns RFC Editor metadata with graphError if rfc.fyi is down.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 7_200_000);
+    fetchMock
+      .get("https://www.rfc-editor.org")
+      .intercept({ path: "/rfc/rfc9110.json" })
+      .reply(200, JSON.stringify({ title: "HTTP Semantics" }));
+    fetchMock
+      .get("https://rfc.fyi")
+      .intercept({ path: "/var/refs.json" })
+      .reply(503, "Service Unavailable");
+    fetchMock
+      .get("https://rfc.fyi")
+      .intercept({ path: "/var/refs.json" })
+      .reply(503, "Service Unavailable");
+    fetchMock
+      .get("https://rfc.fyi")
+      .intercept({ path: "/var/refs.json" })
+      .reply(503, "Service Unavailable");
+    const rfcInfo = (await invoke(defs, "get_rfc_info", { rfc: 9110 })) as any;
+    expect(rfcInfo).toMatchObject({
+      title: "HTTP Semantics",
+      references: null,
+      citedBy: null,
+    });
+    expect(rfcInfo.graphError).toContain("503");
+
+    // publishJob clears completed tasks after a gather finishes.
+    await gather("tasks-cleanup-test");
+    const remainingTasks = await runInDurableObject(
+      env.CORPUS.get(env.CORPUS.idFromName("tasks-cleanup-test")),
+      async (_inst, state) =>
+        state.storage.sql
+          .exec<{ n: number }>("SELECT count(*) n FROM tasks")
+          .one().n,
+    );
+    expect(remainingTasks).toBe(0);
   });
 });

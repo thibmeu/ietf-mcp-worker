@@ -2,7 +2,7 @@ import { DynamicWorkerExecutor } from "@cloudflare/codemode";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { mcpInstructions, UserError } from "./domain";
+import { mcpInstructions, publicError, UserError } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { definitions, discover, invoke, type Definition } from "./tools";
 import skills from "./skills.json";
@@ -74,19 +74,6 @@ const result = (value: unknown) => {
     ],
   };
 };
-function publicError(error: unknown, operator: boolean) {
-  const message = error instanceof Error ? error.message : String(error);
-  if (operator || error instanceof UserError || error instanceof z.ZodError)
-    return message;
-  // Pass through concise domain errors from DO RPC, hide internal/runtime faults.
-  if (
-    /SQLITE_|TypeError|RangeError|ReferenceError|SyntaxError|\bat\s+\S+:\d+/i.test(
-      message,
-    )
-  )
-    return "Operation failed";
-  return message.slice(0, 300);
-}
 function toolAnnotations(def: Definition) {
   const readOnly = def.readOnly ?? true;
   return {
@@ -224,12 +211,20 @@ export async function mcp(request: Request, env: Env, operator: boolean) {
             },
           },
         ]);
+        const logs = execution.logs?.length ? execution.logs : undefined;
         return execution.error
           ? {
-              ...result({ error: publicError(execution.error, operator) }),
+              ...result({
+                error: publicError(execution.error, operator),
+                ...(logs ? { logs } : {}),
+              }),
               isError: true,
             }
-          : result(execution.result);
+          : result(
+              logs
+                ? { result: execution.result ?? null, logs }
+                : execution.result,
+            );
       },
     );
     // Zero-cost static norms and skills stay directly callable without spawning a Dynamic Worker.
@@ -404,11 +399,17 @@ export default {
           error: String(error),
         }),
       );
+      const clientError =
+        error instanceof z.ZodError ||
+        error instanceof UserError ||
+        error instanceof SyntaxError;
       const response = Response.json(
         operator
           ? { error: "Request failed", detail: String(error) }
-          : { error: "Request failed" },
-        { status: 400 },
+          : {
+              error: clientError ? publicError(error, false) : "Request failed",
+            },
+        { status: clientError ? 400 : 500 },
       );
       return isMcp ? withCors(response) : response;
     }

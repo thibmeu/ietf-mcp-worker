@@ -169,38 +169,58 @@ export function embedPassageQuery(
   return runEmbed(env, passage.slice(0, 1500));
 }
 
-export async function indexDocument(
+export type IndexableDoc = {
+  id: string;
+  kind: string;
+  text: string;
+  date?: string;
+  hash: string;
+};
+
+export async function indexDocuments(
   env: Env,
   corpus: string,
-  doc: { id: string; kind: string; text: string; date?: string; hash: string },
-): Promise<number> {
-  if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on") return 0;
-  const chunks = chunkDocument(doc.kind, doc.text);
-  if (!chunks.length) return 0;
-  const numDate = dateToNumber(doc.date);
-  for (let start = 0; start < chunks.length; start += 32) {
-    const batch = chunks.slice(start, start + 32);
+  docs: IndexableDoc[],
+): Promise<Map<string, number>> {
+  const counts = new Map<string, number>();
+  if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on" || !docs.length)
+    return counts;
+  const entries: {
+    doc: IndexableDoc;
+    chunk: Chunk;
+    index: number;
+    numDate?: number;
+  }[] = [];
+  for (const doc of docs) {
+    const chunks = chunkDocument(doc.kind, doc.text);
+    counts.set(doc.id, chunks.length);
+    const numDate = dateToNumber(doc.date);
+    for (let i = 0; i < chunks.length; i++)
+      entries.push({ doc, chunk: chunks[i], index: i, numDate });
+  }
+  for (let start = 0; start < entries.length; start += 32) {
+    const batch = entries.slice(start, start + 32);
     const values = await embed(
       env,
-      batch.map((c) => c.text),
+      batch.map((e) => e.chunk.text),
     );
     await env.VECTORS.upsert(
       await Promise.all(
-        batch.map(async (c, i) => ({
-          id: await vectorId(corpus, doc.id, doc.hash, start + i),
+        batch.map(async (e, i) => ({
+          id: await vectorId(corpus, e.doc.id, e.doc.hash, e.index),
           namespace: corpus,
           values: values[i],
           metadata: {
-            document: doc.id,
-            hash: doc.hash,
-            kind: doc.kind,
-            startLine: c.startLine,
-            endLine: c.endLine,
-            ...(numDate !== undefined ? { date: numDate } : {}),
+            document: e.doc.id,
+            hash: e.doc.hash,
+            kind: e.doc.kind,
+            startLine: e.chunk.startLine,
+            endLine: e.chunk.endLine,
+            ...(e.numDate !== undefined ? { date: e.numDate } : {}),
           },
         })),
       ),
     );
   }
-  return chunks.length;
+  return counts;
 }

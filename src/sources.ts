@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import { extractText, getDocumentProxy } from "unpdf";
 import { attempt, type CorpusConfig, type Document, type Task } from "./domain";
 import type { CachedResponse } from "./fetch";
+import { stripHtml } from "./mail";
 
 export class Upstream extends Context.Service<
   Upstream,
@@ -175,22 +176,7 @@ export function processTask(
           yield* attempt(() => pdf.cleanup());
         }
       }
-      if (response.type.includes("text/html")) {
-        const parts: string[] = [];
-        const rewriter = new HTMLRewriter()
-          .on("script,style", {
-            element(e) {
-              e.remove();
-            },
-          })
-          .on("body", {
-            text(t) {
-              parts.push(t.text);
-            },
-          });
-        yield* attempt(() => rewriter.transform(new Response(text)).text());
-        text = parts.join("");
-      }
+      if (response.type.includes("text/html")) text = stripHtml(text);
       docs.push({ ...data, text });
       return { docs, tasks };
     }

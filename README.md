@@ -94,9 +94,16 @@ npm run deploy
 
 - Protect `/admin/*` with a Cloudflare Access policy.
 - Optional secret: `GITHUB_TOKEN` (higher GitHub rate limits).
-- Optional semantic search: create a 384-dim cosine Vectorize index
-  (`ietf-passages`), bind `VECTORS`, and set `"EMBEDDINGS": "on"` in
-  `wrangler.jsonc`. Without it, search explicitly reports lexical ranking.
+- Optional semantic search: create the 384-dim cosine Vectorize index
+  (`ietf-mcp-vectors`) and its three non-retroactive metadata indexes before
+  any upsert, bind `VECTORS`, and set `"EMBEDDINGS": "on"` in `wrangler.jsonc`:
+  ```sh
+  npx wrangler vectorize create ietf-mcp-vectors --dimensions=384 --metric=cosine
+  npx wrangler vectorize create-metadata-index ietf-mcp-vectors --property-name=document --type=string
+  npx wrangler vectorize create-metadata-index ietf-mcp-vectors --property-name=kind --type=string
+  npx wrangler vectorize create-metadata-index ietf-mcp-vectors --property-name=date --type=number
+  ```
+  Without it, search explicitly reports lexical ranking.
 - Free temporary preview (no Worker Loader or cron): `npm run deploy:temporary`.
 
 ## Bounds & docs

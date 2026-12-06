@@ -1,8 +1,8 @@
 import { expect, it } from "vitest";
-import { CorpusConfig, sections, windowText } from "../src/domain";
+import { CorpusConfig, publicError, sections, windowText } from "../src/domain";
 import { publicUrl } from "../src/fetch";
 import { where } from "../src/corpus";
-import { cleanMailBody } from "../src/mail";
+import { cleanMailBody, stripHtml } from "../src/mail";
 it("rejects traversal and untrusted upstream destinations", () => {
   for (const name of ["../tls", "/tls", "tls?x=1", "_registry"])
     expect(() => CorpusConfig.parse({ name })).toThrow();
@@ -43,5 +43,16 @@ it("strips mail list footers and short signatures while keeping inline replies b
     "See below.\n-- \nAlice\n> Quoted point\nMy inline reply below the signature.\n";
   expect(cleanMailBody(withInlineReply)).toContain(
     "My inline reply below the signature.",
+  );
+});
+it("strips HTML blocks with newlines (including bodyless fragments) and redacts internal errors", () => {
+  expect(stripHtml("<p>First</p><p>Second</p><script>bad()</script>")).toBe(
+    "First\nSecond",
+  );
+  expect(publicError(new Error("SQLITE_CORRUPT: boom"), false)).toBe(
+    "Operation failed",
+  );
+  expect(publicError(new Error("SQLITE_CORRUPT: boom"), true)).toContain(
+    "SQLITE_CORRUPT",
   );
 });
