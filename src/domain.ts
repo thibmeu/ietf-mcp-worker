@@ -84,8 +84,10 @@ export type Filters = {
   replyTo?: string;
   thread?: string;
   person?: string;
+  role?: string;
   sort?: "recent" | "oldest" | "messages" | "participants";
   min_messages?: number;
+  include_thread?: boolean;
 };
 export type Job = {
   id: string;

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { seedDocuments, seedWanted, tarFiles } from "../src/seed";
-import { consolidate, peopleDocuments } from "../src/people";
+import { consolidate, parseSeedPeopleDigest, peopleDocuments } from "../src/people";
 import { kmeans, topicDocuments, topTerms } from "../src/topics";
 import { windowText } from "../src/domain";
 import { buildVectorFilter, chunkDocument, MAX_CHUNK_CHARS } from "../src/embeddings";
@@ -101,6 +101,47 @@ describe("seed import", () => {
     expect(seedWanted("files/github/repo.json", 10)).toBe(false);
     expect(seedWanted("embeddings.db", 10)).toBe(false);
     expect(seedWanted("files/../x.md", 10)).toBe(false);
+
+    // Preserves (reply to [N]) and (Role) tags on seeded threads.
+    const threaded = seedDocuments(
+      "httpbis",
+      "files/threads/2026-01-test.md",
+      [
+        "# WGLC",
+        "### [1] 2026-01-01 10:00 — Mark Nottingham (Chair)",
+        "Opening WGLC.",
+        "### [2] 2026-01-01 11:00 — Marius Kleidl (Editor of draft-ietf-httpbis-resumable-upload) (reply to [1])",
+        "Looks ready.",
+      ].join("\n"),
+    );
+    expect(threaded[0]).toMatchObject({
+      author: "Mark Nottingham",
+      labels: ["Chair"],
+      metadata: expect.objectContaining({ role: "Chair", roles: ["Chair"] }),
+    });
+    expect(threaded[1]).toMatchObject({
+      author: "Marius Kleidl",
+      replyTo: "threads/seed/2026-01-test/1",
+      labels: ["Editor"],
+    });
+
+    const parsedPeople = parseSeedPeopleDigest(`
+## Working Group leadership (2)
+| Role | Name | Affiliation | Email |
+|---|---|---|---|
+| Chair | Mark Nottingham | Cloudflare (draft) | mnot@fastly.com |
+| Area Director | Mike Bishop | Akamai (draft) | mbishop@evequefou.be |
+
+## Document authors / editors (1)
+| Name | Documents | Affiliation | Email |
+|---|---|---|---|
+| Annabelle Backman | draft-ietf-httpbis-message-signatures (ed.) | Amazon (draft) | richanna@amazon.com |
+`);
+    expect(parsedPeople.leadership).toHaveLength(2);
+    expect(parsedPeople.people.find((p) => p.name === "Annabelle Backman")).toMatchObject({
+      roles: ["Editor", "Author"],
+      affiliation: "Amazon (draft)",
+    });
   });
 });
 

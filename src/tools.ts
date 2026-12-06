@@ -197,6 +197,12 @@ const filters = z.object({
     .max(200)
     .optional()
     .describe("A people/... record id; matches every alias it consolidates"),
+  role: z
+    .string()
+    .min(1)
+    .max(60)
+    .optional()
+    .describe("Filter by structural role (e.g. 'Chair', 'Area Director', 'Editor', 'Author')"),
   limit: z.number().int().min(1).max(200).default(50),
   offset: z.number().int().min(0).max(100000).default(0),
 });
@@ -505,7 +511,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         { excludeId: opts?.excludeId, indexing },
       );
     const hasPostFilter = Boolean(
-      a.author || a.contains || a.state || a.label || a.person || a.replyTo || a.thread,
+      a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
     );
     if (
       resolved.items.length === 0 &&
@@ -628,7 +634,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     },
     read_digest: {
       description:
-        "Structured catalogue of issues, pulls, threads (grouped into threads with message/participant counts), people, meetings, ballots or timeline. Supports sort (recent/oldest; plus messages/participants for threads) and min_messages for threads.",
+        "Structured catalogue of issues, pulls, threads (grouped into threads with message/participant counts), people (with roles and affiliations), meetings, ballots or timeline. Supports role filter (e.g. 'Chair', 'Editor'), sort (recent/oldest; plus messages/participants for threads), and min_messages for threads.",
       schema: selection.extend({
         sort: z.enum(["recent", "oldest", "messages", "participants"]).optional(),
         min_messages: z.number().int().min(1).max(10000).optional(),
@@ -639,6 +645,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
           throw new UserError(
             "min_messages and messages/participants sort apply only when kind='threads'",
           );
+        if (a.kind === "people") return stub(a.corpus).people(a);
         const page = await stub(a.corpus).query(a, 0);
         return {
           ...page,
@@ -1660,20 +1667,39 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     description: "Find literal message identifiers or URLs cited in the gathered record.",
   };
   defs.find_replies = {
-    description: "Get replies to a message identifier using explicit reply metadata, paginated.",
-    schema: selection.extend({ messageId: text }),
-    run: async (a) => {
-      return stub(a.corpus).query({ ...a, replyTo: a.messageId });
-    },
+    description:
+      "Walk the reply graph transitively from a message ID, document ID, or thread key and return the full reply sub-thread (or whole thread when passed a thread key or include_thread=true) in chronological order with roles and bodies.",
+    schema: selection.extend({
+      messageId: text,
+      include_thread: z.boolean().optional(),
+    }),
+    run: async (a) => stub(a.corpus).replies(a.messageId, a),
   };
   defs.tally_positions = {
     description:
-      "Return participant messages for human position analysis. Never equate attendance or keyword counts with consensus.",
+      "Return participant messages enriched with structural roles (Chair, Area Director, Editor, Author) and a top-level chairStatements section for human position analysis. Never equate attendance or keyword counts with consensus.",
     schema: selection,
-    run: async (a) => ({
-      ...((await defs.chunks.run({ ...a, chars: 4000 })) as object),
-      guidance: grounding,
-    }),
+    run: async (a) => {
+      const page = (await defs.chunks.run({ ...a, chars: 4000 })) as {
+        items?: Array<{
+          roles?: string[];
+          id: string;
+          author: string;
+          date: string;
+          text: string;
+          url: string;
+        }>;
+        [k: string]: unknown;
+      };
+      const chairStatements = (page.items ?? []).filter((m) =>
+        m.roles?.some((r) => /\bchair\b/i.test(r)),
+      );
+      return {
+        ...(chairStatements.length ? { chairStatements } : {}),
+        ...page,
+        guidance: grounding,
+      };
+    },
   };
   defs.which_corpus = {
     description:
@@ -1743,25 +1769,19 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.find_person = {
     description:
-      "Find consolidated people by name, email or GitHub login. Each people/... record lists every alias linked by Datatracker person id (exact) or identical display name (weaker). Pass its id as the person filter on other tools.",
+      "Find consolidated people by name, email, GitHub login, or structural role (Chair, Area Director, Editor, Author). Supports both gathered people records and seeded digests/people.md. Pass a people/... id as the person filter on other tools.",
     schema: corpus.extend({
-      query: z.string().min(2).max(200),
+      query: z.string().min(2).max(200).optional(),
+      role: z.string().min(1).max(60).optional(),
       limit: z.number().int().min(1).max(50).default(10),
     }),
     run: async (a) => {
-      const c = stub(a.corpus);
-      const res = await c.query({
-        kind: "people",
+      if (!a.query && !a.role) throw new UserError("Provide query and/or role to search people.");
+      return stub(a.corpus).people({
         contains: a.query,
+        role: a.role,
         limit: a.limit,
       });
-      if (!res.items.length && (await c.count({ kind: "people" })).count === 0)
-        return {
-          ...res,
-          reason: "no_people_records" as const,
-          note: "This corpus has no consolidated people records (seeded snapshots omit people until a full refresh); filter by author instead.",
-        };
-      return res;
     },
   };
   defs.summarize = {

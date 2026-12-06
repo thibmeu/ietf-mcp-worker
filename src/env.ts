@@ -38,6 +38,8 @@ export type CorpusClient = Client<
   | "getBatch"
   | "labels"
   | "threads"
+  | "replies"
+  | "people"
   | "search"
   | "resolveChunks"
   | "kickIndex"

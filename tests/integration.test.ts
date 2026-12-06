@@ -3202,5 +3202,132 @@ describe("audit hardening", () => {
     );
     expect(overCap.isError).toBe(true);
     expect(overCap.data.error).toContain("Host call budget exhausted");
+
+    // execute allows up to 64k characters (above the 24k cap for single direct tools).
+    const big = await callExec(`async () => "x".repeat(30000)`);
+    expect(big.isError).toBe(false);
+    expect(typeof big.data === "string" && big.data.length).toBe(30000);
+  });
+
+  it("walks transitive reply trees in find_replies and enriches/filters structural roles", async () => {
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("roles-wg"));
+    await runInDurableObject(stub, async (_i, s) => {
+      await seedPublished(s, "roles-wg", "v1", [
+        {
+          id: "threads/list/<m1>",
+          kind: "threads",
+          text: "Root proposal on framing",
+          date: "2026-01-01T10:00:00Z",
+        },
+        {
+          id: "threads/list/<m2>",
+          kind: "threads",
+          text: "Child critique of framing",
+          date: "2026-01-01T11:00:00Z",
+        },
+        {
+          id: "threads/list/<m3>",
+          kind: "threads",
+          text: "Grandchild chair consensus call on framing",
+          date: "2026-01-01T12:00:00Z",
+        },
+        {
+          id: "digests/people",
+          kind: "digests",
+          text: [
+            "## Working Group leadership (2)",
+            "| Role | Name | Affiliation | Email |",
+            "|---|---|---|---|",
+            "| Chair | Alice Chair | ExampleCorp (draft) | alice@example.org |",
+            "| Area Director | Bob AD | NetCo (draft) | bob@example.org |",
+            "",
+            "## Document authors / editors (1)",
+            "| Name | Documents | Affiliation | Email |",
+            "|---|---|---|---|",
+            "| Carol Editor | draft-ietf-roles-wg-spec (ed.) | LabCo (draft) | carol@example.org |",
+          ].join("\n"),
+          date: "2026-01-01",
+        },
+      ]);
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='<m1>', author='Carol Editor <carol@example.org>', metadata='{\"messageId\":\"<m1>\"}' WHERE id='threads/list/<m1>'",
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='<m1>', replyTo='<m1>', author='Dan Reviewer <dan@example.org>', metadata='{\"messageId\":\"<m2>\"}' WHERE id='threads/list/<m2>'",
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET thread='<m1>', replyTo='<m2>', author='Alice Chair <alice@example.org>', metadata='{\"messageId\":\"<m3>\"}' WHERE id='threads/list/<m3>'",
+      );
+    });
+
+    const defs = definitions(env);
+    // overview surfaces WG leadership directly.
+    const ov = (await invoke(defs, "overview", { corpus: "roles-wg" })) as any;
+    expect(ov.leadership).toEqual([
+      {
+        name: "Alice Chair",
+        role: "Chair",
+        affiliation: "ExampleCorp (draft)",
+        email: "alice@example.org",
+      },
+      {
+        name: "Bob AD",
+        role: "Area Director",
+        affiliation: "NetCo (draft)",
+        email: "bob@example.org",
+      },
+    ]);
+
+    // find_replies walks transitively (child + grandchild) in chronological order and attaches roles.
+    const replies = (await invoke(defs, "find_replies", {
+      corpus: "roles-wg",
+      messageId: "<m1>",
+    })) as any;
+    expect(replies.mode).toBe("reply_tree");
+    expect(replies.threadMessages).toBe(3);
+    expect(replies.anchor.roles).toEqual(["Editor", "Author"]);
+    expect(replies.items.map((x: any) => x.id)).toEqual(["threads/list/<m2>", "threads/list/<m3>"]);
+    expect(replies.items[1].roles).toEqual(["Chair"]);
+    expect(replies.items[1].affiliation).toBe("ExampleCorp (draft)");
+
+    // Passing include_thread=true (or thread key) returns the whole thread chronologically.
+    const whole = (await invoke(defs, "find_replies", {
+      corpus: "roles-wg",
+      messageId: "threads/list/<m2>",
+      include_thread: true,
+    })) as any;
+    expect(whole.mode).toBe("whole_thread");
+    expect(whole.items).toHaveLength(3);
+
+    // role="Chair" filters search_corpus, read_digest(kind="people"), and find_person.
+    const chairSearch = (await invoke(defs, "search_corpus", {
+      corpus: "roles-wg",
+      query: "framing",
+      role: "Chair",
+    })) as any;
+    expect(chairSearch.items.map((x: any) => x.id)).toEqual(["threads/list/<m3>"]);
+    expect(chairSearch.items[0].roles).toEqual(["Chair"]);
+
+    const chairs = (await invoke(defs, "read_digest", {
+      corpus: "roles-wg",
+      kind: "people",
+      role: "Chair",
+    })) as any;
+    expect(chairs.items).toHaveLength(1);
+    expect(chairs.items[0]).toMatchObject({ title: "Alice Chair", roles: ["Chair"] });
+
+    const editors = (await invoke(defs, "find_person", {
+      corpus: "roles-wg",
+      role: "Editor",
+    })) as any;
+    expect(editors.items[0]).toMatchObject({ title: "Carol Editor", roles: ["Editor", "Author"] });
+
+    // tally_positions surfaces chairStatements at the top.
+    const tally = (await invoke(defs, "tally_positions", {
+      corpus: "roles-wg",
+      thread: "<m1>",
+    })) as any;
+    expect(tally.chairStatements).toHaveLength(1);
+    expect(tally.chairStatements[0].id).toBe("threads/list/<m3>");
   });
 });

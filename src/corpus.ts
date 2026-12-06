@@ -20,7 +20,16 @@ import { RE2JS } from "re2js";
 import { api } from "./sources";
 import { publicUrl, USER_AGENT } from "./fetch";
 import { SEED, SEED_SCHEMA, seedDocuments, seedWanted, tarFiles } from "./seed";
-import { consolidate, mailAddress, peopleDocuments } from "./people";
+import {
+  consolidate,
+  mailAddress,
+  parseSeedPeopleDigest,
+  peopleDocuments,
+  roleLabel,
+  roleTagsFromText,
+  type SeedPerson,
+} from "./people";
+import { slug } from "./sources";
 import { clusterCount, kmeans, topicDocuments, type Unit } from "./topics";
 
 type Stored = {
@@ -128,6 +137,12 @@ export class Corpus extends DurableObject<Env> {
     vecs: number;
     indexed: number;
     eligible: number;
+  };
+  private cachedRoles?: {
+    version: string;
+    leadership: { name: string; role: string; email?: string; affiliation?: string }[];
+    seedPeople: SeedPerson[];
+    byKey: Map<string, { roles: string[]; affiliation?: string }>;
   };
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -692,8 +707,28 @@ export class Corpus extends DurableObject<Env> {
         return matched ? [{ alias: matched, personId: r.personId }] : [];
       });
     this.ctx.storage.sql.exec("DELETE FROM identity_links WHERE version=?", version);
-    if (identities.length)
-      await this.writeDocs(version, peopleDocuments(consolidate(identities, links)));
+    if (identities.length) {
+      const rolesByKey = new Map<string, string[]>();
+      const pushRole = (k: string, r: string) => {
+        const list = rolesByKey.get(k);
+        if (list) {
+          if (!list.includes(r)) list.push(r);
+        } else rolesByKey.set(k, [r]);
+      };
+      for (const row of this.ctx.storage.sql
+        .exec<{ metadata: string }>(
+          "SELECT metadata FROM documents WHERE version=? AND kind='roles'",
+          version,
+        )
+        .toArray()) {
+        const m = JSON.parse(row.metadata) as { name?: string; person?: string; email?: string };
+        const label = m.name ? roleLabel(slug(m.name)) : "";
+        if (!label) continue;
+        if (m.person) pushRole(`id:${slug(m.person)}`, label);
+        if (m.email) pushRole(`email:${slug(m.email).toLowerCase()}`, label);
+      }
+      await this.writeDocs(version, peopleDocuments(consolidate(identities, links), rolesByKey));
+    }
   }
   /** One unit per mail thread or top-level issue/PR, embedded in batches of 32. */
   private topicTasks(version: string): Task[] {
@@ -815,6 +850,7 @@ export class Corpus extends DurableObject<Env> {
       );
     const version = job.id;
     this.cachedIndexing = undefined;
+    this.cachedRoles = undefined;
     this.ctx.storage.transactionSync(() => {
       this.ensurePublication();
       this.ctx.storage.sql.exec("DELETE FROM publication");
@@ -1110,6 +1146,182 @@ export class Corpus extends DurableObject<Env> {
     }
     if (await this.jobActive(job.id)) await this.ctx.storage.setAlarm(Date.now() + 50);
   }
+  private roleIndex(version: string) {
+    if (this.cachedRoles?.version === version) return this.cachedRoles;
+    const byKey = new Map<string, { roles: string[]; affiliation?: string }>();
+    const addKey = (raw: string | undefined, roles: string[], affiliation?: string) => {
+      const k = raw?.trim().toLowerCase();
+      if (!k || (!roles.length && !affiliation)) return;
+      const cur = byKey.get(k);
+      if (cur) {
+        cur.roles = [...new Set([...cur.roles, ...roles])];
+        if (!cur.affiliation && affiliation) cur.affiliation = affiliation;
+      } else {
+        byKey.set(k, { roles: [...new Set(roles)], ...(affiliation ? { affiliation } : {}) });
+      }
+    };
+    const leadership: { name: string; role: string; email?: string; affiliation?: string }[] = [];
+    const seenLeadership = new Set<string>();
+    let seedPeople: SeedPerson[] = [];
+
+    // 1. Seeded digests/people.md (covers all 42 pre-built seed corpora immediately).
+    const seedDigest = this.ctx.storage.sql
+      .exec<{ text: string }>(
+        "SELECT text FROM documents WHERE version=? AND id='digests/people' LIMIT 1",
+        version,
+      )
+      .toArray()[0];
+    if (seedDigest) {
+      const parsed = parseSeedPeopleDigest(seedDigest.text);
+      seedPeople = parsed.people;
+      for (const l of parsed.leadership) {
+        const lk = `${l.role}:${l.name.toLowerCase()}`;
+        if (!seenLeadership.has(lk)) {
+          seenLeadership.add(lk);
+          leadership.push(l);
+        }
+      }
+      for (const p of parsed.people) {
+        addKey(p.name, p.roles, p.affiliation);
+        if (p.email) addKey(p.email, p.roles, p.affiliation);
+      }
+    }
+
+    // 2. Datatracker group/role records + consolidated people records (cold-gathered corpora).
+    const dtRolesByPerson = new Map<string, string[]>();
+    const dtRolesByEmail = new Map<string, string[]>();
+    const dtRoleRows = this.ctx.storage.sql
+      .exec<{ metadata: string }>(
+        "SELECT metadata FROM documents WHERE version=? AND kind='roles'",
+        version,
+      )
+      .toArray();
+    const dtRawLeadership: { role: string; personId: string; email: string }[] = [];
+    for (const row of dtRoleRows) {
+      const m = JSON.parse(row.metadata) as { name?: string; person?: string; email?: string };
+      const role = m.name ? roleLabel(slug(m.name)) : "";
+      if (!role) continue;
+      const pid = m.person ? slug(m.person) : "";
+      const email = m.email ? slug(m.email).toLowerCase() : "";
+      if (pid) dtRolesByPerson.set(pid, [...new Set([...(dtRolesByPerson.get(pid) ?? []), role])]);
+      if (email) {
+        dtRolesByEmail.set(email, [...new Set([...(dtRolesByEmail.get(email) ?? []), role])]);
+        addKey(email, [role]);
+      }
+      if (["Chair", "Area Director", "Secretary"].includes(role))
+        dtRawLeadership.push({ role, personId: pid, email });
+    }
+    const nameByPersonId = new Map<string, string>();
+    const nameByEmail = new Map<string, string>();
+    for (const row of this.ctx.storage.sql
+      .exec<{ title: string; metadata: string }>(
+        "SELECT title, metadata FROM documents WHERE version=? AND kind='people'",
+        version,
+      )
+      .toArray()) {
+      const m = JSON.parse(row.metadata) as {
+        personId?: string | null;
+        aliases?: string[];
+        emails?: string[];
+        github?: string[];
+        roles?: string[];
+      };
+      if (m.personId) nameByPersonId.set(m.personId, row.title);
+      for (const e of m.emails ?? []) nameByEmail.set(e.toLowerCase(), row.title);
+      const roles = new Set<string>(m.roles ?? []);
+      if (m.personId) for (const r of dtRolesByPerson.get(m.personId) ?? []) roles.add(r);
+      for (const e of m.emails ?? [])
+        for (const r of dtRolesByEmail.get(e.toLowerCase()) ?? []) roles.add(r);
+      const list = [...roles];
+      if (!list.length) continue;
+      addKey(row.title, list);
+      for (const a of m.aliases ?? []) addKey(a, list);
+      for (const e of m.emails ?? []) addKey(e, list);
+      for (const g of m.github ?? []) addKey(g, list);
+    }
+    for (const entry of dtRawLeadership) {
+      const name =
+        (entry.personId && nameByPersonId.get(entry.personId)) ||
+        (entry.email && nameByEmail.get(entry.email)) ||
+        entry.email ||
+        entry.personId;
+      if (!name) continue;
+      const lk = `${entry.role}:${name.toLowerCase()}`;
+      if (!seenLeadership.has(lk)) {
+        seenLeadership.add(lk);
+        leadership.push({ name, role: entry.role, ...(entry.email ? { email: entry.email } : {}) });
+      }
+    }
+
+    this.cachedRoles = { version, leadership, seedPeople, byKey };
+    return this.cachedRoles;
+  }
+  private lookupRoles(version: string, author: string, metadata?: Record<string, unknown>) {
+    const idx = this.roleIndex(version);
+    const roles = new Set<string>();
+    let affiliation: string | undefined;
+    if (Array.isArray(metadata?.roles))
+      for (const r of metadata.roles) if (typeof r === "string") roles.add(r);
+    if (typeof metadata?.role === "string" && metadata.role)
+      for (const r of roleTagsFromText(metadata.role)) roles.add(r);
+    const check = (k: string | undefined) => {
+      if (!k) return;
+      const hit = idx.byKey.get(k.trim().toLowerCase());
+      if (!hit) return;
+      for (const r of hit.roles) roles.add(r);
+      if (!affiliation && hit.affiliation) affiliation = hit.affiliation;
+    };
+    if (author) {
+      check(author);
+      check(mailAddress(author));
+      const cleanName = author
+        .replace(/<[^>]*>\s*$/, "")
+        .replace(/\s+via\s+.*$/i, "")
+        .replace(/["']/g, "")
+        .trim();
+      check(cleanName);
+    }
+    return { roles: [...roles], affiliation };
+  }
+  private attachRoles<
+    T extends { kind: string; author?: string; title?: string; metadata?: Record<string, unknown> },
+  >(version: string, item: T): T & { roles?: string[]; affiliation?: string } {
+    if (!["threads", "issues", "pulls", "people"].includes(item.kind)) return item;
+    const key = item.kind === "people" ? (item.title ?? "") : (item.author ?? "");
+    const { roles, affiliation } = this.lookupRoles(version, key, item.metadata);
+    return {
+      ...item,
+      ...(roles.length ? { roles } : {}),
+      ...(affiliation ? { affiliation } : {}),
+    };
+  }
+  private whereWithRole(version: string, filters: Filters, prefix = "") {
+    const base = where(filters, prefix);
+    if (!filters.role) return base;
+    const needle = filters.role.trim().toLowerCase();
+    const idx = this.roleIndex(version);
+    const matchedKeys: string[] = [];
+    for (const [k, v] of idx.byKey) {
+      if (v.roles.some((r) => r.toLowerCase().includes(needle))) matchedKeys.push(k);
+    }
+    const keys = matchedKeys.slice(0, 200);
+    const parts: string[] = [
+      `instr(lower(coalesce(json_extract(${prefix}metadata,'$.role'),'')), ?)>0`,
+      `EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE instr(lower(value), ?)>0)`,
+    ];
+    const bindings: (string | number)[] = [...base.bindings, needle, needle];
+    if (keys.length) {
+      parts.push(
+        `(${keys.map(() => `instr(lower(${prefix}author), ?)>0`).join(" OR ")})`,
+        `(${prefix}kind='people' AND lower(${prefix}title) IN (${keys.map(() => "?").join(",")}))`,
+      );
+      bindings.push(...keys, ...keys);
+    }
+    return {
+      sql: `${base.sql} AND (${parts.join(" OR ")})`,
+      bindings,
+    };
+  }
   /**
    * Paginated structured query. Pass `chars = 0` for catalogue reads to avoid
    * materializing document bodies in SQLite or over DO RPC; pass `chars > 0`
@@ -1119,7 +1331,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const clause = where(filters);
+    const clause = this.whereWithRole(version, filters);
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
     const order = filters.sort === "recent" ? "date DESC, id DESC" : "date, id";
@@ -1143,7 +1355,9 @@ export class Corpus extends DurableObject<Env> {
       return {
         items: rows
           .slice(0, limit)
-          .map((row) => ({ ...unpack(row), partial: Boolean(row.partial) })),
+          .map((row) =>
+            this.attachRoles(version, { ...unpack(row), partial: Boolean(row.partial) }),
+          ),
         ...continuation(rows.length > limit, offset + limit),
         version,
       };
@@ -1158,7 +1372,7 @@ export class Corpus extends DurableObject<Env> {
       )
       .toArray();
     return {
-      items: rows.slice(0, limit).map(unpack),
+      items: rows.slice(0, limit).map((row) => this.attachRoles(version, unpack(row))),
       ...continuation(rows.length > limit, offset + limit),
       version,
     };
@@ -1172,7 +1386,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const base = where({ ...filters, contains: undefined });
+    const base = this.whereWithRole(version, { ...filters, contains: undefined });
     const scanned = this.ctx.storage.sql
       .exec<{ n: number }>(
         `SELECT count(*) n FROM documents WHERE version=?${base.sql}`,
@@ -1249,7 +1463,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const base = where({ ...filters, contains: undefined });
+    const base = this.whereWithRole(version, { ...filters, contains: undefined });
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
     const maxMatches = Math.max(1, Math.min(200, filters.limit ?? 50));
     const total = this.ctx.storage.sql
@@ -1333,7 +1547,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot");
-    const clause = where(filters);
+    const clause = this.whereWithRole(version, filters);
     return {
       count: this.ctx.storage.sql
         .exec<{ n: number }>(
@@ -1347,14 +1561,15 @@ export class Corpus extends DurableObject<Env> {
   }
   get(id: string, byUrl = false) {
     this.ensurePublication();
+    const version = this.active() ?? "";
     const row = this.ctx.storage.sql
       .exec<Stored>(
         `SELECT * FROM documents WHERE version=? AND ${byUrl ? "url" : "id"}=? LIMIT 1`,
-        this.active() ?? "",
+        version,
         id,
       )
       .toArray()[0];
-    return row ? { ...unpack(row), version: row.version } : null;
+    return row ? this.attachRoles(version, { ...unpack(row), version: row.version }) : null;
   }
   getBatch(ids: string[]) {
     this.ensurePublication();
@@ -1403,7 +1618,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const clause = where({ ...filters, kind: "threads" });
+    const clause = this.whereWithRole(version, { ...filters, kind: "threads" });
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
     const minMessages = Math.max(1, Math.min(10_000, filters.min_messages ?? 1));
@@ -1463,13 +1678,228 @@ export class Corpus extends DurableObject<Env> {
       version,
     };
   }
+  /**
+   * Return the full transitive reply sub-thread (or entire thread when passed a thread key,
+   * include_thread=true, or when an older seeded snapshot lacks replyTo edges), chronologically.
+   */
+  replies(messageId: string, filters: Filters = {}) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
+    const limit = Math.max(1, Math.min(100, filters.limit ?? 20));
+    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
+    const BODY_CAP = 4000;
+    const raw = messageId.trim();
+
+    // Resolve anchor by exact id, trailing Message-ID, metadata.messageId, or thread key.
+    let anchor = this.ctx.storage.sql
+      .exec<Stored>(
+        `SELECT * FROM documents WHERE version=? AND (id=? OR (kind='threads' AND (id LIKE '%/' || ? OR json_extract(metadata,'$.messageId')=?))) LIMIT 1`,
+        version,
+        raw,
+        raw,
+        raw,
+      )
+      .toArray()[0];
+    let passedThread = false;
+    let threadKey = anchor ? anchor.thread || anchor.id : "";
+    if (!anchor) {
+      const byThread = this.ctx.storage.sql
+        .exec<Stored>(
+          "SELECT * FROM documents WHERE version=? AND kind='threads' AND thread=? ORDER BY date ASC, id ASC LIMIT 1",
+          version,
+          raw,
+        )
+        .toArray()[0];
+      if (byThread) {
+        anchor = byThread;
+        threadKey = raw;
+        passedThread = true;
+      }
+    }
+    if (!anchor) {
+      return {
+        items: [],
+        total: 0,
+        threadMessages: 0,
+        mode: "not_found" as const,
+        ...continuation(false, 0),
+        version,
+      };
+    }
+
+    const threadRows = this.ctx.storage.sql
+      .exec<Stored>(
+        `SELECT * FROM documents WHERE version=? AND kind='threads' AND (thread=? OR id=?) ORDER BY date ASC, id ASC`,
+        version,
+        threadKey,
+        threadKey,
+      )
+      .toArray();
+    const unpacked = threadRows.map(unpack);
+    const idForKey = new Map<string, string>();
+    for (const d of unpacked) {
+      idForKey.set(d.id, d.id);
+      const mid = typeof d.metadata.messageId === "string" ? d.metadata.messageId : "";
+      if (mid) idForKey.set(mid, d.id);
+    }
+    const children = new Map<string, string[]>();
+    let edgeCount = 0;
+    for (const d of unpacked) {
+      if (!d.replyTo) continue;
+      const parent = idForKey.get(d.replyTo) ?? d.replyTo;
+      if (parent === d.id) continue;
+      edgeCount++;
+      const list = children.get(parent);
+      if (list) list.push(d.id);
+      else children.set(parent, [d.id]);
+    }
+
+    const wholeThread = Boolean(passedThread || filters.include_thread || edgeCount === 0);
+    let selected: typeof unpacked;
+    let mode: "reply_tree" | "whole_thread";
+    if (wholeThread) {
+      selected = unpacked;
+      mode = "whole_thread";
+    } else {
+      const visited = new Set<string>();
+      const queue = [anchor.id];
+      const anchorMid =
+        typeof JSON.parse(anchor.metadata).messageId === "string"
+          ? (JSON.parse(anchor.metadata).messageId as string)
+          : "";
+      if (anchorMid && anchorMid !== anchor.id) queue.push(anchorMid);
+      while (queue.length) {
+        const cur = queue.shift()!;
+        for (const childId of children.get(cur) ?? []) {
+          if (!visited.has(childId) && childId !== anchor.id) {
+            visited.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+      selected = unpacked.filter((d) => visited.has(d.id));
+      mode = "reply_tree";
+    }
+
+    if (filters.role) {
+      const needle = filters.role.trim().toLowerCase();
+      selected = selected.filter((d) =>
+        this.lookupRoles(version, d.author, d.metadata).roles.some((r) =>
+          r.toLowerCase().includes(needle),
+        ),
+      );
+    }
+    if (filters.author) {
+      const needle = filters.author.trim().toLowerCase();
+      selected = selected.filter((d) => d.author.toLowerCase().includes(needle));
+    }
+    if (filters.since) selected = selected.filter((d) => d.date >= filters.since!);
+    if (filters.until) {
+      const u = filters.until.slice(0, 10) + "T23:59:59.999Z";
+      selected = selected.filter((d) => d.date <= u);
+    }
+
+    const page = selected.slice(offset, offset + limit).map((d) => {
+      const truncated = d.text.length > BODY_CAP;
+      return this.attachRoles(version, {
+        ...d,
+        text: truncated ? d.text.slice(0, BODY_CAP) : d.text,
+        partial: truncated,
+      });
+    });
+    const anchorInfo = this.attachRoles(version, unpack(anchor));
+    return {
+      anchor: {
+        id: anchorInfo.id,
+        title: anchorInfo.title,
+        author: anchorInfo.author,
+        date: anchorInfo.date,
+        url: anchorInfo.url,
+        ...(anchorInfo.roles ? { roles: anchorInfo.roles } : {}),
+        ...(anchorInfo.affiliation ? { affiliation: anchorInfo.affiliation } : {}),
+      },
+      thread: threadKey,
+      mode,
+      total: selected.length,
+      threadMessages: unpacked.length,
+      items: page,
+      ...continuation(offset + limit < selected.length, offset + limit),
+      version,
+    };
+  }
+  /** Consolidated people catalogue (supports both gathered people records and seeded digests/people.md). */
+  people(filters: Filters = {}) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
+    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
+    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
+    const hasNative =
+      this.ctx.storage.sql
+        .exec<{ n: number }>(
+          "SELECT count(*) n FROM documents WHERE version=? AND kind='people'",
+          version,
+        )
+        .one().n > 0;
+    if (hasNative) {
+      const res = this.query({ ...filters, kind: "people", limit, offset }, 0);
+      return {
+        ...res,
+        items: res.items.map((item) => {
+          const { text: _t, partial: _p, ...d } = item as typeof item & { partial?: boolean };
+          return d;
+        }),
+      };
+    }
+    const idx = this.roleIndex(version);
+    if (!idx.seedPeople.length) {
+      return {
+        items: [],
+        ...continuation(false, 0),
+        version,
+        reason: "no_people_records" as const,
+        note: "This corpus has no consolidated people records; filter by author instead.",
+      };
+    }
+    let rows = idx.seedPeople;
+    if (filters.contains) {
+      const q = filters.contains.trim().toLowerCase();
+      rows = rows.filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          (p.email?.toLowerCase().includes(q) ?? false) ||
+          (p.affiliation?.toLowerCase().includes(q) ?? false) ||
+          (p.documents?.toLowerCase().includes(q) ?? false),
+      );
+    }
+    if (filters.role) {
+      const q = filters.role.trim().toLowerCase();
+      rows = rows.filter((p) => p.roles.some((r) => r.toLowerCase().includes(q)));
+    }
+    const page = rows.slice(offset, offset + limit).map((p) => ({
+      id: `people/${p.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+      kind: "people",
+      title: p.name,
+      roles: p.roles,
+      ...(p.affiliation ? { affiliation: p.affiliation } : {}),
+      ...(p.email ? { email: p.email } : {}),
+      ...(p.documents ? { documents: p.documents } : {}),
+    }));
+    return {
+      items: page,
+      ...continuation(offset + limit < rows.length, offset + limit),
+      version,
+      source: "digests/people",
+    };
+  }
   search(query: string, filters: Filters = {}, chars = 1200) {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot; inspect gather_status");
     const tokens = query.match(/[\p{L}\p{N}_-]+/gu)?.slice(0, 30) ?? [];
     if (!tokens.length) return { items: [], mode: "lexical" };
-    const clause = where(filters, "documents.");
+    const clause = this.whereWithRole(version, filters, "documents.");
     const limit = Math.min(100, filters.limit ?? 20);
     const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
     const textExpr =
@@ -1502,11 +1932,13 @@ export class Corpus extends DurableObject<Env> {
       }
     }
     return {
-      items: rows.map((row) => ({
-        ...unpack(row),
-        score: -row.score,
-        partial: Boolean(row.partial),
-      })),
+      items: rows.map((row) =>
+        this.attachRoles(version, {
+          ...unpack(row),
+          score: -row.score,
+          partial: Boolean(row.partial),
+        }),
+      ),
       mode: "lexical",
       exhaustive: false,
     };
@@ -1564,11 +1996,11 @@ export class Corpus extends DurableObject<Env> {
     >;
     const byId = new Map<string, ChunkRow>();
     if (uniqueIds.length) {
-      const clause = where(filters);
+      const clause = this.whereWithRole(version, filters);
       const placeholders = uniqueIds.map(() => "?").join(",");
       for (const row of this.ctx.storage.sql
-        .exec<ChunkRow>(
-          `SELECT id,url,title,date,author,kind,hash,text FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
+        .exec<ChunkRow & { metadata: string }>(
+          `SELECT id,url,title,date,author,kind,hash,text,metadata FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
           version,
           ...uniqueIds,
           ...clause.bindings,
@@ -1581,7 +2013,7 @@ export class Corpus extends DurableObject<Env> {
     const seen = new Set<string>();
     const collapseDrafts = !filters.file;
     for (const hit of capped) {
-      const row = byId.get(hit.id);
+      const row = byId.get(hit.id) as (ChunkRow & { metadata?: string }) | undefined;
       if (!row || row.hash !== hit.hash) continue;
       const dedupKey =
         collapseDrafts && row.kind === "drafts" ? row.id.replace(/-\d{2}$/, "") : row.id;
@@ -1590,12 +2022,18 @@ export class Corpus extends DurableObject<Env> {
       const startLine = Math.max(1, Math.floor(hit.startLine || 1));
       const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
       const win = windowText(row.text, startLine, endLine - startLine + 1);
+      const meta = row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : undefined;
+      const { roles, affiliation } = ["threads", "issues", "pulls", "people"].includes(row.kind)
+        ? this.lookupRoles(version, row.author, meta)
+        : { roles: [], affiliation: undefined };
       items.push({
         id: row.id,
         url: row.url,
         title: row.title,
         date: row.date,
         author: row.author,
+        ...(roles.length ? { roles } : {}),
+        ...(affiliation ? { affiliation } : {}),
         kind: row.kind,
         score: hit.score,
         startLine: win.start,
@@ -1619,8 +2057,10 @@ export class Corpus extends DurableObject<Env> {
   overview() {
     this.ensurePublication();
     const version = this.active();
+    const leadership = version ? this.roleIndex(version).leadership : [];
     return {
       version,
+      ...(leadership.length ? { leadership } : {}),
       coverage: this.ctx.storage.sql
         .exec(
           "SELECT kind,count(*) documents,min(date) earliest,max(date) latest FROM documents WHERE version=? GROUP BY kind",

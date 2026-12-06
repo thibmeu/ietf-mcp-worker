@@ -1,4 +1,5 @@
 import type { Document } from "./domain";
+import { roleTagsFromText } from "./people";
 
 /** Prebuilt corpora published by ietf-llm; the schema generation must match the parser below. */
 export const SEED = "https://seed-store.mnot.net/v11";
@@ -181,6 +182,20 @@ export function seedDocuments(corpus: string, path: string, text: string): Docum
       .flatMap((part) => {
         const head = /^\[(\d+)\] (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) — (.+)$/m.exec(part);
         if (!head) return [];
+        let who = head[4].trim();
+        let replyTo: string | undefined;
+        const replyMatch = /\s*\(reply to \[(\d+)\]\)\s*$/.exec(who);
+        if (replyMatch) {
+          replyTo = `${thread}/${replyMatch[1]}`;
+          who = who.slice(0, replyMatch.index).trim();
+        }
+        let roleText = "";
+        const roleMatch = /\s*\(([^()]+)\)\s*$/.exec(who);
+        if (roleMatch) {
+          roleText = roleMatch[1].trim();
+          who = who.slice(0, roleMatch.index).trim();
+        }
+        const roleTags = roleText ? roleTagsFromText(roleText) : [];
         return [
           {
             id: `${thread}/${head[1]}`,
@@ -189,9 +204,14 @@ export function seedDocuments(corpus: string, path: string, text: string): Docum
             text: part.slice(part.indexOf("\n") + 1).trim(),
             url: /_Archived-At:_\s*(\S+)/.exec(part)?.[1] ?? "",
             date: `${head[2]}T${head[3]}:00Z`,
-            author: head[4].replace(/\s*\(.*\)\s*$/, ""),
+            author: who,
             thread,
-            ...base,
+            ...(replyTo ? { replyTo } : {}),
+            ...(roleTags.length ? { labels: roleTags } : {}),
+            metadata: {
+              seed: path,
+              ...(roleText ? { role: roleText, roles: roleTags } : {}),
+            },
           },
         ];
       });
@@ -211,6 +231,16 @@ export function seedDocuments(corpus: string, path: string, text: string): Docum
   }
   if (parts[0] === "issues" || parts[0] === "pulls") {
     const opened = /^\*\*Opened by:\*\*\s*(.+?) on (\d{4}-\d{2}-\d{2})/m.exec(text);
+    let author = opened?.[1]?.trim();
+    let roleText = "";
+    if (author) {
+      const roleMatch = /\s*\(([^()]+)\)\s*$/.exec(author);
+      if (roleMatch) {
+        roleText = roleMatch[1].trim();
+        author = author.slice(0, roleMatch.index).trim();
+      }
+    }
+    const roleTags = roleText ? roleTagsFromText(roleText) : [];
     return [
       {
         id: `${parts[0]}/seed/${rel.slice(parts[0].length + 1).replace(/\.md$/, "")}`,
@@ -219,14 +249,17 @@ export function seedDocuments(corpus: string, path: string, text: string): Docum
         text,
         url: line(text, "URL") ?? "",
         date: opened?.[2],
-        author: opened?.[1].replace(/\s*\(.*\)\s*$/, ""),
+        author,
         state: line(text, "State")?.toLowerCase(),
         labels:
           line(text, "Labels")
             ?.split(",")
             .map((l) => l.trim())
             .filter(Boolean) ?? [],
-        ...base,
+        metadata: {
+          seed: path,
+          ...(roleText ? { role: roleText, roles: roleTags } : {}),
+        },
       },
     ];
   }

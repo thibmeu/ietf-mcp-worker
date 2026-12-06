@@ -23,6 +23,113 @@ export const normalName = (alias: string) =>
 
 export const mailAddress = address;
 
+const ROLE_SLUGS: Record<string, string> = {
+  chair: "Chair",
+  ad: "Area Director",
+  secr: "Secretary",
+  delegate: "WG Delegate",
+  liaison: "Liaison",
+  editor: "Editor",
+  author: "Author",
+  techadv: "Technical Advisor",
+};
+
+export function roleLabel(slugOrName: string): string {
+  const key = slugOrName.trim().toLowerCase();
+  return ROLE_SLUGS[key] ?? slugOrName.trim();
+}
+
+/** Extract canonical short role tags (Chair, Area Director, Secretary, Editor, Author) from free-form role text. */
+export function roleTagsFromText(text: string): string[] {
+  const tags = new Set<string>();
+  if (/\bchair\b/i.test(text)) tags.add("Chair");
+  if (/\barea director\b|\bAD\b/.test(text)) tags.add("Area Director");
+  if (/\bsecretary\b/i.test(text)) tags.add("Secretary");
+  if (/\beditor\b|\(ed\.\)/i.test(text)) tags.add("Editor");
+  if (/\bauthor\b/i.test(text)) tags.add("Author");
+  if (/\bdelegate\b/i.test(text)) tags.add("WG Delegate");
+  if (/\bliaison\b/i.test(text)) tags.add("Liaison");
+  return [...tags];
+}
+
+export type SeedPerson = {
+  name: string;
+  roles: string[];
+  affiliation?: string;
+  email?: string;
+  documents?: string;
+};
+
+/** Parse Working Group leadership & Document authors/editors tables from seeded digests/people.md. */
+export function parseSeedPeopleDigest(md: string): {
+  leadership: { name: string; role: string; email?: string; affiliation?: string }[];
+  people: SeedPerson[];
+} {
+  const leadership: { name: string; role: string; email?: string; affiliation?: string }[] = [];
+  const byName = new Map<string, SeedPerson>();
+  const add = (entry: {
+    name: string;
+    roles: string[];
+    affiliation?: string;
+    email?: string;
+    documents?: string;
+  }) => {
+    const key = entry.name.toLowerCase();
+    const cur = byName.get(key);
+    if (cur) {
+      cur.roles = [...new Set([...cur.roles, ...entry.roles])];
+      if (!cur.affiliation && entry.affiliation) cur.affiliation = entry.affiliation;
+      if (!cur.email && entry.email) cur.email = entry.email;
+      if (!cur.documents && entry.documents) cur.documents = entry.documents;
+    } else {
+      byName.set(key, { ...entry, roles: [...new Set(entry.roles)] });
+    }
+  };
+  let section = "";
+  for (const raw of md.split(/\r?\n/)) {
+    const h = /^##\s+(.+)/.exec(raw);
+    if (h) {
+      section = h[1].toLowerCase();
+      continue;
+    }
+    if (!raw.startsWith("|") || /^\|[\s-|]+\|$/.test(raw)) continue;
+    const cells = raw
+      .slice(1, raw.endsWith("|") ? -1 : undefined)
+      .split("|")
+      .map((c) => c.trim());
+    if (cells.length < 2 || /^(role|name)$/i.test(cells[0])) continue;
+    if (section.includes("leadership") && cells.length >= 2) {
+      const [role, name, affiliation = "", email = ""] = cells;
+      if (!name || !role) continue;
+      const cleanRole = roleLabel(role);
+      leadership.push({
+        name,
+        role: cleanRole,
+        ...(affiliation ? { affiliation } : {}),
+        ...(email ? { email } : {}),
+      });
+      add({
+        name,
+        roles: [cleanRole],
+        ...(affiliation ? { affiliation } : {}),
+        ...(email ? { email } : {}),
+      });
+    } else if (section.includes("author") && cells.length >= 2) {
+      const [name, documents = "", affiliation = "", email = ""] = cells;
+      if (!name) continue;
+      const roles = documents.includes("(ed.)") ? ["Editor", "Author"] : ["Author"];
+      add({
+        name,
+        roles,
+        ...(documents ? { documents } : {}),
+        ...(affiliation ? { affiliation } : {}),
+        ...(email ? { email } : {}),
+      });
+    }
+  }
+  return { leadership, people: [...byName.values()] };
+}
+
 /**
  * Consolidate author aliases into people: Datatracker person ids are exact links;
  * identical multi-word display names (DMARC rewrites, case, accents, word order)
@@ -87,17 +194,27 @@ export function consolidate(identities: Identity[], links: Link[]) {
   });
 }
 
-export function peopleDocuments(people: ReturnType<typeof consolidate>): Document[] {
+export function peopleDocuments(
+  people: ReturnType<typeof consolidate>,
+  rolesByKey?: Map<string, string[]>,
+): Document[] {
   const used = new Set<string>();
   return people.map((p) => {
     let id = `people/${p.personId ?? p.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
     while (used.has(id)) id += "-";
     used.add(id);
+    const roleSet = new Set<string>();
+    if (rolesByKey) {
+      if (p.personId) for (const r of rolesByKey.get(`id:${p.personId}`) ?? []) roleSet.add(r);
+      for (const e of p.emails) for (const r of rolesByKey.get(`email:${e}`) ?? []) roleSet.add(r);
+    }
+    const roles = [...roleSet];
     return {
       id,
       kind: "people",
       title: p.name,
       text: [
+        ...(roles.length ? [`Roles: ${roles.join(", ")}`] : []),
         `Records: ${p.records}`,
         `Emails: ${p.emails.join(", ")}`,
         `GitHub: ${p.github.join(", ")}`,
@@ -105,12 +222,14 @@ export function peopleDocuments(people: ReturnType<typeof consolidate>): Documen
         ...p.aliases.map((a) => `- ${a}`),
       ].join("\n"),
       url: p.personId ? `https://datatracker.ietf.org/person/${p.personId}/` : "",
+      ...(roles.length ? { labels: roles } : {}),
       metadata: {
         personId: p.personId ?? null,
         aliases: p.aliases,
         emails: p.emails,
         github: p.github,
         records: p.records,
+        roles,
         linkedBy: p.personId ? "datatracker" : "name",
       },
     };

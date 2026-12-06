@@ -218,26 +218,28 @@ function textResponse(
   });
 }
 
-export function bounded(value: unknown) {
+export function bounded(value: unknown, limit = 24000) {
+  const excerptLimit = Math.max(1000, limit - 1000);
+  const label = limit.toLocaleString("en-US");
   if (typeof value === "string")
-    return value.length <= 24000
+    return value.length <= limit
       ? value
       : JSON.stringify({
           partial: true,
-          reason: "Output exceeded 24,000 characters; request a smaller line window (start/lines).",
-          excerpt: value.slice(0, 23000),
+          reason: `Output exceeded ${label} characters; request a smaller line window (start/lines).`,
+          excerpt: value.slice(0, excerptLimit),
         });
   const json = JSON.stringify(value ?? null);
-  return json.length <= 24000
+  return json.length <= limit
     ? (value ?? null)
     : {
         partial: true,
-        reason: "Output exceeded 24,000 characters; select fewer fields or a smaller page in code.",
-        excerpt: json.slice(0, 23000),
+        reason: `Output exceeded ${label} characters; select fewer fields or a smaller page in code.`,
+        excerpt: json.slice(0, excerptLimit),
       };
 }
-const result = (value: unknown) => {
-  const out = bounded(value);
+const result = (value: unknown, limit = 24000) => {
+  const out = bounded(value, limit);
   return {
     content: [
       {
@@ -328,7 +330,7 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
       "execute",
       {
         description:
-          "Run an async JavaScript function in an isolated Worker for multi-step joins, loops, filtering, or specialized operations discovered via search. Prefer the direct tools for single lookups. Only API: await ietf.call(operationName, args). Example: async () => { const p = await ietf.call('list_corpora', {}); return p.map(x => x.name); }. No network, filesystem, secrets or imports. At most 40 host calls, 10 seconds and 24,000 output characters.",
+          "Run an async JavaScript function in an isolated sandbox for multi-step joins, loops, filtering, or specialized operations discovered via search. Prefer the direct tools for single lookups. Only API: await ietf.call(operationName, args). Example: async () => { const p = await ietf.call('list_corpora', {}); return p.map(x => x.name); }. No network, filesystem, secrets or imports. At most 40 host calls, 10 seconds and 64,000 output characters.",
         inputSchema: z.object({ code: z.string().min(1).max(16000) }).strict(),
         annotations: {
           readOnlyHint: false,
@@ -376,13 +378,16 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
         const logs = execution.logs?.length ? execution.logs : undefined;
         return execution.error
           ? {
-              ...result({
-                error: publicError(execution.error, operator),
-                ...(logs ? { logs } : {}),
-              }),
+              ...result(
+                {
+                  error: publicError(execution.error, operator),
+                  ...(logs ? { logs } : {}),
+                },
+                64000,
+              ),
               isError: true,
             }
-          : result(logs ? { result: execution.result ?? null, logs } : execution.result);
+          : result(logs ? { result: execution.result ?? null, logs } : execution.result, 64000);
       },
     );
     // Zero-cost static norms and skills stay directly callable without spawning a Dynamic Worker.
