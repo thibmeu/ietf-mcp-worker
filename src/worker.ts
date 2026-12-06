@@ -283,21 +283,128 @@ function toolAnnotations(def: Definition) {
   };
 }
 
-async function isOperator(env: Env, ctx?: ExecutionContext): Promise<boolean> {
-  const access = ctx?.access;
-  if (!access) return false;
-  if (env.CF_ACCESS_AUD && access.aud !== env.CF_ACCESS_AUD) return false;
+const JWKS_TTL_MS = 300_000;
+const jwksCache = new Map<string, { fetchedAt: number; keys: Map<string, CryptoKey> }>();
+
+function decodeBase64Url(input: string): Uint8Array<ArrayBuffer> {
+  const padded =
+    input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (input.length % 4)) % 4);
+  const bin = atob(padded);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function loadAccessKey(teamOrigin: string, kid: string, forceRefresh = false) {
+  const now = Date.now();
+  const cached = jwksCache.get(teamOrigin);
+  if (!forceRefresh && cached && now - cached.fetchedAt < JWKS_TTL_MS) {
+    const hit = cached.keys.get(kid);
+    if (hit) return hit;
+  }
+  const res = await fetch(`${teamOrigin}/cdn-cgi/access/certs`, {
+    headers: { Accept: "application/json" },
+  });
+  if (!res.ok) return null;
+  const body = (await res.json()) as { keys?: (JsonWebKey & { kid?: string; alg?: string })[] };
+  const keys = new Map<string, CryptoKey>();
+  for (const jwk of body.keys ?? []) {
+    if (!jwk.kid || jwk.kty !== "RSA") continue;
+    try {
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"],
+      );
+      keys.set(jwk.kid, key);
+    } catch {
+      // Skip malformed JWK entries.
+    }
+  }
+  jwksCache.set(teamOrigin, { fetchedAt: now, keys });
+  return keys.get(kid) ?? null;
+}
+
+/** Verify a Cloudflare Access RS256 JWT assertion against configured team JWKS + AUD. */
+async function verifyAccessJwt(token: string, env: Env): Promise<boolean> {
+  if (!env.CF_ACCESS_TEAM_DOMAIN || !env.CF_ACCESS_AUD) return false;
+  let teamOrigin: string;
   try {
-    const identity = await access.getIdentity();
-    if (!identity) return false;
-    if (identity.service_token_status === true) return true;
-    if (!identity.email) return false;
-    if (env.OPERATOR_EMAIL && identity.email.toLowerCase() !== env.OPERATOR_EMAIL.toLowerCase())
-      return false;
-    return true;
+    const u = new URL(
+      /^https?:\/\//i.test(env.CF_ACCESS_TEAM_DOMAIN)
+        ? env.CF_ACCESS_TEAM_DOMAIN
+        : `https://${env.CF_ACCESS_TEAM_DOMAIN}`,
+    );
+    if (u.protocol !== "https:") return false;
+    teamOrigin = u.origin;
   } catch {
     return false;
   }
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  try {
+    const header = JSON.parse(new TextDecoder().decode(decodeBase64Url(parts[0]))) as {
+      alg?: string;
+      kid?: string;
+    };
+    if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) return false;
+    const payload = JSON.parse(new TextDecoder().decode(decodeBase64Url(parts[1]))) as {
+      iss?: string;
+      aud?: string | string[];
+      exp?: number;
+      nbf?: number;
+      email?: string;
+      common_name?: string;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.iss !== teamOrigin) return false;
+    const audOk = Array.isArray(payload.aud)
+      ? payload.aud.includes(env.CF_ACCESS_AUD)
+      : payload.aud === env.CF_ACCESS_AUD;
+    if (!audOk) return false;
+    if (typeof payload.exp !== "number" || nowSec >= payload.exp) return false;
+    if (payload.nbf !== undefined && (typeof payload.nbf !== "number" || nowSec < payload.nbf))
+      return false;
+    const isServiceToken =
+      typeof payload.common_name === "string" && payload.common_name.length > 0;
+    if (!isServiceToken) {
+      if (typeof payload.email !== "string" || !payload.email) return false;
+      if (env.OPERATOR_EMAIL && payload.email.toLowerCase() !== env.OPERATOR_EMAIL.toLowerCase())
+        return false;
+    }
+    const key =
+      (await loadAccessKey(teamOrigin, header.kid)) ??
+      (await loadAccessKey(teamOrigin, header.kid, true));
+    if (!key) return false;
+    const data = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const sig = decodeBase64Url(parts[2]);
+    return await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, sig, data);
+  } catch {
+    return false;
+  }
+}
+
+async function isOperator(request: Request, env: Env, ctx?: ExecutionContext): Promise<boolean> {
+  const access = ctx?.access;
+  if (access && (!env.CF_ACCESS_AUD || access.aud === env.CF_ACCESS_AUD)) {
+    try {
+      const identity = await access.getIdentity();
+      if (identity) {
+        if (identity.service_token_status === true) return true;
+        if (
+          identity.email &&
+          (!env.OPERATOR_EMAIL || identity.email.toLowerCase() === env.OPERATOR_EMAIL.toLowerCase())
+        )
+          return true;
+      }
+    } catch {
+      // Fall through to verified Cf-Access-Jwt-Assertion header check.
+    }
+  }
+  const jwt = request.headers.get("cf-access-jwt-assertion");
+  return jwt ? verifyAccessJwt(jwt, env) : false;
 }
 
 export async function mcp(request: Request, env: Env, operator: boolean, requestBody?: Uint8Array) {
@@ -648,7 +755,7 @@ export default {
     const origin = request.headers.get("origin");
     if (isAdmin && origin && origin !== url.origin)
       return finalize(problemResponse(403, "Origin not allowed.", url.pathname, { head: isHead }));
-    const operator = await isOperator(env, ctx);
+    const operator = await isOperator(request, env, ctx);
     if (isAdmin && !operator)
       return finalize(
         problemResponse(401, "Cloudflare Access authentication required.", url.pathname, {

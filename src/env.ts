@@ -10,6 +10,7 @@ export interface Env {
   AI?: Ai;
   VECTORS?: VectorizeIndex;
   CF_ACCESS_AUD?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
   OPERATOR_EMAIL?: string;
   CF_ACCOUNT_ID?: string;
   CF_API_TOKEN?: string;
