@@ -2053,7 +2053,7 @@ describe("audit hardening", () => {
     const landing = await worker.fetch(new Request("https://test/"), env);
     expect(landing.status).toBe(200);
     expect(landing.headers.get("content-type")).toBe(
-      "text/plain; charset=utf-8",
+      "text/html; charset=utf-8",
     );
     expect(landing.headers.get("cache-control")).toContain("public");
     expect(landing.headers.get("cdn-cache-control")).toContain("max-age=3600");
@@ -2062,9 +2062,20 @@ describe("audit hardening", () => {
     const lastMod = landing.headers.get("last-modified")!;
     expect(etag).toMatch(/^"[0-9a-f]{8}-\d+"$/);
     expect(Number.isNaN(Date.parse(lastMod))).toBe(false);
+    const landingBody = await landing.text();
     expect(Number(landing.headers.get("content-length"))).toBe(
-      (await landing.arrayBuffer()).byteLength,
+      new TextEncoder().encode(landingBody).byteLength,
     );
+    expect(landingBody).toContain('href="/style.css"');
+    expect(landingBody).toContain("https://github.com/thibmeu/ietf-mcp-worker");
+    expect(landingBody).toContain("https://ietf-mcp.thibmeu.com/mcp");
+
+    const css = await worker.fetch(new Request("https://test/style.css"), env);
+    expect(css.status).toBe(200);
+    expect(css.headers.get("content-type")).toBe("text/css; charset=utf-8");
+    expect(css.headers.get("cache-control")).toContain("public");
+    expect(css.headers.get("etag")).toMatch(/^"[0-9a-f]{8}-\d+"$/);
+    expect(await css.text()).toContain("ui-monospace");
 
     const headLanding = await worker.fetch(
       new Request("https://test/", { method: "HEAD" }),
@@ -2184,6 +2195,9 @@ describe("audit hardening", () => {
 
     // Observatory security headers and HTTP -> HTTPS 301 redirect (preserving localhost).
     expect(landing.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; style-src 'self'; frame-ancestors 'none'",
+    );
+    expect(health.headers.get("content-security-policy")).toBe(
       "default-src 'none'; frame-ancestors 'none'",
     );
     expect(landing.headers.get("strict-transport-security")).toBe(

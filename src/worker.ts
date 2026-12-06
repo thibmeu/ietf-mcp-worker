@@ -5,6 +5,7 @@ import { z } from "zod";
 import { mcpInstructions, publicError, UserError } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { definitions, discover, invoke, type Definition } from "./tools";
+import { LANDING_CSS, LANDING_HTML } from "./landing";
 import skills from "./skills.json";
 export { Corpus } from "./corpus";
 export { SharedFetch } from "./fetch";
@@ -16,19 +17,16 @@ const LAST_MODIFIED =
     ? __BUILD_TIME__
     : new Date().toUTCString();
 const LAST_MODIFIED_MS = Math.floor(Date.parse(LAST_MODIFIED) / 1000) * 1000;
-const LANDING = [
-  "IETF Research MCP (by Thibault Meunier)",
-  "Shared IETF/IRTF research MCP server — charters, drafts, RFCs, mailing lists, GitHub issues/PRs, and meeting records.",
-  "Connect via Streamable HTTP at /mcp (hybrid code mode) or /mcp/classic (all direct tools).",
-  "Source & issues: https://github.com/thibmeu/ietf-mcp-worker",
-  "",
-].join("\n");
-const LANDING_BYTES = new TextEncoder().encode(LANDING);
-const LANDING_ETAG = (() => {
+const NOT_FOUND_BYTES = new TextEncoder().encode("Not found\n");
+const LANDING_BYTES = new TextEncoder().encode(LANDING_HTML);
+const STYLE_BYTES = new TextEncoder().encode(LANDING_CSS);
+function fnvEtag(bytes: Uint8Array): string {
   let h = 0x811c9dc5;
-  for (const b of LANDING_BYTES) h = Math.imul(h ^ b, 0x01000193);
-  return `"${(h >>> 0).toString(16).padStart(8, "0")}-${LANDING_BYTES.byteLength}"`;
-})();
+  for (const b of bytes) h = Math.imul(h ^ b, 0x01000193);
+  return `"${(h >>> 0).toString(16).padStart(8, "0")}-${bytes.byteLength}"`;
+}
+const LANDING_ETAG = fnvEtag(LANDING_BYTES);
+const STYLE_ETAG = fnvEtag(STYLE_BYTES);
 const HEALTH_BYTES = new TextEncoder().encode(
   JSON.stringify({ status: "ok", service: "ietf-mcp-worker" }),
 );
@@ -76,6 +74,7 @@ function finalize(
     cdnCache?: string;
     allow?: string;
     https?: boolean;
+    csp?: string;
   } = {},
 ): Response {
   const headers = new Headers(response.headers);
@@ -84,7 +83,7 @@ function finalize(
   headers.set("Referrer-Policy", "no-referrer");
   headers.set(
     "Content-Security-Policy",
-    "default-src 'none'; frame-ancestors 'none'",
+    opts.csp ?? "default-src 'none'; frame-ancestors 'none'",
   );
   if (opts.https !== false)
     headers.set(
@@ -550,8 +549,24 @@ export default {
             : undefined;
     const isAdmin = adminOp !== undefined;
     if (!isMcp && !isAdmin) {
-      if (url.pathname !== "/")
-        return finalize(textResponse(LANDING, 404, isHead));
+      const staticAsset =
+        url.pathname === "/"
+          ? {
+              bytes: LANDING_BYTES,
+              etag: LANDING_ETAG,
+              type: "text/html; charset=utf-8",
+              csp: "default-src 'none'; style-src 'self'; frame-ancestors 'none'",
+            }
+          : url.pathname === "/style.css"
+            ? {
+                bytes: STYLE_BYTES,
+                etag: STYLE_ETAG,
+                type: "text/css; charset=utf-8",
+                csp: undefined,
+              }
+            : undefined;
+      if (!staticAsset)
+        return finalize(textResponse(NOT_FOUND_BYTES, 404, isHead));
       if (method === "OPTIONS")
         return finalize(new Response(null, { status: 204 }), {
           allow: "GET, HEAD, OPTIONS",
@@ -563,21 +578,33 @@ export default {
       const cache = "public, max-age=300, stale-while-revalidate=86400";
       const cdnCache = "public, max-age=3600, stale-while-revalidate=86400";
       const validators = {
-        ETag: LANDING_ETAG,
+        ETag: staticAsset.etag,
         "Last-Modified": LAST_MODIFIED,
       };
-      if (isNotModified(request, LANDING_ETAG, LAST_MODIFIED_MS))
+      if (isNotModified(request, staticAsset.etag, LAST_MODIFIED_MS))
         return finalize(
           new Response(null, { status: 304, headers: validators }),
           {
             cache,
             cdnCache,
+            csp: staticAsset.csp,
           },
         );
-      return finalize(textResponse(LANDING_BYTES, 200, isHead, validators), {
-        cache,
-        cdnCache,
-      });
+      return finalize(
+        new Response(isHead ? null : staticAsset.bytes, {
+          status: 200,
+          headers: {
+            "Content-Type": staticAsset.type,
+            "Content-Length": String(staticAsset.bytes.byteLength),
+            ...validators,
+          },
+        }),
+        {
+          cache,
+          cdnCache,
+          csp: staticAsset.csp,
+        },
+      );
     }
     if (isMcp && method === "OPTIONS")
       return finalize(new Response(null, { status: 204 }), {

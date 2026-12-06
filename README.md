@@ -123,5 +123,7 @@ More detail: [architecture](docs/architecture.md) · [costs](docs/costs.md) ·
 [coverage](docs/coverage.md) · [validation](docs/validation.md) ·
 [report an issue](https://github.com/thibmeu/ietf-mcp-worker/issues/new/choose).
 
-By Thibault Meunier · MIT licensed; vendored skill text is CC-BY-4.0
+## License
+
+MIT license. Vendored skill text is CC-BY-4.0
 ([skills/VENDORED.md](skills/VENDORED.md)).

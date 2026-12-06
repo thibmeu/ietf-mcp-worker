@@ -11,8 +11,15 @@ leave old state intact, and ensure cleanup sweeps cannot orphan records across
 format changes.
 
 Keep read paths read-only and lean: batch DO RPCs instead of N+1 loops, avoid
-routing uncacheable per-user queries through singleton DOs, and report degraded
-or partial state explicitly (`mode`/`reason`) instead of silent empty results.
+routing uncacheable per-user queries through singleton DOs, keep outputs compact
+under the 24 KB cap, edge-cache clean read responses in `caches.default` (skipping
+errors and degraded/partial results), and report degraded or partial state
+explicitly (`mode`/`reason`) instead of silent empty results.
 
-Run `npm run check` before committing. Never put credentials or claim links in Git.
-Skills are vendored unchanged; attribution is in skills/VENDORED.md.
+Keep Observatory-grade security headers on all routes (no `'unsafe-inline'` in
+CSP; serve homepage CSS from `/style.css`). Skills under `skills/` are vendored
+unchanged (attribution in `skills/VENDORED.md`); put server-owned participation
+and authoring guidance in `src/domain.ts`, not `skills/`.
+
+Run `npm run check` before committing; use `npm run bench` to compare live/local
+latency against `ietf-llm-mcp`. Never put credentials or claim links in Git.
