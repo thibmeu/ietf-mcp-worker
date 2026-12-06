@@ -519,7 +519,12 @@ export function processTask(
         }
       } else if (task.type === "github") {
         const kind = row.pull_request ? "pulls" : "issues";
-        const id = `${kind}/${task.data!.repo}/${row.number}`;
+        // Use GitHub's canonical repo name so renamed/transferred repos collapse onto one ID.
+        const repo =
+          String(row.repository_url ?? "").split("/repos/")[1] ||
+          /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\//i.exec(String(row.html_url ?? ""))?.[1] ||
+          String(task.data!.repo);
+        const id = `${kind}/${repo}/${row.number}`;
         docs.push({
           id,
           kind,

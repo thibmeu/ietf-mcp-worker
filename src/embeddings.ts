@@ -220,6 +220,7 @@ export async function indexDocuments(
   env: Env,
   corpus: string,
   docs: IndexableDoc[],
+  onPrepared?: (counts: Map<string, number>) => void,
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on" || !docs.length) return counts;
@@ -236,6 +237,8 @@ export async function indexDocuments(
     for (let i = 0; i < chunks.length; i++)
       entries.push({ doc, chunk: chunks[i], index: i, numDate });
   }
+  // Persist intended chunk counts BEFORE the first Vectorize upsert so a mid-batch failure can still be swept.
+  onPrepared?.(counts);
   for (let start = 0; start < entries.length; start += 32) {
     const batch = entries.slice(start, start + 32);
     const values = await embed(

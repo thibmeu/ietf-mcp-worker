@@ -356,3 +356,40 @@ it("uses cache branch for transcripts and enqueues ietfminutes.org auto-minutes 
     }),
   );
 });
+it("canonicalizes transferred GitHub repos using repository_url so redirects never duplicate issues", async () => {
+  const res = await Effect.runPromise(
+    processTask({
+      type: "github",
+      url: "https://api.github.com/repos/thibmeu/http-message-signatures-directory/issues?state=all&per_page=100&page=1",
+      data: { repo: "thibmeu/http-message-signatures-directory" },
+    }).pipe(
+      Effect.provideService(Upstream, {
+        get: () =>
+          Effect.succeed({
+            body: JSON.stringify([
+              {
+                number: 161,
+                title: "ML-DSA support",
+                body: "Body",
+                repository_url:
+                  "https://api.github.com/repos/webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+                html_url:
+                  "https://github.com/webbotauth/draft-ietf-webbotauth-httpsig-protocol/issues/161",
+                comments: 2,
+                comments_url:
+                  "https://api.github.com/repos/webbotauth/draft-ietf-webbotauth-httpsig-protocol/issues/161/comments",
+                user: { login: "alice" },
+              },
+            ]),
+            type: "application/json",
+            status: 200,
+            fetchedAt: 0,
+          }),
+      }),
+    ),
+  );
+  expect(res.docs[0].id).toBe("issues/webbotauth/draft-ietf-webbotauth-httpsig-protocol/161");
+  expect(res.tasks[0].data?.parent).toBe(
+    "issues/webbotauth/draft-ietf-webbotauth-httpsig-protocol/161",
+  );
+});

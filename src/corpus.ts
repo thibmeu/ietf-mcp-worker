@@ -177,11 +177,21 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS quota (day TEXT PRIMARY KEY, used INTEGER)");
     ctx.storage.sql.exec("DROP TABLE IF EXISTS indexed");
     ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS vectors (id TEXT, hash TEXT, chunks INTEGER, corpus TEXT, PRIMARY KEY(id,hash))",
+      "CREATE TABLE IF NOT EXISTS vectors (id TEXT, hash TEXT, chunks INTEGER, corpus TEXT, complete INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(id,hash))",
     );
+    try {
+      ctx.storage.sql.exec("ALTER TABLE vectors ADD COLUMN complete INTEGER NOT NULL DEFAULT 1");
+    } catch {
+      // Column already exists on newer snapshots.
+    }
     ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS summaries (key TEXT PRIMARY KEY, summary TEXT, model TEXT, created TEXT)",
+      "CREATE TABLE IF NOT EXISTS summaries (key TEXT PRIMARY KEY, summary TEXT, model TEXT, created TEXT, partial INTEGER NOT NULL DEFAULT 0)",
     );
+    try {
+      ctx.storage.sql.exec("ALTER TABLE summaries ADD COLUMN partial INTEGER NOT NULL DEFAULT 0");
+    } catch {
+      // Column already exists on newer snapshots.
+    }
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS unit_vectors (job TEXT, unit TEXT, title TEXT, date TEXT, vector BLOB, PRIMARY KEY(job,unit))",
     );
@@ -217,23 +227,24 @@ export class Corpus extends DurableObject<Env> {
       .map((r) => ({ kind: r.day.slice(0, -11), used: r.used }));
   }
   summary(key: string) {
-    return (
-      this.ctx.storage.sql
-        .exec<{
-          summary: string;
-          model: string;
-          created: string;
-        }>("SELECT summary,model,created FROM summaries WHERE key=?", key)
-        .toArray()[0] ?? null
-    );
+    const row = this.ctx.storage.sql
+      .exec<{
+        summary: string;
+        model: string;
+        created: string;
+        partial: number;
+      }>("SELECT summary,model,created,partial FROM summaries WHERE key=?", key)
+      .toArray()[0];
+    return row ? { ...row, partial: Boolean(row.partial) } : null;
   }
-  saveSummary(key: string, model: string, summary: string) {
+  saveSummary(key: string, model: string, summary: string, partial = false) {
     this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO summaries VALUES (?,?,?,?)",
+      "INSERT OR REPLACE INTO summaries (key,summary,model,created,partial) VALUES (?,?,?,?,?)",
       key,
       summary,
       model,
       new Date().toISOString(),
+      partial ? 1 : 0,
     );
   }
   private active() {
@@ -812,10 +823,12 @@ export class Corpus extends DurableObject<Env> {
       JSON.stringify(task),
     );
   }
+  /** Read-only status snapshot: never mutates staging or job state while an alarm may be executing. */
   async status() {
     this.ensurePublication();
+    const job = await this.ctx.storage.get<Job>("job");
     return {
-      job: await this.reconcileDeadJob(),
+      job,
       publication: this.ctx.storage.sql.exec("SELECT * FROM publication").toArray(),
       pending: this.ctx.storage.sql
         .exec<{ n: number }>("SELECT count(*) n FROM tasks WHERE done=0")
@@ -936,7 +949,7 @@ export class Corpus extends DurableObject<Env> {
              AND d.kind NOT IN (${SKIP_KINDS_SQL})
              ${cursor ? "AND (d.date, d.id) < (?, ?)" : ""}
              AND NOT EXISTS (
-               SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash
+               SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash AND v.complete = 1
              )
            ORDER BY d.date DESC, d.id DESC
            LIMIT 32`,
@@ -969,11 +982,23 @@ export class Corpus extends DurableObject<Env> {
           this.active() !== version
         )
           return;
-        const counts = await indexDocuments(this.env, corpusName, group);
-        // Record immediately after upsert so a concurrent publish still sweeps these IDs.
+        const counts = await indexDocuments(this.env, corpusName, group, (prepared) => {
+          // Record pending chunk counts BEFORE the first Vectorize upsert so mid-batch failures still sweep cleanly.
+          for (const doc of group) {
+            this.ctx.storage.sql.exec(
+              "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
+              doc.id,
+              doc.hash,
+              prepared.get(doc.id) ?? 0,
+              corpusName,
+            );
+          }
+          this.cachedIndexing = undefined;
+        });
+        // Mark complete only after every chunk batch has been upserted to Vectorize.
         for (const doc of group) {
           this.ctx.storage.sql.exec(
-            "INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)",
+            "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
             doc.id,
             doc.hash,
             counts.get(doc.id) ?? 0,
@@ -1397,9 +1422,10 @@ export class Corpus extends DurableObject<Env> {
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(100_000, filters.offset ?? 0));
     const needle = pattern.toLowerCase();
-    // Pre-filter ASCII literals with SQLite LIKE (case-insensitive) to avoid lowercasing non-matching blobs.
+    // Pre-filter short ASCII literals with SQLite LIKE (capped <=48 bytes to stay under DO SQLite's 50-byte LIKE limit).
     const ascii = needle.length > 0 && [...needle].every((ch) => ch.charCodeAt(0) < 128);
-    const likeExpr = ascii ? `%${needle.replace(/[\\%_]/g, "\\$&")}%` : undefined;
+    const rawLike = ascii ? `%${needle.replace(/[\\%_]/g, "\\$&")}%` : undefined;
+    const likeExpr = rawLike && rawLike.length <= 48 ? rawLike : undefined;
     const preSql = likeExpr ? " AND text LIKE ? ESCAPE '\\'" : "";
     const preBind = likeExpr ? [likeExpr] : [];
     const rows = this.ctx.storage.sql
@@ -1691,11 +1717,12 @@ export class Corpus extends DurableObject<Env> {
     const BODY_CAP = 4000;
     const raw = messageId.trim();
 
-    // Resolve anchor by exact id, trailing Message-ID, metadata.messageId, or thread key.
+    // Resolve anchor by exact id, suffix '/<raw>' (avoids SQLite's 50-byte LIKE cap), metadata.messageId, or thread key.
     let anchor = this.ctx.storage.sql
       .exec<Stored>(
-        `SELECT * FROM documents WHERE version=? AND (id=? OR (kind='threads' AND (id LIKE '%/' || ? OR json_extract(metadata,'$.messageId')=?))) LIMIT 1`,
+        `SELECT * FROM documents WHERE version=? AND (id=? OR (kind='threads' AND (substr(id, -length(?) - 1) = '/' || ? OR json_extract(metadata,'$.messageId')=?))) LIMIT 1`,
         version,
+        raw,
         raw,
         raw,
         raw,
@@ -1740,6 +1767,8 @@ export class Corpus extends DurableObject<Env> {
     const idForKey = new Map<string, string>();
     for (const d of unpacked) {
       idForKey.set(d.id, d.id);
+      const slash = d.id.lastIndexOf("/");
+      if (slash > 0) idForKey.set(d.id.slice(slash + 1), d.id);
       const mid = typeof d.metadata.messageId === "string" ? d.metadata.messageId : "";
       if (mid) idForKey.set(mid, d.id);
     }
@@ -1948,7 +1977,9 @@ export class Corpus extends DurableObject<Env> {
     const docs = this.ctx.storage.sql
       .exec<{ n: number }>("SELECT count(*) n FROM documents WHERE version=?", version)
       .one().n;
-    const vecs = this.ctx.storage.sql.exec<{ n: number }>("SELECT count(*) n FROM vectors").one().n;
+    const vecs = this.ctx.storage.sql
+      .exec<{ n: number }>("SELECT count(*) n FROM vectors WHERE complete=1")
+      .one().n;
     if (
       this.cachedIndexing &&
       this.cachedIndexing.version === version &&
@@ -1962,7 +1993,7 @@ export class Corpus extends DurableObject<Env> {
     const row = this.ctx.storage.sql
       .exec<{ eligible: number; done: number }>(
         `SELECT count(*) eligible,
-                coalesce(sum(EXISTS (SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash)), 0) done
+                coalesce(sum(EXISTS (SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash AND v.complete=1)), 0) done
          FROM documents d
          WHERE d.version=? AND d.kind NOT IN (${SKIP_KINDS_SQL})`,
         version,
@@ -2086,7 +2117,7 @@ export class Corpus extends DurableObject<Env> {
           .one().n
       : 0;
     const indexing = this.indexingStats(version);
-    const job = await this.reconcileDeadJob();
+    const job = await this.ctx.storage.get<Job>("job");
     return {
       version: version ?? null,
       published: pub?.published ?? null,

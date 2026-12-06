@@ -717,10 +717,19 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
               const doc = await c.get(matches.items[0].id);
               if (doc) return renderDocument(doc, a);
             }
-            if (matches.items.length > 1)
+            if (matches.items.length > 1) {
+              const ownPrefixes = [`${kind}/${a.corpus}/`, `${kind}/ietf-wg-${a.corpus}/`];
+              const own = matches.items.filter((x) =>
+                ownPrefixes.some((p) => x.id.toLowerCase().startsWith(p)),
+              );
+              if (own.length === 1) {
+                const doc = await c.get(own[0].id);
+                if (doc) return renderDocument(doc, a);
+              }
               throw new UserError(
                 `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")}`,
               );
+            }
           }
         }
         throw new UserError("Document not in the published snapshot");
@@ -1731,9 +1740,11 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         (x, y) =>
           ("topScore" in y ? (y.topScore ?? 0) : -1) - ("topScore" in x ? (x.topScore ?? 0) : -1),
       );
+      const failed = results.filter((r) => "error" in r).length;
       return {
         results,
         omitted: Math.max(0, all.length - 20),
+        ...(failed ? { partial: true, failed } : {}),
       };
     },
   };
@@ -1793,20 +1804,76 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       const c = stub(a.corpus);
       const root = await c.get(a.id);
       const thread = root?.thread || a.id;
-      const page = await c.query({ thread, limit: 200 });
-      const records = [...(root ? [root] : []), ...page.items]
-        .filter((d, i, all) => all.findIndex((x) => x.id === d.id) === i)
-        .sort((x, y) => x.date.localeCompare(y.date));
+      const RECORD_CAP = 3000;
+      const BUDGET = 60000;
+      const PAGE_SIZE = 25;
+      const seen = new Set<string>();
+      const collected: {
+        id: string;
+        date: string;
+        author: string;
+        title: string;
+        text: string;
+        url: string;
+        partial: boolean;
+      }[] = [];
+      if (root) {
+        seen.add(root.id);
+        collected.push({
+          id: root.id,
+          date: root.date,
+          author: root.author,
+          title: root.title,
+          text: root.text.slice(0, RECORD_CAP),
+          url: root.url,
+          partial: root.text.length > RECORD_CAP,
+        });
+      }
+      let offset = 0;
+      let morePages = false;
+      let budgetChars = collected.reduce(
+        (n, d) => n + d.date.length + d.author.length + d.title.length + d.text.length + 12,
+        0,
+      );
+      while (true) {
+        const page = await c.query({ thread, limit: PAGE_SIZE, offset }, RECORD_CAP);
+        for (const d of page.items) {
+          if (seen.has(d.id)) continue;
+          seen.add(d.id);
+          const item = {
+            id: d.id,
+            date: d.date,
+            author: d.author,
+            title: d.title,
+            text: d.text,
+            url: d.url,
+            partial: Boolean((d as { partial?: boolean }).partial),
+          };
+          collected.push(item);
+          budgetChars +=
+            item.date.length + item.author.length + item.title.length + item.text.length + 12;
+        }
+        if (page.nextOffset === null) break;
+        if (budgetChars >= BUDGET) {
+          morePages = true;
+          break;
+        }
+        offset = page.nextOffset;
+      }
+      const records = collected.sort((x, y) => x.date.localeCompare(y.date));
       if (!records.length) throw new UserError("Record not found");
       let transcript = "";
+      let recordTruncated = false;
       const sources = [];
       for (const [i, d] of records.entries()) {
-        const part = `[${i + 1}] ${d.date} ${d.author}\n${d.title}\n${d.text.slice(0, 3000)}\n\n`;
-        if (transcript.length + part.length > 60000) break;
+        const part = `[${i + 1}] ${d.date} ${d.author}\n${d.title}\n${d.text}\n\n`;
+        if (transcript.length + part.length > BUDGET) break;
         transcript += part;
+        if (d.partial) recordTruncated = true;
         sources.push({ n: i + 1, id: d.id, url: d.url, date: d.date });
       }
-      const key = await hash(`${SUMMARY_MODEL}\n${transcript}`);
+      const partial = morePages || recordTruncated || sources.length < records.length;
+      const key = await hash(`${SUMMARY_MODEL}\n${partial ? 1 : 0}\n${transcript}`);
       const cached = await c.summary(key);
       const caution =
         "Generated text; verify each claim against the cited records before relying on it.";
@@ -1817,7 +1884,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
           cached: true,
           sources,
           caution,
-          partial: sources.length < records.length,
+          partial: Boolean(cached.partial || partial),
         };
       const daily = Number(env.DAILY_SUMMARIES ?? "200");
       if (
@@ -1841,14 +1908,14 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       };
       const summary = (output.response ?? output.choices?.[0]?.message?.content ?? "").trim();
       if (!summary) throw new UserError("Model returned no summary");
-      await c.saveSummary(key, SUMMARY_MODEL, summary);
+      await c.saveSummary(key, SUMMARY_MODEL, summary, partial);
       return {
         summary,
         model: SUMMARY_MODEL,
         cached: false,
         sources,
         caution,
-        partial: sources.length < records.length,
+        partial,
       };
     },
   };
@@ -1934,9 +2001,11 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   }
   for (const def of Object.values(defs))
     if (def.schema instanceof z.ZodObject) def.schema = def.schema.strict();
+  Object.defineProperty(defs, OPERATOR_SCOPE, { value: operator });
   return defs;
 }
 
+const OPERATOR_SCOPE = Symbol("operator");
 const TOOL_CACHE_TTL = 300;
 const EDGE_CACHE_TOOLS = new Set([
   "overview",
@@ -1984,13 +2053,20 @@ function isCacheableResult(value: unknown): boolean {
   if (!value || typeof value !== "object") return true;
   if (Array.isArray(value)) return value.every(isCacheableResult);
   const v = value as Record<string, unknown>;
-  return !("error" in v) && !("reason" in v) && !(Array.isArray(v.coverage) && !v.version);
+  if ("error" in v || "reason" in v) return false;
+  if (Array.isArray(v.coverage) && !v.version) return false;
+  if (v.partial === true && ("results" in v || "failed" in v)) return false;
+  for (const field of Object.values(v)) {
+    if (Array.isArray(field) && field.some((item) => !isCacheableResult(item))) return false;
+  }
+  return true;
 }
 
 export async function invoke(defs: Record<string, Definition>, method: string, args: unknown) {
   const definition = Object.hasOwn(defs, method) ? defs[method] : undefined;
   if (!definition) throw new Error("Unknown or unauthorized operation");
   const parsed = definition.schema.parse(args);
+  const scope = (defs as Record<symbol, unknown>)[OPERATOR_SCOPE] ? "op" : "pub";
   const edge =
     EDGE_CACHE_TOOLS.has(method) && typeof caches !== "undefined"
       ? (caches as unknown as { default?: Cache }).default
@@ -1998,7 +2074,7 @@ export async function invoke(defs: Record<string, Definition>, method: string, a
   let cacheReq: Request | undefined;
   if (edge) {
     try {
-      const digest = await hash(`${method}:${stableJson(parsed)}`);
+      const digest = await hash(`${scope}:${method}:${stableJson(parsed)}`);
       cacheReq = new Request(`https://edge-cache.ietf-mcp.internal/tool/v1/${digest}`, {
         method: "GET",
       });

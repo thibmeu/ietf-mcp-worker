@@ -1378,7 +1378,7 @@ describe("semantic search", () => {
     const rfcHash = await sha256(new TextEncoder().encode(rfcBody));
     await runInDurableObject(rfcStub, async (_i, s) => {
       s.storage.sql.exec(
-        "INSERT INTO vectors VALUES (?,?,?,?)",
+        "INSERT INTO vectors (id, hash, chunks, corpus) VALUES (?,?,?,?)",
         "rfcs/rfc9111",
         rfcHash,
         2,
@@ -2462,7 +2462,7 @@ describe("audit hardening", () => {
     const h1 = await sha256(new TextEncoder().encode("Cache policy new rev"));
     await runInDurableObject(wgStub, async (_i, s) => {
       s.storage.sql.exec(
-        "INSERT INTO vectors VALUES ('drafts/draft-wg-foo-00',?,1,'fix-wg'),('drafts/draft-wg-foo-01',?,1,'fix-wg')",
+        "INSERT INTO vectors (id, hash, chunks, corpus) VALUES ('drafts/draft-wg-foo-00',?,1,'fix-wg'),('drafts/draft-wg-foo-01',?,1,'fix-wg')",
         h0,
         h1,
       );
@@ -3329,5 +3329,227 @@ describe("audit hardening", () => {
     })) as any;
     expect(tally.chairStatements).toHaveLength(1);
     expect(tally.chairStatements[0].id).toBe("threads/list/<m3>");
+  });
+
+  it("handles 70-char messageIds without SQLite LIKE limit, prefers WG repo in get_issue, keeps gather_status read-only, sweeps partial Vectorize batches, isolates which_corpus cache, and propagates summarize partial", async () => {
+    // 1. Long >50-byte messageId with '_' works in find_replies and grep_corpus without SQLite LIKE error.
+    const longId = "<CADNypP_iOUp6K90V4a=WcDOhqpG5yUv+VXh_jOwtLhEJf7s4jA@mail.gmail.com>";
+    const childId = "<CHILD_99999999999999999999999999999999999999999999@mail.gmail.com>";
+    const hardStub = env.CORPUS.get(env.CORPUS.idFromName("hard-wg"));
+    await runInDurableObject(hardStub, async (_i, s) => {
+      await seedPublished(s, "hard-wg", "v1", [
+        {
+          id: `threads/hard-wg/${longId}`,
+          kind: "threads",
+          text: `Root mentioning ${longId}`,
+          date: "2026-01-01T10:00:00Z",
+        },
+        {
+          id: `threads/hard-wg/${childId}`,
+          kind: "threads",
+          text: "Reply to 70-char Gmail ID",
+          date: "2026-01-01T11:00:00Z",
+        },
+        {
+          id: "issues/hard-wg/spec/163",
+          kind: "issues",
+          text: "Primary WG issue 163",
+          date: "2026-01-02",
+        },
+        {
+          id: "issues/other-org/spec/163",
+          kind: "issues",
+          text: "Other repo issue 163",
+          date: "2026-01-02",
+        },
+      ]);
+      s.storage.sql.exec("UPDATE documents SET thread=? WHERE id LIKE 'threads/hard-wg/%'", longId);
+      s.storage.sql.exec(
+        "UPDATE documents SET replyTo=? WHERE id=?",
+        longId,
+        `threads/hard-wg/${childId}`,
+      );
+    });
+    const defs = definitions(env);
+    const longReplies = (await invoke(defs, "find_replies", {
+      corpus: "hard-wg",
+      messageId: longId,
+    })) as any;
+    expect(longReplies.mode).toBe("reply_tree");
+    expect(longReplies.items.map((x: any) => x.id)).toEqual([`threads/hard-wg/${childId}`]);
+
+    const longGrep = (await invoke(defs, "grep_corpus", {
+      corpus: "hard-wg",
+      pattern: longId,
+    })) as any;
+    expect(longGrep.matches).toBe(1);
+
+    // 2. get_issue with bare #163 prefers the WG's own repo when unique.
+    const issue163 = (await invoke(defs, "get_issue", { corpus: "hard-wg", id: "163" })) as any;
+    expect(issue163.id).toBe("issues/hard-wg/spec/163");
+
+    // 3. gather_status is strictly read-only even when updated > 60s ago and getAlarm() === null.
+    await runInDurableObject(hardStub, async (_i, s) => {
+      await s.storage.put("job", {
+        id: "in-flight-job",
+        state: "running",
+        started: "2026-01-01T00:00:00.000Z",
+        updated: "2026-01-01T00:00:00.000Z",
+        completed: 5,
+        config: { name: "hard-wg", group: "hard-wg" },
+      });
+      s.storage.sql.exec(
+        'INSERT OR REPLACE INTO tasks (job,task,done) VALUES (\'in-flight-job\',\'{"type":"group","url":"https://datatracker.ietf.org"}\',0)',
+      );
+    });
+    const st = (await invoke(defs, "gather_status", { corpus: "hard-wg" })) as any;
+    expect(st.job.state).toBe("running");
+    expect(st.pending).toBe(1);
+
+    // 4. Mid-batch Vectorize failure still leaves a pending vectors row so cleanup sweeps batch 1 cleanly.
+    const vecStub = env.CORPUS.get(env.CORPUS.idFromName("partial-vec-wg"));
+    const hugeBody = Array.from(
+      { length: 40 },
+      (_, i) => `${i + 1}. Heading ${i}\n${"word ".repeat(300)}`,
+    ).join("\n");
+    await runInDurableObject(vecStub, async (_i, s) => {
+      await seedPublished(s, "partial-vec-wg", "v-big", [
+        { id: "drafts/draft-big-00", kind: "drafts", text: hugeBody, date: "2026-01-01" },
+      ]);
+      await s.storage.put("job", {
+        id: "v-big",
+        state: "done",
+        started: "2026-01-01T00:00:00.000Z",
+        finished: "2026-01-01T00:01:00.000Z",
+        completed: 1,
+        config: { name: "partial-vec-wg", group: "partial-vec-wg" },
+      });
+    });
+    let upsertCalls = 0;
+    const upsertedIds: string[] = [];
+    const deletedIds: string[] = [];
+    const flakyVectors = {
+      upsert: async (rows: { id: string }[]) => {
+        upsertCalls++;
+        if (upsertCalls === 2) throw new Error("Simulated batch 2 failure");
+        upsertedIds.push(...rows.map((r) => r.id));
+        return { count: rows.length };
+      },
+      deleteByIds: async (ids: string[]) => {
+        deletedIds.push(...ids);
+        return { count: ids.length };
+      },
+    } as unknown as VectorizeIndex;
+    const vecAi = {
+      run: async (_m: string, a: { text: string[] }) => ({ data: a.text.map(fakeVec) }),
+    } as unknown as Ai;
+    const vecUpstream = {
+      idFromName: (n: string) => env.UPSTREAM.idFromName(n),
+      get: () => ({ embeddings: async (texts: string[]) => texts.map(fakeVec) }),
+    } as unknown as DurableObjectNamespace;
+    await runInDurableObject(vecStub, async (_inst, s) => {
+      const c = new Corpus(s, {
+        ...env,
+        AI: vecAi,
+        UPSTREAM: vecUpstream,
+        VECTORS: flakyVectors,
+        EMBEDDINGS: "on",
+      });
+      await expect(c.alarm()).rejects.toThrow("Simulated batch 2 failure");
+      // Pending row must exist with complete=0 so indexingStats reports 0 indexed yet cleanup knows every chunk ID.
+      const row = s.storage.sql
+        .exec<{ chunks: number; complete: number }>("SELECT chunks, complete FROM vectors")
+        .toArray()[0];
+      expect(row.complete).toBe(0);
+      expect(row.chunks).toBeGreaterThan(32);
+      expect(c.overview().indexing.indexed).toBe(0);
+      // Replace published version; cleanup sweep must delete ALL upserted batch-1 IDs (zero orphans).
+      await seedPublished(s, "partial-vec-wg", "v-new", [
+        { id: "drafts/draft-small-00", kind: "drafts", text: "Small", date: "2026-01-02" },
+      ]);
+      const c2 = new Corpus(s, {
+        ...env,
+        AI: vecAi,
+        VECTORS: flakyVectors,
+        EMBEDDINGS: "off",
+      });
+      await c2.alarm();
+      expect(upsertedIds.every((id) => deletedIds.includes(id))).toBe(true);
+      expect(s.storage.sql.exec("SELECT * FROM vectors").toArray()).toHaveLength(0);
+    });
+
+    // 5. which_corpus marks partial on per-corpus errors, skips caching, and never leaks operator diagnostics to public callers.
+    const reg = corpusClient(env, "_registry");
+    await reg.register({ name: "hard-wg", group: "hard-wg" });
+    await reg.register({ name: "err-diag-wg", group: "err-diag-wg" });
+    const diagEnv: Env = {
+      ...env,
+      CORPUS: {
+        idFromName: (n: string) => env.CORPUS.idFromName(n),
+        get: (id: DurableObjectId) => {
+          const real = env.CORPUS.get(id);
+          if (id.toString() === env.CORPUS.idFromName("err-diag-wg").toString()) {
+            return {
+              search: async () => {
+                throw new Error("SQLITE_BUSY: internal lock detail");
+              },
+            } as unknown as DurableObjectStub;
+          }
+          return real;
+        },
+      } as unknown as DurableObjectNamespace,
+    };
+    const opRes = (await invoke(definitions(diagEnv, true), "which_corpus", {
+      query: "Reply",
+    })) as any;
+    expect(opRes.partial).toBe(true);
+    expect(opRes.failed).toBeGreaterThanOrEqual(1);
+    expect(opRes.results.find((r: any) => r.corpus === "err-diag-wg")?.error).toContain(
+      "SQLITE_BUSY",
+    );
+    const pubRes = (await invoke(definitions(diagEnv, false), "which_corpus", {
+      query: "Reply",
+    })) as any;
+    expect(pubRes.partial).toBe(true);
+    expect(pubRes.failed).toBeGreaterThanOrEqual(1);
+    expect(pubRes.results.find((r: any) => r.corpus === "err-diag-wg")?.error).toBe(
+      "Operation failed",
+    );
+
+    // 6. summarize uses paged SQL projection and propagates per-record truncation into partial on fresh & cached runs.
+    const sumStub = env.CORPUS.get(env.CORPUS.idFromName("sum-partial-wg"));
+    await runInDurableObject(sumStub, async (_i, s) => {
+      await seedPublished(s, "sum-partial-wg", "v1", [
+        {
+          id: "threads/sum/1",
+          kind: "threads",
+          text: "A".repeat(4500),
+          date: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: "threads/sum/2",
+          kind: "threads",
+          text: "Short reply",
+          date: "2026-01-01T01:00:00Z",
+        },
+      ]);
+      s.storage.sql.exec("UPDATE documents SET thread='t-sum' WHERE kind='threads'");
+    });
+    const sumAi = {
+      run: async () => ({ response: "Concise summary [1] [2]" }),
+    } as unknown as Ai;
+    const sumDefs = definitions({ ...env, AI: sumAi });
+    const fresh = (await invoke(sumDefs, "summarize", {
+      corpus: "sum-partial-wg",
+      id: "threads/sum/1",
+    })) as any;
+    expect(fresh.cached).toBe(false);
+    expect(fresh.partial).toBe(true);
+    const cached = (await invoke(sumDefs, "summarize", {
+      corpus: "sum-partial-wg",
+      id: "threads/sum/1",
+    })) as any;
+    expect(cached.cached).toBe(true);
+    expect(cached.partial).toBe(true);
   });
 });
