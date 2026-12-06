@@ -2055,6 +2055,7 @@ describe("audit hardening", () => {
     expect(landing.headers.get("content-type")).toBe(
       "text/html; charset=utf-8",
     );
+    expect(landing.headers.get("vary")).toBe("Accept");
     expect(landing.headers.get("cache-control")).toContain("public");
     expect(landing.headers.get("cdn-cache-control")).toContain("max-age=3600");
     expect(landing.headers.get("x-content-type-options")).toBe("nosniff");
@@ -2073,6 +2074,36 @@ describe("audit hardening", () => {
     expect(landingBody).toContain('name="description"');
     expect(landingBody).toContain("https://github.com/thibmeu/ietf-mcp-worker");
     expect(landingBody).toContain("https://ietf-mcp.thibmeu.com/mcp");
+
+    // Accept: text/markdown serves concise agent-ready Markdown with distinct ETag and Vary: Accept.
+    const mdLanding = await worker.fetch(
+      new Request("https://test/", {
+        headers: { accept: "text/markdown, text/html;q=0.9" },
+      }),
+      env,
+    );
+    expect(mdLanding.status).toBe(200);
+    expect(mdLanding.headers.get("content-type")).toBe(
+      "text/markdown; charset=utf-8",
+    );
+    expect(mdLanding.headers.get("vary")).toBe("Accept");
+    expect(mdLanding.headers.get("etag")).not.toBe(etag);
+    expect(mdLanding.headers.get("content-security-policy")).toBe(
+      "default-src 'none'; frame-ancestors 'none'",
+    );
+    const mdBody = await mdLanding.text();
+    expect(mdBody).toContain("# IETF MCP");
+    expect(mdBody).toContain("https://ietf-mcp.thibmeu.com/mcp");
+    // Respects q=0 exclusion on text/markdown.
+    const mdExcluded = await worker.fetch(
+      new Request("https://test/", {
+        headers: { accept: "text/markdown;q=0, text/html" },
+      }),
+      env,
+    );
+    expect(mdExcluded.headers.get("content-type")).toBe(
+      "text/html; charset=utf-8",
+    );
 
     const og = await worker.fetch(new Request("https://test/og.png"), env);
     expect(og.status).toBe(200);

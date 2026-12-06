@@ -5,7 +5,7 @@ import { z } from "zod";
 import { mcpInstructions, publicError, UserError } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { definitions, discover, invoke, type Definition } from "./tools";
-import { LANDING_CSS, LANDING_HTML } from "./landing";
+import { LANDING_CSS, LANDING_HTML, LANDING_MD } from "./landing";
 import { OG_PNG_BASE64 } from "./og";
 import { adminReport, renderAdminHtml } from "./admin";
 import skills from "./skills.json";
@@ -21,6 +21,7 @@ const LAST_MODIFIED =
 const LAST_MODIFIED_MS = Math.floor(Date.parse(LAST_MODIFIED) / 1000) * 1000;
 const NOT_FOUND_BYTES = new TextEncoder().encode("Not found\n");
 const LANDING_BYTES = new TextEncoder().encode(LANDING_HTML);
+const LANDING_MD_BYTES = new TextEncoder().encode(LANDING_MD);
 const STYLE_BYTES = new TextEncoder().encode(LANDING_CSS);
 const OG_BYTES = Uint8Array.from(atob(OG_PNG_BASE64), (c) => c.charCodeAt(0));
 function fnvEtag(bytes: Uint8Array): string {
@@ -29,10 +30,23 @@ function fnvEtag(bytes: Uint8Array): string {
   return `"${(h >>> 0).toString(16).padStart(8, "0")}-${bytes.byteLength}"`;
 }
 const LANDING_ETAG = fnvEtag(LANDING_BYTES);
+const LANDING_MD_ETAG = fnvEtag(LANDING_MD_BYTES);
 const STYLE_ETAG = fnvEtag(STYLE_BYTES);
 const OG_ETAG = fnvEtag(OG_BYTES);
 const HTML_CSP =
   "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'";
+
+function acceptsMarkdown(request: Request): boolean {
+  const accept = request.headers.get("accept") ?? "";
+  return accept.split(",").some((part) => {
+    const [media, ...params] = part.trim().toLowerCase().split(";");
+    if (media.trim() !== "text/markdown") return false;
+    const q = params
+      .map((p) => /^q\s*=\s*([\d.]+)$/.exec(p.trim())?.[1])
+      .find(Boolean);
+    return q === undefined || Number(q) > 0;
+  });
+}
 const HEALTH_BYTES = new TextEncoder().encode(
   JSON.stringify({ status: "ok", service: "ietf-mcp-worker" }),
 );
@@ -559,20 +573,31 @@ export default {
             : undefined;
     const isAdmin = adminOp !== undefined || isAdminDashboard;
     if (!isMcp && !isAdmin) {
+      const md = url.pathname === "/" && acceptsMarkdown(request);
       const staticAsset =
         url.pathname === "/"
-          ? {
-              bytes: LANDING_BYTES,
-              etag: LANDING_ETAG,
-              type: "text/html; charset=utf-8",
-              csp: HTML_CSP,
-            }
+          ? md
+            ? {
+                bytes: LANDING_MD_BYTES,
+                etag: LANDING_MD_ETAG,
+                type: "text/markdown; charset=utf-8",
+                csp: undefined,
+                vary: "Accept",
+              }
+            : {
+                bytes: LANDING_BYTES,
+                etag: LANDING_ETAG,
+                type: "text/html; charset=utf-8",
+                csp: HTML_CSP,
+                vary: "Accept",
+              }
           : url.pathname === "/style.css"
             ? {
                 bytes: STYLE_BYTES,
                 etag: STYLE_ETAG,
                 type: "text/css; charset=utf-8",
                 csp: undefined,
+                vary: undefined,
               }
             : url.pathname === "/og.png"
               ? {
@@ -580,6 +605,7 @@ export default {
                   etag: OG_ETAG,
                   type: "image/png",
                   csp: undefined,
+                  vary: undefined,
                 }
               : undefined;
       if (!staticAsset)
@@ -594,9 +620,10 @@ export default {
         });
       const cache = "public, max-age=300, stale-while-revalidate=86400";
       const cdnCache = "public, max-age=3600, stale-while-revalidate=86400";
-      const validators = {
+      const validators: Record<string, string> = {
         ETag: staticAsset.etag,
         "Last-Modified": LAST_MODIFIED,
+        ...(staticAsset.vary ? { Vary: staticAsset.vary } : {}),
       };
       if (isNotModified(request, staticAsset.etag, LAST_MODIFIED_MS))
         return finalize(

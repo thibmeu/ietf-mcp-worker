@@ -225,3 +225,22 @@ export const LANDING_HTML = `<!DOCTYPE html>
 </body>
 </html>
 `;
+
+export const LANDING_MD = `# IETF MCP
+
+A fast and minimal MCP server for IETF content.
+Access all IETF public data (mailing lists, Internet-Drafts, RFCs, GitHub, meetings).
+
+- Endpoint: https://ietf-mcp.thibmeu.com/mcp (Streamable HTTP, public read, no auth)
+- Classic (all direct tools): https://ietf-mcp.thibmeu.com/mcp/classic
+- Source: https://github.com/thibmeu/ietf-mcp-worker (v0.1.0, MIT)
+
+## Configure
+
+- Claude Code: \`claude mcp add --transport http ietf https://ietf-mcp.thibmeu.com/mcp\`
+- Codex: \`codex mcp add ietf --url https://ietf-mcp.thibmeu.com/mcp\`
+- OpenCode: \`opencode mcp add ietf --global --url https://ietf-mcp.thibmeu.com/mcp\`
+- Pi: \`pi mcp add ietf --url https://ietf-mcp.thibmeu.com/mcp\`
+- Antigravity: \`agy mcp add ietf https://ietf-mcp.thibmeu.com/mcp\`
+- Claude / ChatGPT: add \`https://ietf-mcp.thibmeu.com/mcp\` as a custom remote MCP connector.
+`;
