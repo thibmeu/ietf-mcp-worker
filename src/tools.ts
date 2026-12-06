@@ -13,7 +13,13 @@ import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
 import { api, DT, parsePage } from "./sources";
 import skillFiles from "./skills.json";
-import { embed } from "./embeddings";
+import {
+  buildVectorFilter,
+  embedPassageQuery,
+  embedQuery,
+  MAX_TOPK,
+} from "./embeddings";
+import type { ChunkHit } from "./corpus";
 
 export const SUMMARY_MODEL = "@cf/zai-org/glm-4.7-flash";
 const SUMMARY_PROMPT = `You summarise a record from an IETF working group for a researcher.
@@ -49,6 +55,127 @@ function buildRfcGraph(refs: Refs): RfcGraph {
   for (const list of citedNormative.values()) list.sort((a, b) => a - b);
   for (const list of citedInformative.values()) list.sort((a, b) => a - b);
   return { at: Date.now(), refs, citedNormative, citedInformative };
+}
+
+const RFC_QUEUE_URL = "https://queue.rfc-editor.org/api/v1/queue/index.json";
+type RawQueueItem = {
+  name?: string;
+  rev?: string;
+  rfcNumber?: number | null;
+  title?: string;
+  stream?: string;
+  group?: string;
+  groupName?: string;
+  stdLevel?: string;
+  disposition?: string;
+  clusters?: number[];
+  pages?: number;
+  enqueuedAtIso?: string;
+  finalReviewStartedAtIso?: string | null;
+  finalApprovalCounts?: { approved?: number; total?: number };
+  assignmentsByRoles?: {
+    role?: string;
+    roleName?: string;
+    blockingReasons?: { reason?: { name?: string } }[];
+  }[];
+  pendingActivities?: { slug?: string; name?: string }[];
+  references?: {
+    relationship?: string;
+    targetDraftName?: string;
+    targetRfcNumber?: number | null;
+    targetDisposition?: string;
+    targetIsReceived?: boolean;
+    targetIsBlocked?: boolean;
+  }[];
+};
+type QueueItem = {
+  name: string;
+  rev: string;
+  rfcNumber: number | null;
+  title: string;
+  stream: string;
+  group: string;
+  stdLevel: string;
+  disposition: string;
+  assignments: string[];
+  blockingReasons: string[];
+  clusters: number[];
+  enqueuedAt: string | null;
+  finalReviewStartedAt: string | null;
+  finalApprovals: { approved: number; total: number } | null;
+  pendingActivities: string[];
+  references: {
+    target: string;
+    rfcNumber: number | null;
+    disposition: string | null;
+    received: boolean;
+    blocked: boolean;
+  }[];
+};
+type RfcQueueCache = {
+  at: number;
+  timestampIso: string | null;
+  items: QueueItem[];
+  byDraft: Map<string, QueueItem>;
+};
+let rfcQueue: RfcQueueCache | undefined;
+function parseRfcQueue(body: string): RfcQueueCache {
+  const data = JSON.parse(body) as {
+    timestampIso?: string;
+    items?: RawQueueItem[];
+  };
+  const items: QueueItem[] = (data.items ?? [])
+    .filter((r) => typeof r.name === "string" && r.name)
+    .map((r) => ({
+      name: r.name!,
+      rev: String(r.rev ?? ""),
+      rfcNumber: r.rfcNumber ?? null,
+      title: String(r.title ?? ""),
+      stream: String(r.stream ?? ""),
+      group: String(r.group ?? ""),
+      stdLevel: String(r.stdLevel ?? ""),
+      disposition: String(r.disposition ?? ""),
+      assignments: (r.assignmentsByRoles ?? [])
+        .map((a) => a.role ?? a.roleName ?? "")
+        .filter(Boolean),
+      blockingReasons: (r.assignmentsByRoles ?? [])
+        .flatMap((a) => a.blockingReasons ?? [])
+        .map((b) => b.reason?.name ?? "")
+        .filter(Boolean),
+      clusters: r.clusters ?? [],
+      enqueuedAt: r.enqueuedAtIso ?? null,
+      finalReviewStartedAt: r.finalReviewStartedAtIso ?? null,
+      finalApprovals:
+        r.finalApprovalCounts && typeof r.finalApprovalCounts.total === "number"
+          ? {
+              approved: r.finalApprovalCounts.approved ?? 0,
+              total: r.finalApprovalCounts.total,
+            }
+          : null,
+      pendingActivities: (r.pendingActivities ?? [])
+        .map((p) => p.slug ?? p.name ?? "")
+        .filter(Boolean),
+      references: (r.references ?? []).map((ref) => ({
+        target: String(ref.targetDraftName ?? ""),
+        rfcNumber: ref.targetRfcNumber ?? null,
+        disposition: ref.targetDisposition ?? null,
+        received: Boolean(ref.targetIsReceived),
+        blocked: Boolean(ref.targetIsBlocked),
+      })),
+    }));
+  return {
+    at: Date.now(),
+    timestampIso: data.timestampIso ?? null,
+    items,
+    byDraft: new Map(items.map((item) => [item.name, item])),
+  };
+}
+async function loadRfcQueue(env: Env): Promise<RfcQueueCache> {
+  if (!rfcQueue || Date.now() - rfcQueue.at > 900_000) {
+    const res = await sharedFetch(env, RFC_QUEUE_URL, "application/json", 900);
+    rfcQueue = parseRfcQueue(res.body);
+  }
+  return rfcQueue;
 }
 
 const filters = z.object({
@@ -222,72 +349,130 @@ export function definitions(
       args,
     );
   }
-  async function semantic(a: z.infer<typeof selection> & { query: string }) {
+  async function lexicalFallback(
+    a: z.infer<typeof selection> & { query: string },
+    reason:
+      "disabled" | "embed_failed" | "vectorize_failed" | "unindexed_corpus",
+    warning: string,
+    extra?: {
+      excludeId?: string;
+      indexing?: { indexed: number; eligible: number };
+    },
+  ) {
+    const lex = await stub(a.corpus).search(a.query, a);
+    const items = extra?.excludeId
+      ? lex.items.filter((x) => x.id !== extra.excludeId)
+      : lex.items;
+    return {
+      ...lex,
+      items,
+      mode: "lexical_fallback" as const,
+      reason,
+      ...(extra?.indexing ? { indexing: extra.indexing } : {}),
+      warning,
+    };
+  }
+  async function semantic(
+    a: z.infer<typeof selection> & { query: string },
+    opts?: {
+      vector?: number[];
+      embedFailed?: boolean;
+      passage?: boolean;
+      excludeId?: string;
+    },
+  ) {
     if (!env.AI || !env.VECTORS || env.EMBEDDINGS !== "on")
-      return {
-        ...(await stub(a.corpus).search(a.query, a)),
-        warning:
-          "Semantic search is disabled; this result uses lexical ranking.",
-      };
-    let personAliases: Set<string> | undefined;
-    if (a.person) {
-      const record = await stub(a.corpus).get(a.person);
-      const aliases = Array.isArray(record?.metadata?.aliases)
-        ? (record.metadata.aliases as string[])
-        : [];
-      personAliases = new Set(aliases);
-      if (!personAliases.size)
-        return {
-          items: [],
-          mode: "semantic",
-          exhaustive: false,
-          warning:
-            "Vector search is eventually consistent and ranks passages; a miss is not evidence of absence.",
-        };
+      return lexicalFallback(
+        a,
+        "disabled",
+        "Semantic search is disabled; this result uses lexical ranking.",
+        { excludeId: opts?.excludeId },
+      );
+    let vector = opts?.vector;
+    if (!vector) {
+      if (opts?.embedFailed)
+        return lexicalFallback(
+          a,
+          "embed_failed",
+          "Query embedding failed; this result uses lexical ranking.",
+          { excludeId: opts?.excludeId },
+        );
+      try {
+        vector = opts?.passage
+          ? await embedPassageQuery(env, a.query)
+          : await embedQuery(env, a.query);
+      } catch {
+        return lexicalFallback(
+          a,
+          "embed_failed",
+          "Query embedding failed; this result uses lexical ranking.",
+          { excludeId: opts?.excludeId },
+        );
+      }
     }
-    const [vector] = await embed(env, [a.query]);
-    const matches = await env.VECTORS.query(vector, {
-      namespace: a.corpus,
-      topK: Math.min(100, a.limit * 3),
-      returnMetadata: "all",
-    });
-    const items = [];
+    const filter = buildVectorFilter(a);
+    const topK = Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+    let matches: VectorizeMatches;
+    try {
+      matches = await env.VECTORS.query(vector, {
+        namespace: a.corpus,
+        topK,
+        returnMetadata: "all",
+        ...(filter ? { filter } : {}),
+      });
+    } catch {
+      return lexicalFallback(
+        a,
+        "vectorize_failed",
+        "Vector search failed; this result uses lexical ranking.",
+        { excludeId: opts?.excludeId },
+      );
+    }
+    const hits: ChunkHit[] = [];
     for (const match of matches.matches) {
       const id = match.metadata?.document;
-      if (typeof id !== "string") continue;
-      const d = await stub(a.corpus).get(id);
-      // Vectorize is eventually consistent. Never return staging or obsolete text.
-      if (!d || d.hash !== match.metadata?.hash) continue;
-      if (
-        (a.kind && d.kind !== a.kind) ||
-        (a.file && d.id !== a.file) ||
-        (a.thread && d.thread !== a.thread) ||
-        (a.replyTo && d.replyTo !== a.replyTo) ||
-        (personAliases && !personAliases.has(d.author)) ||
-        (a.author &&
-          !d.author.toLowerCase().includes(a.author.toLowerCase())) ||
-        (a.since && d.date < a.since) ||
-        (a.until && d.date.slice(0, 10) > a.until) ||
-        (a.state && d.state !== a.state) ||
-        (a.label && !d.labels.includes(a.label)) ||
-        (a.contains && !d.text.toLowerCase().includes(a.contains.toLowerCase()))
-      )
-        continue;
-      const offset = Number(match.metadata?.offset ?? 0);
-      items.push({
-        id: d.id,
-        url: d.url,
-        title: d.title,
-        date: d.date,
+      const docHash = match.metadata?.hash;
+      if (typeof id !== "string" || typeof docHash !== "string") continue;
+      if (opts?.excludeId && id === opts.excludeId) continue;
+      const startLine = Number(match.metadata?.startLine ?? 1);
+      const endLine = Number(match.metadata?.endLine ?? startLine);
+      hits.push({
+        id,
+        hash: docHash,
         score: match.score,
-        offset,
-        text: d.text.slice(offset, offset + 1000),
+        startLine: Number.isFinite(startLine) && startLine >= 1 ? startLine : 1,
+        endLine: Number.isFinite(endLine) && endLine >= 1 ? endLine : 1,
       });
-      if (items.length >= a.limit) break;
     }
+    // Single DO RPC: DO errors propagate instead of silently falling back.
+    const resolved = await stub(a.corpus).resolveChunks(hits, a);
+    const indexing = {
+      indexed: resolved.indexed,
+      eligible: resolved.eligible,
+    };
+    if (resolved.eligible > 0 && resolved.indexed === 0)
+      return lexicalFallback(
+        a,
+        "unindexed_corpus",
+        "Corpus is not yet vector-indexed; this result uses lexical ranking while background indexing runs.",
+        { excludeId: opts?.excludeId, indexing },
+      );
+    if (resolved.indexed < resolved.eligible)
+      return {
+        items: resolved.items,
+        version: resolved.version,
+        mode: "semantic" as const,
+        reason: "partially_indexed" as const,
+        indexing,
+        exhaustive: false,
+        warning:
+          "Vector indexing is still in progress; results cover only the indexed subset and a miss is not evidence of absence.",
+      };
     return {
-      items,
-      mode: "semantic",
+      items: resolved.items,
+      version: resolved.version,
+      mode: "semantic" as const,
+      indexing,
       exhaustive: false,
       warning:
         "Vector search is eventually consistent and ranks passages; a miss is not evidence of absence.",
@@ -471,11 +656,109 @@ export function definitions(
     },
     draft_status: {
       description:
-        "Current Datatracker document metadata, revision and state URIs; shared for five minutes. Trailing -NN revision suffix is stripped automatically.",
+        "Current Datatracker document metadata, revision, state URIs, and RFC Editor publication queue status (if enqueued). Trailing -NN revision suffix is stripped automatically.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
       openWorld: true,
-      run: async (a) =>
-        live(api("doc/document", { name: stripDraftRev(a.name) })),
+      run: async (a) => {
+        const draft = stripDraftRev(a.name);
+        const [dt, queue] = await Promise.all([
+          live(api("doc/document", { name: draft })),
+          loadRfcQueue(env).catch((err) => ({ error: String(err) })),
+        ]);
+        if ("error" in queue)
+          return { ...dt, rfcEditorQueueError: queue.error };
+        return {
+          ...dt,
+          rfcEditorQueue: queue.byDraft.get(draft) ?? null,
+          rfcEditorQueueTimestamp: queue.timestampIso,
+        };
+      },
+    },
+    rfc_editor_queue: {
+      description:
+        "Live RFC Editor publication queue from queue.rfc-editor.org/api/v1/queue/index.json (cached 15 min), filterable by draft, group, stream, disposition, or cluster.",
+      schema: z.object({
+        draft: z
+          .string()
+          .regex(/^draft-[a-z0-9-]+$/)
+          .optional(),
+        group: Name.optional(),
+        stream: z.string().max(40).optional(),
+        disposition: z.string().max(40).optional(),
+        cluster: z.number().int().positive().optional(),
+        limit: z.number().int().min(1).max(100).default(50),
+      }),
+      openWorld: true,
+      run: async (a) => {
+        const queue = await loadRfcQueue(env);
+        const draft = a.draft ? stripDraftRev(a.draft) : undefined;
+        const matched = draft
+          ? queue.byDraft.has(draft)
+            ? [queue.byDraft.get(draft)!]
+            : []
+          : queue.items.filter(
+              (item) =>
+                (!a.group || item.group.toLowerCase() === a.group) &&
+                (!a.stream ||
+                  item.stream.toLowerCase() === a.stream.toLowerCase()) &&
+                (!a.disposition ||
+                  item.disposition.toLowerCase() ===
+                    a.disposition.toLowerCase()) &&
+                (!a.cluster || item.clusters.includes(a.cluster)),
+            );
+        return {
+          source: RFC_QUEUE_URL,
+          timestampIso: queue.timestampIso,
+          total: matched.length,
+          truncated: matched.length > a.limit,
+          items: matched.slice(0, a.limit),
+        };
+      },
+    },
+    recent_drafts: {
+      description:
+        "Live recently posted Internet-Draft submissions from Datatracker's submit/submission API (cached 5 min). For full-text/semantic search over recent drafts, query the daily recent-drafts corpus.",
+      schema: z.object({
+        days: z.number().int().min(1).max(90).default(7),
+        since: DateString.optional(),
+        newOnly: z.boolean().default(false),
+        limit: z.number().int().min(1).max(100).default(50),
+      }),
+      openWorld: true,
+      run: async (a) => {
+        const cutoff =
+          a.since ??
+          new Date(Date.now() - a.days * 86400_000).toISOString().slice(0, 10);
+        const page = await live(
+          api("submit/submission", {
+            state: "posted",
+            submission_date__gte: cutoff,
+            order_by: "-id",
+            limit: String(a.limit),
+            ...(a.newOnly ? { rev: "00" } : {}),
+          }),
+        );
+        return {
+          since: cutoff,
+          newOnly: a.newOnly,
+          items: page.items.map((r) => ({
+            name: r.name,
+            rev: r.rev,
+            title: r.title,
+            date: r.submission_date ?? r.document_date,
+            pages: r.pages,
+            abstract:
+              typeof r.abstract === "string"
+                ? r.abstract.slice(0, 500)
+                : undefined,
+            url: `https://www.ietf.org/archive/id/${r.name}-${r.rev}.txt`,
+          })),
+          next: page.next,
+          complete: page.complete,
+          fetchedAt: page.fetchedAt,
+          source: page.source,
+        };
+      },
     },
     draft_authors: {
       description:
@@ -823,8 +1106,11 @@ export function definitions(
     }),
     run: async (a) => {
       const d = await stub(a.corpus).get(a.id);
-      if (!d) throw new Error("Document not found");
-      return semantic({ ...a, query: d.text.slice(0, 1000), offset: 0 });
+      if (!d) throw new UserError("Document not found");
+      return semantic(
+        { ...a, query: d.text.slice(0, 1200), offset: 0 },
+        { passage: true, excludeId: a.id },
+      );
     },
   };
   defs.search_corpora = {
@@ -835,16 +1121,32 @@ export function definitions(
       query: text,
       limit: z.number().int().min(1).max(20).default(5),
     }),
-    run: async (a) =>
-      Promise.all(
+    run: async (a) => {
+      let vector: number[] | undefined;
+      let embedFailed = false;
+      if (env.AI && env.VECTORS && env.EMBEDDINGS === "on") {
+        try {
+          vector = await embedQuery(env, a.query);
+        } catch {
+          embedFailed = true;
+        }
+      }
+      return Promise.all(
         a.corpora.map(async (corpus: string) => {
           try {
-            return { corpus, ...(await semantic({ ...a, corpus, offset: 0 })) };
+            return {
+              corpus,
+              ...(await semantic(
+                { ...a, corpus, offset: 0 },
+                { vector, embedFailed },
+              )),
+            };
           } catch (error) {
             return { corpus, error: String(error) };
           }
         }),
-      ),
+      );
+    },
   };
   defs.read_topic = {
     description:
@@ -1075,6 +1377,27 @@ export function definitions(
       schema: corpus,
       readOnly: false,
       run: async (a) => stub(a.corpus).stop(),
+    };
+    defs.index_corpus = {
+      description:
+        "Kick background vector indexing for one published corpus (or all registered corpora if omitted).",
+      schema: z.object({ corpus: Name.optional() }),
+      readOnly: false,
+      run: async (a) => {
+        if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on")
+          throw new UserError("Vector indexing is not enabled");
+        const targets = a.corpus
+          ? [a.corpus]
+          : (await registry.list()).map((c) => c.name);
+        return {
+          results: await Promise.all(
+            targets.map(async (name) => ({
+              corpus: name,
+              kicked: await stub(name).kickIndex(),
+            })),
+          ),
+        };
+      },
     };
   }
   return defs;

@@ -10,11 +10,13 @@
     "DAILY_EXECUTIONS": "100",
     "DAILY_GATHERS": "20",
     "DAILY_SUMMARIES": "200",
+    "EMBEDDINGS": "on",
     // Protect ietf-mcp.thibmeu.com/admin/* with Cloudflare Access; optionally set
     // CF_ACCESS_AUD or OPERATOR_EMAIL to further restrict which Access identity is accepted.
   },
-  // Topic clustering and summaries use Workers AI; vector search also needs VECTORS and EMBEDDINGS=on.
+  // Topic clustering, summaries and semantic search use Workers AI + Vectorize.
   "ai": { "binding": "AI", "remote": true },
+  "vectorize": [{ "binding": "VECTORS", "index_name": "ietf-mcp-vectors" }],
   "triggers": { "crons": ["17 * * * *"] },
   "durable_objects": {
     "bindings": [

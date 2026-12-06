@@ -10,8 +10,9 @@ import { UserError } from "../src/domain";
 import { corpusClient, type Env } from "../src/env";
 import { sharedFetch } from "../src/fetch";
 import { definitions, invoke } from "../src/tools";
-import type { Corpus } from "../src/corpus";
+import { Corpus } from "../src/corpus";
 import { SharedFetch } from "../src/fetch";
+import { POOLING, QUERY_PREFIX } from "../src/embeddings";
 import { gzip, sha256, tar } from "./tar";
 
 const env = bindings as unknown as Env;
@@ -94,9 +95,14 @@ describe("shared storage and publication", () => {
     const stub = env.UPSTREAM.get(env.UPSTREAM.idFromName("embedding-test"));
     const result = await runInDurableObject(stub, async (_instance, state) => {
       const inputs: string[] = [];
+      const poolings: (string | undefined)[] = [];
       const ai = {
-        run: async (_model: string, args: { text: string[] }) => {
+        run: async (
+          _model: string,
+          args: { text: string[]; pooling?: string },
+        ) => {
           inputs.push(...args.text);
+          poolings.push(args.pooling);
           return { data: args.text.map(() => Array(384).fill(0.1)) };
         },
       } as unknown as Ai;
@@ -106,9 +112,10 @@ describe("shared storage and publication", () => {
         service.embeddings(["beta", "gamma"]),
       ]);
       await service.embeddings(["alpha", "gamma"]);
-      return { inputs, dimensions: results[0][0].length };
+      return { inputs, poolings, dimensions: results[0][0].length };
     });
     expect(result.inputs.sort()).toEqual(["alpha", "beta", "gamma"]);
+    expect(result.poolings.every((p) => p === POOLING)).toBe(true);
     expect(result.dimensions).toBe(384);
   });
   it("coalesces simultaneous cold fetches for different consumers", async () => {
@@ -136,7 +143,7 @@ describe("shared storage and publication", () => {
   });
   it("gathers real writer output and reads it through tools", async () => {
     const c = await gather();
-    expect((await c.status()).job?.state).toBe("done");
+    expect((await c.status()).job).toMatchObject({ state: "done" });
     expect((await c.count()).count).toBe(1);
     expect((await c.search("cache")).items[0].title).toBe("HTTP Caching");
     const read = await invoke(definitions(env), "read_file_section", {
@@ -605,7 +612,7 @@ describe("public gathering and derived records", () => {
     const c = corpusClient(env, "people-test");
     await c.start({ name: "people-test", repos: ["o/r"] });
     for (let i = 0; i < 5; i++) await alarm("people-test");
-    expect((await c.status()).job?.state).toBe("done");
+    expect((await c.status()).job).toMatchObject({ state: "done" });
     const found = (await invoke(definitions(env), "find_person", {
       corpus: "people-test",
       query: "mnot",
@@ -1144,5 +1151,617 @@ describe("meeting_agenda", () => {
           "https://datatracker.ietf.org/meeting/124/materials/agenda-124-ace-00",
       },
     ]);
+  });
+});
+
+function mockVectorize() {
+  const store = new Map<
+    string,
+    {
+      namespace: string;
+      values: number[];
+      metadata: Record<string, string | number | boolean>;
+    }
+  >();
+  const queryCalls: VectorizeQueryOptions[] = [];
+  let failDelete = false;
+  let failQuery = false;
+  const match = (
+    meta: Record<string, string | number | boolean>,
+    filter?: VectorizeVectorMetadataFilter,
+  ) =>
+    !filter ||
+    Object.entries(filter).every(([k, cond]) => {
+      const v = meta[k];
+      const ops = cond as Record<string, unknown>;
+      if (
+        "$eq" in ops &&
+        String(v).slice(0, 64) !== String(ops.$eq).slice(0, 64)
+      )
+        return false;
+      if ("$gte" in ops && !(typeof v === "number" && v >= Number(ops.$gte)))
+        return false;
+      if ("$lte" in ops && !(typeof v === "number" && v <= Number(ops.$lte)))
+        return false;
+      return true;
+    });
+  const index = {
+    upsert: async (vectors: VectorizeVector[]) => {
+      for (const v of vectors) {
+        if (v.id.length > 64) throw new Error("Vector ID exceeds 64 bytes");
+        store.set(v.id, {
+          namespace: v.namespace ?? "",
+          values: Array.from(v.values as number[]),
+          metadata: (v.metadata ?? {}) as Record<
+            string,
+            string | number | boolean
+          >,
+        });
+      }
+      return { count: vectors.length, ids: vectors.map((v) => v.id) };
+    },
+    deleteByIds: async (ids: string[]) => {
+      if (failDelete) throw new Error("deleteByIds failed");
+      for (const id of ids) store.delete(id);
+      return { count: ids.length, ids };
+    },
+    query: async (vector: number[], options?: VectorizeQueryOptions) => {
+      if (failQuery) throw new Error("Vectorize query failed");
+      queryCalls.push(options ?? {});
+      const topK = options?.topK ?? 5;
+      if (options?.returnMetadata && topK > 50)
+        throw new Error(`topK ${topK} exceeds 50`);
+      const matches = [...store.entries()]
+        .filter(
+          ([, e]) =>
+            (!options?.namespace || e.namespace === options.namespace) &&
+            match(e.metadata, options?.filter),
+        )
+        .map(([id, e]) => ({
+          id,
+          score: e.values.reduce((s, x, i) => s + x * (vector[i] ?? 0), 0),
+          metadata: options?.returnMetadata === "all" ? e.metadata : undefined,
+        }))
+        .sort((a, b) => b.score - a.score)
+        .slice(0, topK);
+      return { count: matches.length, matches };
+    },
+  } as unknown as VectorizeIndex;
+  return {
+    index,
+    store,
+    queryCalls,
+    fail: (opts: { delete?: boolean; query?: boolean }) => {
+      if (opts.delete !== undefined) failDelete = opts.delete;
+      if (opts.query !== undefined) failQuery = opts.query;
+    },
+  };
+}
+
+function fakeVec(text: string): number[] {
+  const v = Array(384).fill(0);
+  const t = text.toLowerCase();
+  v[0] = t.includes("cache") ? 0.9 : 0.1;
+  v[1] = t.includes("security") ? 0.9 : 0.1;
+  v[2] = 0.2;
+  const n = Math.hypot(v[0], v[1], v[2]);
+  return v.map((x) => x / n);
+}
+
+async function seedPublished(
+  state: DurableObjectState,
+  corpus: string,
+  version: string,
+  docs: { id: string; kind: string; text: string; date: string }[],
+) {
+  state.storage.sql.exec(
+    "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
+  );
+  state.storage.sql.exec("DELETE FROM publication");
+  state.storage.sql.exec(
+    "INSERT INTO publication VALUES (?,?)",
+    version,
+    new Date().toISOString(),
+  );
+  state.storage.sql.exec("DELETE FROM documents");
+  state.storage.sql.exec("DELETE FROM search");
+  for (const d of docs) {
+    const h = await sha256(new TextEncoder().encode(d.text));
+    state.storage.sql.exec(
+      "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+      version,
+      d.id,
+      d.kind,
+      d.id,
+      d.text,
+      `https://example.org/${d.id}`,
+      d.date,
+      "Alice",
+      "",
+      "",
+      "",
+      "[]",
+      "{}",
+      h,
+    );
+    state.storage.sql.exec(
+      "INSERT INTO search VALUES (?,?,?,?)",
+      version,
+      d.id,
+      d.id,
+      d.text,
+    );
+  }
+  await state.storage.put("job", {
+    id: version,
+    state: "done",
+    started: new Date().toISOString(),
+    finished: new Date().toISOString(),
+    completed: 1,
+    config: { name: corpus },
+  });
+}
+
+describe("semantic search", () => {
+  it("indexes active docs in idle alarm, sweeps old vectors with zero orphans, and retries failed deletes", async () => {
+    const vec = mockVectorize();
+    const ai = {
+      run: async (_m: string, a: { text: string[]; pooling?: string }) => {
+        expect(a.pooling).toBe(POOLING);
+        return { data: a.text.map(fakeVec) };
+      },
+    } as unknown as Ai;
+    const upstream = {
+      idFromName: (n: string) => n,
+      get: () => ({
+        embeddings: async (texts: string[]) =>
+          (
+            (await ai.run("@cf/baai/bge-small-en-v1.5", {
+              text: texts,
+              pooling: POOLING,
+            })) as { data: number[][] }
+          ).data,
+      }),
+    } as unknown as DurableObjectNamespace;
+
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("sem-life"));
+    const out = await runInDurableObject(stub, async (_inst, state) => {
+      const corpus = new Corpus(state, {
+        ...env,
+        AI: ai,
+        VECTORS: vec.index,
+        EMBEDDINGS: "on",
+        UPSTREAM: upstream,
+      });
+      await seedPublished(state, "sem-life", "v1", [
+        {
+          id: "rfcs/rfc9111",
+          kind: "rfcs",
+          text: "\n\n1. Intro\nHTTP cache\n2. Security\nSecrets.",
+          date: "2022-06-01",
+        },
+        { id: "people/1", kind: "people", text: "Alice", date: "" },
+        { id: "pulls/r/1", kind: "pulls", text: "PR", date: "2025-01-01" },
+      ]);
+      const before = corpus.overview().indexing;
+      await corpus.alarm();
+      const after = corpus.overview().indexing;
+      const v1Ids = [...vec.store.keys()];
+
+      await seedPublished(state, "sem-life", "v2", [
+        {
+          id: "rfcs/rfc9111",
+          kind: "rfcs",
+          text: "1. Intro\nUpdated cache rules.",
+          date: "2022-06-01",
+        },
+      ]);
+      vec.fail({ delete: true });
+      await expect(corpus.alarm()).rejects.toThrow("deleteByIds failed");
+      const rowsDuringFail = state.storage.sql
+        .exec<{ n: number }>("SELECT count(*) n FROM vectors")
+        .one().n;
+
+      vec.fail({ delete: false });
+      await corpus.alarm();
+      return {
+        before,
+        after,
+        v1Ids,
+        rowsDuringFail,
+        v2Ids: [...vec.store.keys()],
+        rows: state.storage.sql
+          .exec<{ id: string; chunks: number }>(
+            "SELECT id, chunks FROM vectors",
+          )
+          .toArray(),
+      };
+    });
+
+    expect(out.before).toEqual({ indexed: 0, eligible: 1 });
+    expect(out.after).toEqual({ indexed: 1, eligible: 1 });
+    expect(out.v1Ids).toHaveLength(2);
+    expect(out.rowsDuringFail).toBe(1);
+    for (const id of out.v1Ids) expect(out.v2Ids).not.toContain(id);
+    expect(out.v2Ids).toHaveLength(1);
+    expect(out.rows).toEqual([{ id: "rfcs/rfc9111", chunks: 1 }]);
+  });
+
+  it("pre-filters, caps topK <= 50, uses 1 DO RPC, and handles callers and fallbacks", async () => {
+    const vec = mockVectorize();
+    const aiQueries: { text: string[]; pooling?: string }[] = [];
+    let failAi = false;
+    const ai = {
+      run: async (_m: string, a: { text: string[]; pooling?: string }) => {
+        if (failAi) throw new Error("AI outage");
+        aiQueries.push(a);
+        return { data: a.text.map(fakeVec) };
+      },
+    } as unknown as Ai;
+
+    const rfcBody =
+      "\n\n1. Introduction\nHTTP cache rules apply here.\n2. Security\nDo not cache private secrets.";
+    const rfcStub = env.CORPUS.get(env.CORPUS.idFromName("rfcs"));
+    const wgStub = env.CORPUS.get(env.CORPUS.idFromName("wg-a"));
+    await runInDurableObject(rfcStub, async (_i, s) =>
+      seedPublished(s, "rfcs", "v1", [
+        { id: "rfcs/rfc9111", kind: "rfcs", text: rfcBody, date: "2022-06-01" },
+      ]),
+    );
+    await runInDurableObject(wgStub, async (_i, s) =>
+      seedPublished(s, "wg-a", "v1", [
+        {
+          id: "threads/1",
+          kind: "threads",
+          text: "QUIC cache note",
+          date: "2024-01-01",
+        },
+      ]),
+    );
+
+    const rpcLog: string[] = [];
+    const spiedCorpus = {
+      idFromName: (n: string) => env.CORPUS.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const real = env.CORPUS.get(id) as unknown as Record<
+          string,
+          (...a: unknown[]) => unknown
+        >;
+        return new Proxy(
+          {},
+          {
+            get:
+              (_t, prop) =>
+              (...args: unknown[]) => {
+                rpcLog.push(String(prop));
+                return real[String(prop)](...args);
+              },
+          },
+        );
+      },
+    } as unknown as DurableObjectNamespace;
+    const semEnv: Env = {
+      ...env,
+      AI: ai,
+      VECTORS: vec.index,
+      EMBEDDINGS: "on",
+      CORPUS: spiedCorpus,
+    };
+
+    // Unindexed corpus falls back honestly.
+    const unindexed = (await invoke(definitions(semEnv), "search_corpus", {
+      corpus: "rfcs",
+      query: "cache",
+    })) as any;
+    expect(unindexed).toMatchObject({
+      mode: "lexical_fallback",
+      reason: "unindexed_corpus",
+      indexing: { indexed: 0, eligible: 1 },
+    });
+
+    // Populate Vectorize with 60 higher-scoring other RFCs + 2 chunks of rfc9111.
+    const rfcHash = await sha256(new TextEncoder().encode(rfcBody));
+    await runInDurableObject(rfcStub, async (_i, s) => {
+      s.storage.sql.exec(
+        "INSERT INTO vectors VALUES (?,?,?,?)",
+        "rfcs/rfc9111",
+        rfcHash,
+        2,
+        "rfcs",
+      );
+    });
+    await vec.index.upsert([
+      ...Array.from({ length: 60 }, (_, i) => ({
+        id: `f${i}`.padEnd(64, "0"),
+        namespace: "rfcs",
+        values: fakeVec("cache security"),
+        metadata: {
+          document: `rfcs/rfc${1000 + i}`,
+          hash: "other",
+          kind: "rfcs",
+          date: 20200101,
+          startLine: 1,
+          endLine: 2,
+        },
+      })),
+      {
+        id: "a".repeat(64),
+        namespace: "rfcs",
+        values: fakeVec("cache"),
+        metadata: {
+          document: "rfcs/rfc9111",
+          hash: rfcHash,
+          kind: "rfcs",
+          date: 20220601,
+          startLine: 3,
+          endLine: 4,
+        },
+      },
+      {
+        id: "b".repeat(64),
+        namespace: "rfcs",
+        values: fakeVec("security"),
+        metadata: {
+          document: "rfcs/rfc9111",
+          hash: rfcHash,
+          kind: "rfcs",
+          date: 20220601,
+          startLine: 5,
+          endLine: 6,
+        },
+      },
+    ]);
+
+    // Pre-filtered search_rfc_text(limit=30): caps topK=50, 1 DO RPC, collapses duplicate chunks.
+    rpcLog.length = 0;
+    aiQueries.length = 0;
+    const rfcRes = (await invoke(definitions(semEnv), "search_rfc_text", {
+      query: "cache",
+      rfc: 9111,
+      limit: 30,
+    })) as any;
+    expect(rfcRes.mode).toBe("semantic");
+    expect(rfcRes.items).toHaveLength(1);
+    expect(rfcRes.items[0]).toMatchObject({
+      id: "rfcs/rfc9111",
+      startLine: 3,
+      endLine: 4,
+      text: "1. Introduction\nHTTP cache rules apply here.",
+    });
+    expect(rpcLog).toEqual(["resolveChunks"]);
+    expect(vec.queryCalls.at(-1)?.topK).toBe(50);
+    expect(vec.queryCalls.at(-1)?.filter).toEqual({
+      document: { $eq: "rfcs/rfc9111" },
+    });
+    expect(aiQueries[0].text[0].startsWith(QUERY_PREFIX)).toBe(true);
+
+    // find_related: no query prefix, excludes self.
+    aiQueries.length = 0;
+    const related = (await invoke(definitions(semEnv), "find_related", {
+      corpus: "rfcs",
+      id: "rfcs/rfc9111",
+    })) as any;
+    expect(aiQueries[0].text[0].startsWith(QUERY_PREFIX)).toBe(false);
+    expect(related.items).toEqual([]);
+
+    // search_corpora embeds once across multiple corpora.
+    aiQueries.length = 0;
+    const multi = (await invoke(definitions(semEnv), "search_corpora", {
+      corpora: ["rfcs", "wg-a"],
+      query: "cache",
+    })) as any[];
+    expect(aiQueries).toHaveLength(1);
+    expect(multi.map((m) => [m.corpus, m.mode, m.reason])).toEqual([
+      ["rfcs", "semantic", undefined],
+      ["wg-a", "lexical_fallback", "unindexed_corpus"],
+    ]);
+
+    // read_topic sorts chronologically and surfaces partially_indexed.
+    const h2 = await sha256(new TextEncoder().encode("Earlier cache note"));
+    await runInDurableObject(rfcStub, async (_i, s) => {
+      s.storage.sql.exec(
+        "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "v1",
+        "threads/early",
+        "threads",
+        "Early",
+        "Earlier cache note",
+        "https://example.org/e",
+        "2020-01-01",
+        "Bob",
+        "",
+        "",
+        "",
+        "[]",
+        "{}",
+        h2,
+      );
+    });
+    await vec.index.upsert([
+      {
+        id: "c".repeat(64),
+        namespace: "rfcs",
+        values: fakeVec("cache"),
+        metadata: {
+          document: "threads/early",
+          hash: h2,
+          kind: "threads",
+          date: 20200101,
+          startLine: 1,
+          endLine: 1,
+        },
+      },
+    ]);
+    const topic = (await invoke(definitions(semEnv), "read_topic", {
+      corpus: "rfcs",
+      query: "cache",
+    })) as any;
+    expect(topic).toMatchObject({
+      mode: "semantic",
+      reason: "partially_indexed",
+      indexing: { indexed: 1, eligible: 2 },
+    });
+    expect(topic.items.map((x: any) => x.id)).toEqual([
+      "threads/early",
+      "rfcs/rfc9111",
+    ]);
+
+    // Fallbacks vs DO error propagation.
+    failAi = true;
+    expect(
+      await invoke(definitions(semEnv), "search_corpus", {
+        corpus: "rfcs",
+        query: "cache",
+      }),
+    ).toMatchObject({ mode: "lexical_fallback", reason: "embed_failed" });
+    failAi = false;
+
+    vec.fail({ query: true });
+    expect(
+      await invoke(definitions(semEnv), "search_corpus", {
+        corpus: "rfcs",
+        query: "cache",
+      }),
+    ).toMatchObject({ mode: "lexical_fallback", reason: "vectorize_failed" });
+    vec.fail({ query: false });
+
+    expect(
+      await invoke(
+        definitions({ ...env, EMBEDDINGS: "off" }),
+        "search_corpus",
+        {
+          corpus: "rfcs",
+          query: "cache",
+        },
+      ),
+    ).toMatchObject({ mode: "lexical_fallback", reason: "disabled" });
+
+    await expect(
+      invoke(definitions(semEnv), "search_corpus", {
+        corpus: "never-gathered",
+        query: "cache",
+      }),
+    ).rejects.toThrow(/No published snapshot/);
+  });
+});
+
+describe("RFC Editor queue and recent drafts", () => {
+  it("enriches draft_status with RFC Editor queue data and filters rfc_editor_queue", async () => {
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({
+        path: "/api/v1/doc/document/?limit=100&name=draft-ietf-httpbis-foo",
+      })
+      .reply(
+        200,
+        JSON.stringify({
+          objects: [{ name: "draft-ietf-httpbis-foo", rev: "09" }],
+        }),
+      );
+    fetchMock
+      .get("https://queue.rfc-editor.org")
+      .intercept({ path: "/api/v1/queue/index.json" })
+      .reply(
+        200,
+        JSON.stringify({
+          timestampIso: "2026-12-06T07:00:00Z",
+          items: [
+            {
+              name: "draft-ietf-httpbis-foo",
+              rev: "09",
+              rfcNumber: 10099,
+              title: "Foo Extension",
+              stream: "ietf",
+              group: "httpbis",
+              stdLevel: "ps",
+              disposition: "in_progress",
+              clusters: [405],
+              enqueuedAtIso: "2026-11-01T00:00:00Z",
+              finalApprovalCounts: { approved: 1, total: 2 },
+              assignmentsByRoles: [
+                {
+                  role: "blocked",
+                  blockingReasons: [
+                    { reason: { name: "Waiting for Action Holder" } },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    const defs = definitions(env);
+    const status = (await invoke(defs, "draft_status", {
+      name: "draft-ietf-httpbis-foo-09",
+    })) as any;
+    expect(status.rfcEditorQueue).toMatchObject({
+      name: "draft-ietf-httpbis-foo",
+      rfcNumber: 10099,
+      assignments: ["blocked"],
+      blockingReasons: ["Waiting for Action Holder"],
+      finalApprovals: { approved: 1, total: 2 },
+    });
+    // Second call reuses the cached queue/index.json fetch.
+    const queue = (await invoke(defs, "rfc_editor_queue", {
+      group: "httpbis",
+      cluster: 405,
+    })) as any;
+    expect(queue.total).toBe(1);
+    expect(queue.items[0].rfcNumber).toBe(10099);
+  });
+
+  it("queries live recent_drafts and gathers a recentDays corpus", async () => {
+    const today = new Date().toISOString().slice(0, 10);
+    const cutoff = new Date(Date.now() - 7 * 86400_000)
+      .toISOString()
+      .slice(0, 10);
+    const payload = JSON.stringify({
+      objects: [
+        {
+          name: "draft-test-recent",
+          rev: "00",
+          title: "Recent Test Draft",
+          submission_date: today,
+          pages: 10,
+          abstract: "Testing recent draft indexing.",
+        },
+      ],
+    });
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({
+        path: `/api/v1/submit/submission/?limit=50&order_by=-id&rev=00&state=posted&submission_date__gte=${cutoff}`,
+      })
+      .reply(200, payload);
+    const liveRecent = (await invoke(definitions(env), "recent_drafts", {
+      days: 7,
+      newOnly: true,
+    })) as any;
+    expect(liveRecent.items[0]).toMatchObject({
+      name: "draft-test-recent",
+      rev: "00",
+      title: "Recent Test Draft",
+    });
+
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({
+        path: `/api/v1/submit/submission/?limit=100&order_by=-id&state=posted&submission_date__gte=${cutoff}`,
+      })
+      .reply(200, payload);
+    fetchMock
+      .get("https://www.ietf.org")
+      .intercept({ path: "/archive/id/draft-test-recent-00.txt" })
+      .reply(200, "1. Intro\nFresh recent draft body.", {
+        headers: { "content-type": "text/plain" },
+      });
+    const c = corpusClient(env, "recent-test");
+    await c.start({ name: "recent-test", recentDays: 7, refreshHours: 24 });
+    const stub = env.CORPUS.get(env.CORPUS.idFromName("recent-test"));
+    for (let i = 0; i < 4; i++) await runDurableObjectAlarm(stub);
+    expect((await c.status()).job).toMatchObject({ state: "done" });
+    expect((await c.search("Fresh recent")).items[0].id).toBe(
+      "drafts/draft-test-recent-00",
+    );
   });
 });

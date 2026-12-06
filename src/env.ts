@@ -32,6 +32,8 @@ export type CorpusClient = Client<
   | "count"
   | "get"
   | "search"
+  | "resolveChunks"
+  | "kickIndex"
   | "overview"
   | "reserveExecution"
   | "scan"

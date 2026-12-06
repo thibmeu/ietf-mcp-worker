@@ -2,6 +2,12 @@ import { describe, expect, it } from "vitest";
 import { seedDocuments, seedWanted, tarFiles } from "../src/seed";
 import { consolidate, peopleDocuments } from "../src/people";
 import { kmeans, topicDocuments, topTerms } from "../src/topics";
+import { windowText } from "../src/domain";
+import {
+  buildVectorFilter,
+  chunkDocument,
+  MAX_CHUNK_CHARS,
+} from "../src/embeddings";
 import { gzip, tar } from "./tar";
 
 const thread = `# Next meeting?
@@ -187,5 +193,59 @@ describe("topics", () => {
     );
     expect(docs).toHaveLength(2);
     expect(docs.map((d) => d.metadata!.size)).toEqual([3, 3]);
+  });
+});
+
+describe("semantic chunker and filters", () => {
+  it("chunks by section with exact 1-indexed line ranges matching windowText and skips non-indexable kinds", () => {
+    const rfc = [
+      "",
+      "",
+      "",
+      "Network Working Group",
+      "",
+      "1. Introduction",
+      "HTTP caching saves bandwidth.",
+      "",
+      "2. Security Considerations",
+      ...Array.from(
+        { length: 40 },
+        (_, i) => `Line ${i + 1}: ${"x".repeat(45)}`,
+      ),
+    ].join("\n");
+    const chunks = chunkDocument("rfcs", rfc);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks.map((c) => c.startLine).slice(0, 3)).toEqual([4, 6, 9]);
+    for (const c of chunks) {
+      expect(c.text.length).toBeLessThanOrEqual(MAX_CHUNK_CHARS);
+      expect(
+        windowText(rfc, c.startLine, c.endLine - c.startLine + 1).text,
+      ).toBe(c.text);
+    }
+    expect(chunkDocument("threads", "A".repeat(3000) + "\nnext")).toEqual([
+      { text: "A".repeat(MAX_CHUNK_CHARS), startLine: 1, endLine: 1 },
+      { text: "next", startLine: 2, endLine: 2 },
+    ]);
+    expect(chunkDocument("people", "Alice")).toEqual([]);
+    expect(chunkDocument("pulls", "PR body")).toEqual([]);
+  });
+
+  it("builds Vectorize filters strictly from indexed fields and excludes globs", () => {
+    expect(
+      buildVectorFilter({
+        kind: "rfcs",
+        file: "rfcs/rfc9111",
+        since: "2022-01-01",
+        until: "2026-12-31",
+        author: "Mark",
+        state: "closed",
+        label: "editorial",
+      }),
+    ).toEqual({
+      kind: { $eq: "rfcs" },
+      document: { $eq: "rfcs/rfc9111" },
+      date: { $gte: 20220101, $lte: 20261231 },
+    });
+    expect(buildVectorFilter({ file: "drafts/draft-foo-*" })).toBeUndefined();
   });
 });

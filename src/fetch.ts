@@ -4,7 +4,7 @@ import { Failure } from "./domain";
 import { fetchClient, type Env } from "./env";
 import { readMailbox, type MailResult } from "./mail";
 import { hash } from "./domain";
-import { model } from "./embeddings";
+import { model, POOLING } from "./embeddings";
 import { Buffer } from "node:buffer";
 
 const hosts = new Set([
@@ -12,6 +12,7 @@ const hosts = new Set([
   "www.ietf.org",
   "www.rfc-editor.org",
   "rfc-editor.org",
+  "queue.rfc-editor.org",
   "api.github.com",
   "raw.githubusercontent.com",
   "mailarchive.ietf.org",
@@ -130,7 +131,9 @@ export class SharedFetch extends DurableObject<Env> {
     if (!this.env.AI) throw new Error("Workers AI is not configured");
     if (texts.length > 32 || texts.some((t) => t.length > 2000))
       throw new Error("Embedding batch limit exceeded");
-    const keys = await Promise.all(texts.map((t) => hash(model + ":" + t)));
+    const keys = await Promise.all(
+      texts.map((t) => hash(`${model}:${POOLING}:${t}`)),
+    );
     const promises: Promise<number[]>[] = [];
     const missing: {
       key: string;
@@ -171,6 +174,7 @@ export class SharedFetch extends DurableObject<Env> {
       try {
         const result = await this.env.AI.run(model, {
           text: missing.map((m) => m.text),
+          pooling: POOLING,
         });
         if (
           !("data" in result) ||
@@ -359,13 +363,14 @@ export class SharedFetch extends DurableObject<Env> {
           type: response.headers.get("content-type") ?? "text/plain",
           fetchedAt: Date.now(),
         };
-        this.save(
-          key,
-          result,
-          ttl,
-          response.headers.get("etag") ?? "",
-          response.headers.get("last-modified") ?? "",
-        );
+        if (!binary)
+          this.save(
+            key,
+            result,
+            ttl,
+            response.headers.get("etag") ?? "",
+            response.headers.get("last-modified") ?? "",
+          );
         return result;
       },
       catch: (cause) =>

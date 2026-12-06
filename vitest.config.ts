@@ -4,8 +4,9 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
-      // Workers AI is remote-only; tests inject their own AI stub.
+      // Workers AI & Vectorize are remote-only; tests inject their own stubs.
       remoteBindings: false,
+      miniflare: { bindings: { EMBEDDINGS: "off" } },
     }),
   ],
   test: {

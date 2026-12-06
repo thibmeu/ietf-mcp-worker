@@ -272,15 +272,19 @@ export default {
       (async () => {
         const all = await corpusClient(env, "_registry").list();
         for (const item of all) {
-          const hours = item.config.refreshHours;
-          if (!hours) continue;
           try {
-            const c = corpusClient(env, item.name),
-              status = await c.status();
-            if (status.job?.state === "running") continue;
-            const last = status.job?.finished ?? status.job?.started;
-            if (!last || Date.now() - Date.parse(last) > hours * 3600_000)
-              await c.start(item.config);
+            const c = corpusClient(env, item.name);
+            const hours = item.config.refreshHours;
+            if (hours) {
+              const status = await c.status();
+              if (status.job?.state === "running") continue;
+              const last = status.job?.finished ?? status.job?.started;
+              if (!last || Date.now() - Date.parse(last) > hours * 3600_000) {
+                await c.start(item.config);
+                continue;
+              }
+            }
+            if (env.VECTORS && env.EMBEDDINGS === "on") await c.kickIndex();
           } catch (error) {
             console.error(
               JSON.stringify({
@@ -303,8 +307,15 @@ export default {
     if (url.pathname === "/health")
       return Response.json({ status: "ok", service: "ietf-mcp-worker" });
     const isMcp = url.pathname === "/mcp" || url.pathname === "/mcp/classic";
-    const isAdmin =
-      url.pathname === "/admin/gather" || url.pathname === "/admin/stop";
+    const adminOp =
+      url.pathname === "/admin/gather"
+        ? "start_gather"
+        : url.pathname === "/admin/stop"
+          ? "stop_gather"
+          : url.pathname === "/admin/index"
+            ? "index_corpus"
+            : undefined;
+    const isAdmin = adminOp !== undefined;
     if (!isMcp && !isAdmin)
       return new Response(
         "IETF MCP server: connect via Streamable HTTP at /mcp (code mode) or /mcp/classic (direct tools).\n",
@@ -365,17 +376,11 @@ export default {
       request = new Request(request, { body });
     }
     try {
-      if (isAdmin) {
+      if (adminOp) {
         if (request.method !== "POST")
           return new Response("POST required", { status: 405 });
         const defs = definitions(env, true);
-        return Response.json(
-          await invoke(
-            defs,
-            url.pathname.endsWith("/gather") ? "start_gather" : "stop_gather",
-            await request.json(),
-          ),
-        );
+        return Response.json(await invoke(defs, adminOp, await request.json()));
       }
       return withCors(await mcp(request, env, operator));
     } catch (error) {

@@ -4,6 +4,7 @@ import {
   CorpusConfig,
   attempt,
   hash,
+  windowText,
   type Document,
   type Filters,
   type Job,
@@ -14,7 +15,7 @@ import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
 import { initialTasks, processTask, Upstream } from "./sources";
 import { fetchMail } from "./mail";
-import { embed, indexDocument } from "./embeddings";
+import { SKIP_INDEX_KINDS, embed, indexDocument, vectorId } from "./embeddings";
 import { RE2JS } from "re2js";
 import { api } from "./sources";
 import { publicUrl, USER_AGENT } from "./fetch";
@@ -99,6 +100,15 @@ export function where(filters: Filters, prefix = "") {
 const MAX_OFFSET = 100_000;
 const MAX_SEED_BYTES = 256 * 1024 * 1024;
 const SEED_CHUNK = 1_000_000;
+const SKIP_KINDS_SQL = [...SKIP_INDEX_KINDS].map((k) => `'${k}'`).join(",");
+
+export type ChunkHit = {
+  id: string;
+  hash: string;
+  score: number;
+  startLine: number;
+  endLine: number;
+};
 
 function continuation(hasMore: boolean, next: number) {
   if (!hasMore) return { nextOffset: null as number | null };
@@ -150,8 +160,9 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS quota (day TEXT PRIMARY KEY, used INTEGER)",
     );
+    ctx.storage.sql.exec("DROP TABLE IF EXISTS indexed");
     ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS indexed (id TEXT, hash TEXT, size INTEGER, corpus TEXT, PRIMARY KEY(id,hash))",
+      "CREATE TABLE IF NOT EXISTS vectors (id TEXT, hash TEXT, chunks INTEGER, corpus TEXT, PRIMARY KEY(id,hash))",
     );
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS summaries (key TEXT PRIMARY KEY, summary TEXT, model TEXT, created TEXT)",
@@ -265,6 +276,7 @@ export class Corpus extends DurableObject<Env> {
       !config.repos?.length &&
       !config.drafts?.length &&
       !config.rfcs?.length &&
+      !config.recentDays &&
       !["rfcs", "groups"].includes(config.name)
     )
       config = { ...config, group: config.name };
@@ -296,7 +308,8 @@ export class Corpus extends DurableObject<Env> {
       !config.lists?.length &&
       !config.repos?.length &&
       !config.drafts?.length &&
-      !config.rfcs?.length;
+      !config.rfcs?.length &&
+      !config.recentDays;
     const seedName =
       !this.active() && (bare || config.name === "groups")
         ? config.name === "groups"
@@ -889,33 +902,111 @@ export class Corpus extends DurableObject<Env> {
       this.writer.withPermits(1)(attempt(() => this.tick())),
     );
   }
+  private async indexTick(initial: Job | undefined) {
+    if (!this.env.VECTORS) return;
+    this.ensurePublication();
+    const version = this.active();
+    const startedAt = Date.now();
+    const BUDGET_MS = 5_000;
+
+    // 1. Sweep stale vectors first (preserving rows if deleteByIds throws so we retry).
+    while (Date.now() - startedAt < BUDGET_MS) {
+      if ((await this.ctx.storage.get<Job>("job"))?.state === "running") return;
+      const stale = this.ctx.storage.sql
+        .exec<{ id: string; hash: string; chunks: number; corpus: string }>(
+          `SELECT id, hash, chunks, corpus FROM vectors
+           WHERE NOT EXISTS (
+             SELECT 1 FROM documents d
+             WHERE d.version=? AND d.id=vectors.id AND d.hash=vectors.hash
+           )
+           LIMIT 10`,
+          this.active() ?? "",
+        )
+        .toArray();
+      if (!stale.length) break;
+      for (const row of stale) {
+        const ids = await Promise.all(
+          Array.from({ length: row.chunks }, (_, i) =>
+            vectorId(row.corpus, row.id, row.hash, i),
+          ),
+        );
+        for (let start = 0; start < ids.length; start += 1000)
+          await this.env.VECTORS.deleteByIds(ids.slice(start, start + 1000));
+        this.ctx.storage.sql.exec(
+          "DELETE FROM vectors WHERE id=? AND hash=?",
+          row.id,
+          row.hash,
+        );
+        if (Date.now() - startedAt >= BUDGET_MS) {
+          await this.ctx.storage.setAlarm(Date.now() + 250);
+          return;
+        }
+      }
+    }
+
+    // 2. Index active, eligible documents not yet in Vectorize.
+    const corpusName = initial?.config?.name;
+    if (!version || !corpusName || this.env.EMBEDDINGS !== "on" || !this.env.AI)
+      return;
+
+    while (Date.now() - startedAt < BUDGET_MS) {
+      if (
+        (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+        this.active() !== version
+      )
+        return;
+      const pending = this.ctx.storage.sql
+        .exec<{
+          id: string;
+          kind: string;
+          text: string;
+          date: string;
+          hash: string;
+        }>(
+          `SELECT id, kind, text, date, hash FROM documents d
+           WHERE d.version = ?
+             AND d.kind NOT IN (${SKIP_KINDS_SQL})
+             AND NOT EXISTS (
+               SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash
+             )
+           ORDER BY d.date DESC, d.id
+           LIMIT 20`,
+          version,
+        )
+        .toArray();
+      if (!pending.length) return;
+      for (const doc of pending) {
+        if (
+          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+          this.active() !== version
+        )
+          return;
+        const chunks = await indexDocument(this.env, corpusName, doc);
+        // Record immediately after upsert so a concurrent publish still sweeps these IDs.
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO vectors VALUES (?,?,?,?)",
+          doc.id,
+          doc.hash,
+          chunks,
+          corpusName,
+        );
+        if (
+          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+          this.active() !== version
+        )
+          return;
+        if (Date.now() - startedAt >= BUDGET_MS) {
+          await this.ctx.storage.setAlarm(Date.now() + 250);
+          return;
+        }
+      }
+    }
+    await this.ctx.storage.setAlarm(Date.now() + 250);
+  }
   private async tick() {
     const initial = await this.ctx.storage.get<Job>("job");
     if (!initial || initial.state !== "running") {
-      if (this.env.VECTORS && initial) {
-        this.ensurePublication();
-        const stale = this.ctx.storage.sql
-          .exec<{ id: string; hash: string; size: number; corpus: string }>(
-            "SELECT * FROM indexed WHERE NOT EXISTS (SELECT 1 FROM documents d WHERE d.version=? AND d.id=indexed.id AND d.hash=indexed.hash) LIMIT 1",
-            this.active() ?? "",
-          )
-          .toArray()[0];
-        if (stale) {
-          const ids = [];
-          for (let offset = 0; offset < stale.size; offset += 900)
-            ids.push(
-              await hash(`${stale.corpus}:${stale.id}:${stale.hash}:${offset}`),
-            );
-          for (let start = 0; start < ids.length; start += 1000)
-            await this.env.VECTORS.deleteByIds(ids.slice(start, start + 1000));
-          this.ctx.storage.sql.exec(
-            "DELETE FROM indexed WHERE id=? AND hash=?",
-            stale.id,
-            stale.hash,
-          );
-          await this.ctx.storage.setAlarm(Date.now() + 250);
-        }
-      }
+      await this.indexTick(initial);
       return;
     }
     let job: Job = initial;
@@ -994,30 +1085,6 @@ export class Corpus extends DurableObject<Env> {
             throw new Error(
               `Document ${d.id} exceeds SQLite row limit; narrow the source`,
             );
-          const indexed = this.ctx.storage.sql
-            .exec("SELECT 1 FROM indexed WHERE id=? AND hash=?", d.id, d.hash)
-            .toArray().length;
-          if (
-            !indexed &&
-            this.env.EMBEDDINGS === "on" &&
-            this.env.AI &&
-            this.env.VECTORS
-          ) {
-            await indexDocument(
-              this.env,
-              job.config.name,
-              d.id,
-              d.text,
-              d.hash,
-            );
-            this.ctx.storage.sql.exec(
-              "INSERT OR REPLACE INTO indexed VALUES (?,?,?,?)",
-              d.id,
-              d.hash,
-              d.text.length,
-              job.config.name,
-            );
-          }
         }
         const current = await this.ctx.storage.get<Job>("job");
         if (current?.id !== job.id || current.state !== "running") return;
@@ -1377,6 +1444,88 @@ export class Corpus extends DurableObject<Env> {
       exhaustive: false,
     };
   }
+  private indexingStats(version: string | undefined) {
+    if (!version) return { indexed: 0, eligible: 0 };
+    const eligible = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) n FROM documents WHERE version=? AND kind NOT IN (${SKIP_KINDS_SQL})`,
+        version,
+      )
+      .one().n;
+    const indexed = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        `SELECT count(*) n FROM documents d
+         WHERE d.version=? AND d.kind NOT IN (${SKIP_KINDS_SQL})
+           AND EXISTS (SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash)`,
+        version,
+      )
+      .one().n;
+    return { indexed, eligible };
+  }
+  /**
+   * Single-RPC batch resolution for Vectorize hits: reuses SQL `where(filters)`
+   * to verify snapshot, exact ID (guarding 64-byte metadata truncation), and all
+   * filters in one query, then collapses duplicate chunks per document.
+   */
+  resolveChunks(hits: ChunkHit[], filters: Filters = {}) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
+    const indexing = this.indexingStats(version);
+    const limit = Math.max(1, Math.min(50, filters.limit ?? 20));
+    const capped = hits.slice(0, 50);
+    const uniqueIds = [...new Set(capped.map((h) => h.id))];
+    const byId = new Map<string, Stored>();
+    if (uniqueIds.length) {
+      const clause = where(filters);
+      const placeholders = uniqueIds.map(() => "?").join(",");
+      for (const row of this.ctx.storage.sql
+        .exec<Stored>(
+          `SELECT * FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
+          version,
+          ...uniqueIds,
+          ...clause.bindings,
+        )
+        .toArray()) {
+        byId.set(row.id, row);
+      }
+    }
+    const items = [];
+    const seen = new Set<string>();
+    for (const hit of capped) {
+      const row = byId.get(hit.id);
+      if (!row || row.hash !== hit.hash || seen.has(row.id)) continue;
+      seen.add(row.id);
+      const startLine = Math.max(1, Math.floor(hit.startLine || 1));
+      const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
+      const win = windowText(row.text, startLine, endLine - startLine + 1);
+      items.push({
+        id: row.id,
+        url: row.url,
+        title: row.title,
+        date: row.date,
+        author: row.author,
+        kind: row.kind,
+        score: hit.score,
+        startLine: win.start,
+        endLine: win.end,
+        text: win.text.length > 2000 ? win.text.slice(0, 2000) : win.text,
+      });
+      if (items.length >= limit) break;
+    }
+    return { items, version, ...indexing };
+  }
+  async kickIndex() {
+    if (!this.env.VECTORS) return false;
+    const job = await this.ctx.storage.get<Job>("job");
+    if (job?.state === "running") return false;
+    this.ensurePublication();
+    const { indexed, eligible } = this.indexingStats(this.active());
+    if (indexed >= eligible) return false;
+    await this.ctx.storage.setAlarm(Date.now() + 250);
+    return true;
+  }
   overview() {
     this.ensurePublication();
     const version = this.active();
@@ -1388,6 +1537,7 @@ export class Corpus extends DurableObject<Env> {
           version ?? "",
         )
         .toArray(),
+      indexing: this.indexingStats(version),
       warning:
         "Coverage is gathered material only; missing records are not evidence of no discussion.",
     };

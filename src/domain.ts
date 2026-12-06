@@ -39,6 +39,8 @@ export const CorpusConfig = z.object({
     .optional(),
   since: DateString.optional(),
   rfcs: z.array(z.number().int().positive()).max(1000).optional(),
+  recentDays: z.number().int().min(1).max(90).optional(),
+  newDraftsOnly: z.boolean().optional(),
   refreshHours: z.number().int().min(1).max(8760).optional(),
 });
 export type CorpusConfig = z.infer<typeof CorpusConfig>;

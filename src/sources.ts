@@ -99,6 +99,20 @@ export function initialTasks(config: CorpusConfig): Task[] {
       url: list,
       data: { since: config.since ?? "1990-01-01" },
     });
+  if (config.recentDays) {
+    const cutoff = new Date(Date.now() - config.recentDays * 86400_000)
+      .toISOString()
+      .slice(0, 10);
+    tasks.push({
+      type: "submissions",
+      url: api("submit/submission", {
+        state: "posted",
+        submission_date__gte: cutoff,
+        order_by: "-id",
+        ...(config.newDraftsOnly ? { rev: "00" } : {}),
+      }),
+    });
+  }
   if (config.name === "rfcs")
     tasks.push({ type: "rfc-list", url: api("doc/document", { type: "rfc" }) });
   if (config.name === "groups")
@@ -238,6 +252,32 @@ export function processTask(
             url: new URL(row.person, DT).href,
             metadata: { alias: String(row.value), personId: slug(row.person) },
           });
+      } else if (task.type === "submissions") {
+        if (row.name && row.rev) {
+          const url = `https://www.ietf.org/archive/id/${row.name}-${row.rev}.txt`;
+          tasks.push({
+            type: "text",
+            url,
+            data: {
+              id: `drafts/${row.name}-${row.rev}`,
+              kind: "drafts",
+              title,
+              url,
+              date: row.submission_date ?? row.document_date,
+              state: "posted",
+              metadata: {
+                name: row.name,
+                rev: row.rev,
+                pages: row.pages,
+                words: row.words,
+                abstract: row.abstract,
+                group: row.group,
+                replaces: row.replaces,
+                submission_date: row.submission_date,
+              },
+            },
+          });
+        }
       } else if (task.type === "rfc-list") {
         const rfc = Number(String(row.name).replace(/^rfc/, ""));
         if (rfc)
