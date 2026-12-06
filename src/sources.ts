@@ -53,7 +53,7 @@ export function initialTasks(config: CorpusConfig): Task[] {
       },
       {
         type: "milestones",
-        url: api("group/milestone", { group__acronym: config.group }),
+        url: api("group/groupmilestone", { group__acronym: config.group }),
       },
       {
         type: "history",

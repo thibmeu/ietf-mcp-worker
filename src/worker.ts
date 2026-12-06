@@ -653,9 +653,21 @@ export default {
           Response.json(await invoke(defs, adminOp, await request.json())),
         );
       }
-      return finalize(await mcp(request, env, operator, requestBody), {
-        cors: true,
-      });
+      const started = performance.now();
+      const response = await mcp(request, env, operator, requestBody);
+      const headers = new Headers(response.headers);
+      headers.set(
+        "Server-Timing",
+        `mcp;dur=${(performance.now() - started).toFixed(1)}`,
+      );
+      return finalize(
+        new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        }),
+        { cors: true },
+      );
     } catch (error) {
       console.error(
         JSON.stringify({

@@ -375,6 +375,7 @@ export function definitions(
       | "disabled"
       | "embed_failed"
       | "vectorize_failed"
+      | "vectorize_empty"
       | "unindexed_corpus"
       | "unindexed_kind",
     warning: string,
@@ -486,6 +487,27 @@ export function definitions(
         a,
         "unindexed_corpus",
         "Corpus is not yet vector-indexed; this result uses lexical ranking while background indexing runs.",
+        { excludeId: opts?.excludeId, indexing },
+      );
+    const hasPostFilter = Boolean(
+      a.author ||
+      a.contains ||
+      a.state ||
+      a.label ||
+      a.person ||
+      a.replyTo ||
+      a.thread,
+    );
+    if (
+      resolved.items.length === 0 &&
+      resolved.eligible > 0 &&
+      (matches.matches.length === 0 ||
+        (hits.length > 0 && !hasPostFilter && !opts?.excludeId))
+    )
+      return lexicalFallback(
+        a,
+        "vectorize_empty",
+        "Vector search returned no matches for the current snapshot; this result uses lexical ranking.",
         { excludeId: opts?.excludeId, indexing },
       );
     if (resolved.indexed < resolved.eligible)
@@ -622,18 +644,9 @@ export function definitions(
     },
     list_labels: {
       description:
-        "Labels on a page of issue records; page through to exhaust the catalogue.",
+        "Distinct GitHub issue labels and counts across the corpus, sorted by frequency.",
       schema: selection,
-      run: async (a) => {
-        const page = await stub(a.corpus).query({ ...a, kind: "issues" }, 0);
-        return {
-          labels: [...new Set(page.items.flatMap((d) => d.labels as string[]))],
-          nextOffset: page.nextOffset,
-          ...("truncated" in page && page.truncated
-            ? { truncated: true, reason: page.reason }
-            : {}),
-        };
-      },
+      run: async (a) => stub(a.corpus).labels(a),
     },
     list_drafts: {
       description: "Gathered draft revisions and lifecycle metadata.",
@@ -669,21 +682,80 @@ export function definitions(
       run: readDraft,
     },
     get_issue: {
-      description: "Read a GitHub issue or pull request by gathered record ID.",
+      description:
+        "Read a GitHub issue or pull request by gathered record ID or issue number (e.g. '16' or 'issues/org-repo/16').",
       schema: read,
-      run: readDocument,
+      run: async (a) => {
+        const c = stub(a.corpus);
+        const direct = await c.get(a.id, /^https?:\/\//i.test(a.id));
+        if (direct) return renderDocument(direct, a);
+        const num = /^#?(\d+)$/.exec(a.id.trim())?.[1];
+        if (num) {
+          for (const kind of ["issues", "pulls"] as const) {
+            const matches = await c.query(
+              { kind, file: `${kind}/*/${num}`, limit: 10 },
+              0,
+            );
+            if (matches.items.length === 1) {
+              const doc = await c.get(matches.items[0].id);
+              if (doc) return renderDocument(doc, a);
+            }
+            if (matches.items.length > 1)
+              throw new UserError(
+                `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")}`,
+              );
+          }
+        }
+        throw new UserError("Document not in the published snapshot");
+      },
     },
     list_meetings: {
       description:
-        "Gathered session metadata and associated meeting identifiers.",
+        "Gathered session summaries and associated meeting identifiers.",
       schema: selection,
-      run: async (a) => stub(a.corpus).query({ ...a, kind: "sessions" }),
+      run: async (a) => {
+        const page = await stub(a.corpus).query({ ...a, kind: "sessions" }, 0);
+        return {
+          ...page,
+          items: page.items.map((d) => {
+            const m = d.metadata as Record<string, unknown>;
+            return {
+              id: d.id,
+              meeting: m.meeting ?? null,
+              title: d.title,
+              date: d.date,
+              url: d.url,
+              duration: m.requested_duration ?? null,
+              attendees: m.attendees ?? null,
+            };
+          }),
+        };
+      },
     },
     read_minutes: {
       description:
-        "Read gathered minutes or polls by ID, preserving verbatim evidence.",
+        "Read gathered minutes or polls by ID or meeting code (e.g. '124', 'ietf124', or full record ID), preserving verbatim evidence.",
       schema: read,
-      run: readDocument,
+      run: async (a) => {
+        const c = stub(a.corpus);
+        const direct = await c.get(a.id, /^https?:\/\//i.test(a.id));
+        if (direct) return renderDocument(direct, a);
+        const raw = a.id.trim();
+        const code = /^(?:ietf)?(\d{1,4})$/i.exec(raw)?.[1] ?? raw;
+        const matches = await c.query(
+          { kind: "minutes", file: `*${code}*`, limit: 10 },
+          0,
+        );
+        if (matches.items.length === 1) {
+          const doc = await c.get(matches.items[0].id);
+          if (doc) return renderDocument(doc, a);
+        }
+        if (matches.items.length > 1)
+          throw new UserError(
+            `Multiple minutes match "${raw}": ${matches.items.map((x) => x.id).join(", ")}`,
+          );
+        throw new UserError("Document not in the published snapshot");
+      },
     },
     draft_status: {
       description:
@@ -795,13 +867,24 @@ export function definitions(
     },
     draft_authors: {
       description:
-        "Datatracker authors for a draft, preserving person identifiers.",
+        "Datatracker authors for a draft, preserving person identifiers and email addresses.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
       openWorld: true,
-      run: async (a) =>
-        live(
+      run: async (a) => {
+        const page = await live(
           api("doc/documentauthor", { document__name: stripDraftRev(a.name) }),
-        ),
+        );
+        return {
+          ...page,
+          items: page.items.map((r) => ({
+            order: r.order ?? null,
+            personId: slug(r.person),
+            email: slug(r.email),
+            affiliation: r.affiliation ?? "",
+            country: r.country ?? "",
+          })),
+        };
+      },
     },
     review_record: {
       description:
@@ -916,10 +999,17 @@ export function definitions(
       openWorld: true,
       run: async (a) => {
         const source = `${DT}/meeting/${a.meeting}/agenda.json`;
-        let agendaRes;
-        try {
-          agendaRes = await sharedFetch(env, source, "application/json", 300);
-        } catch (error) {
+        const [agendaOutcome, metaOutcome] = await Promise.allSettled([
+          sharedFetch(env, source, "application/json", 300),
+          sharedFetch(
+            env,
+            api("meeting/meeting", { number: a.meeting }),
+            "application/json",
+            86400,
+          ),
+        ]);
+        if (agendaOutcome.status === "rejected") {
+          const error = agendaOutcome.reason;
           if (/\breturned 404\b/.test(String(error))) {
             const label = /^\d+$/.test(a.meeting)
               ? `IETF ${a.meeting}`
@@ -928,14 +1018,12 @@ export function definitions(
           }
           throw error;
         }
-        const metaRes = await sharedFetch(
-          env,
-          api("meeting/meeting", { number: a.meeting }),
-          "application/json",
-          86400,
-        );
-        const metaObj = parsePage(metaRes.body).rows[0] as
-          { time_zone?: string } | undefined;
+        const agendaRes = agendaOutcome.value;
+        const metaObj =
+          metaOutcome.status === "fulfilled"
+            ? (parsePage(metaOutcome.value.body).rows[0] as
+                { time_zone?: string } | undefined)
+            : undefined;
         const timeZone = metaObj?.time_zone || "UTC";
         type AgendaRow = {
           objtype?: string;
@@ -1025,15 +1113,50 @@ export function definitions(
         "Live group milestones; dates are targets, not completed work.",
       schema: z.object({ group: Name }),
       openWorld: true,
-      run: async (a) =>
-        live(api("group/milestone", { group__acronym: a.group })),
+      run: async (a) => {
+        const page = await live(
+          api("group/groupmilestone", { group__acronym: a.group }),
+        );
+        return {
+          ...page,
+          items: page.items.map((m) => ({
+            id: m.id,
+            desc: m.desc ?? "",
+            due: m.due ?? null,
+            state: slug(m.state),
+            resolved: m.resolved ?? "",
+            docs: Array.isArray(m.docs) ? m.docs.map(slug) : [],
+          })),
+        };
+      },
     },
     group_timeline: {
-      description: "Recorded Datatracker group lifecycle events.",
-      schema: z.object({ group: Name }),
+      description:
+        "Recorded Datatracker group lifecycle events (newest first).",
+      schema: z.object({
+        group: Name,
+        limit: z.number().int().min(1).max(100).default(50),
+      }),
       openWorld: true,
-      run: async (a) =>
-        live(api("group/groupevent", { group__acronym: a.group })),
+      run: async (a) => {
+        const page = await live(
+          api("group/groupevent", {
+            group__acronym: a.group,
+            order_by: "-id",
+            limit: String(a.limit),
+          }),
+        );
+        return {
+          ...page,
+          items: page.items.map((e) => ({
+            id: e.id,
+            time: e.time ?? null,
+            type: e.type ?? null,
+            desc: typeof e.desc === "string" ? e.desc.slice(0, 300) : "",
+            by: slug(e.by),
+          })),
+        };
+      },
     },
     search_groups: {
       description:
@@ -1127,9 +1250,34 @@ export function definitions(
     },
     search_rfc_index: {
       description:
-        "Search the gathered RFC corpus. For document status use get_rfc_info.",
-      schema: z.object({ query: text }),
-      run: async (a) => stub("rfcs").search(a.query),
+        "Search the gathered RFC corpus catalogue without returning full bodies. For full status and reference graph use get_rfc_info.",
+      schema: z.object({
+        query: text,
+        limit: z.number().int().min(1).max(100).default(20),
+      }),
+      run: async (a) => {
+        const res = await stub("rfcs").search(a.query, { limit: a.limit }, 0);
+        return {
+          ...res,
+          items: res.items.map((d) => {
+            const m = d.metadata as Record<string, unknown>;
+            return {
+              id: d.id,
+              rfc: m.doc_id ?? d.id.replace(/^rfcs\//, "").toUpperCase(),
+              title: d.title,
+              url: d.url,
+              status: m.status ?? d.state,
+              pubDate: m.pub_date ?? "",
+              obsoletedBy: Array.isArray(m.obsoleted_by) ? m.obsoleted_by : [],
+              updatedBy: Array.isArray(m.updated_by) ? m.updated_by : [],
+              score: d.score,
+              ...(typeof m.abstract === "string" && m.abstract
+                ? { abstract: m.abstract.slice(0, 280) }
+                : {}),
+            };
+          }),
+        };
+      },
     },
     get_rfc_section: {
       description:
@@ -1300,21 +1448,16 @@ export function definitions(
     description:
       "Read several gathered records in one call with per-record errors.",
     schema: corpus.extend({ ids: z.array(text).min(1).max(20) }),
-    run: async (a) =>
-      Promise.all(
-        a.ids.map(async (id: string) => {
-          try {
-            return await readDocument({
-              corpus: a.corpus,
-              id,
-              start: 1,
-              lines: 100,
-            });
-          } catch (error) {
-            return { id, error: publicError(error, operator) };
-          }
-        }),
-      ),
+    run: async (a) => {
+      const docs = await stub(a.corpus).getBatch(a.ids);
+      const byId = new Map(docs.map((d) => [d.id, d]));
+      return a.ids.map((id: string) => {
+        const d = byId.get(id);
+        return d
+          ? renderDocument(d, { start: 1, lines: 100 })
+          : { id, error: "Document not in the published snapshot" };
+      });
+    },
   };
   defs.find_citations = {
     description:
@@ -1596,6 +1739,56 @@ export function definitions(
   return defs;
 }
 
+const TOOL_CACHE_TTL = 300;
+const EDGE_CACHE_TOOLS = new Set([
+  "overview",
+  "chunks",
+  "count",
+  "list_files",
+  "read_file_section",
+  "get_by_url",
+  "grep_corpus",
+  "read_digest",
+  "list_labels",
+  "list_drafts",
+  "get_issue",
+  "list_meetings",
+  "read_minutes",
+  "search_groups",
+  "find_efforts",
+  "search_rfc_index",
+  "get_rfc_section",
+  "search_corpus",
+  "search_rfc_text",
+  "find_related",
+  "search_corpora",
+  "read_topic",
+  "get_chunks_batch",
+  "find_citations",
+  "find_message_citations",
+  "find_replies",
+  "tally_positions",
+  "which_corpus",
+  "list_topics",
+  "find_person",
+]);
+
+function stableJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
+}
+
+function isCacheableResult(value: unknown): boolean {
+  if (!value || typeof value !== "object") return true;
+  if (Array.isArray(value)) return value.every(isCacheableResult);
+  const v = value as Record<string, unknown>;
+  return !("error" in v) && !("reason" in v);
+}
+
 export async function invoke(
   defs: Record<string, Definition>,
   method: string,
@@ -1603,21 +1796,62 @@ export async function invoke(
 ) {
   const definition = Object.hasOwn(defs, method) ? defs[method] : undefined;
   if (!definition) throw new Error("Unknown or unauthorized operation");
-  return definition.run(definition.schema.parse(args));
+  const parsed = definition.schema.parse(args);
+  const edge =
+    EDGE_CACHE_TOOLS.has(method) && typeof caches !== "undefined"
+      ? (caches as unknown as { default?: Cache }).default
+      : undefined;
+  let cacheReq: Request | undefined;
+  if (edge) {
+    try {
+      const digest = await hash(`${method}:${stableJson(parsed)}`);
+      cacheReq = new Request(
+        `https://edge-cache.ietf-mcp.internal/tool/v1/${digest}`,
+        { method: "GET" },
+      );
+      const hit = await edge.match(cacheReq);
+      if (hit) return await hit.json();
+    } catch {
+      // Edge cache is best-effort; fall through to live execution.
+    }
+  }
+  const out = await definition.run(parsed);
+  if (edge && cacheReq && isCacheableResult(out)) {
+    try {
+      await edge.put(
+        cacheReq,
+        new Response(JSON.stringify(out ?? null), {
+          status: 200,
+          headers: {
+            "Cache-Control": `public, max-age=${TOOL_CACHE_TTL}`,
+            "Content-Type": "application/json",
+          },
+        }),
+      );
+    } catch {
+      // Best-effort edge cache write.
+    }
+  }
+  return out;
 }
 export function discover(defs: Record<string, Definition>, query = "") {
   const tokens = query
     .toLowerCase()
     .split(/[\s_]+/)
     .filter(Boolean);
-  return Object.entries(defs)
-    .filter(([name, d]) => {
-      const hay = `${name.replace(/_/g, " ")} ${d.description}`.toLowerCase();
-      return tokens.every((t) => hay.includes(t));
-    })
-    .map(([name, d]) => ({
-      name,
-      description: d.description,
-      ...(query ? { inputSchema: z.toJSONSchema(d.schema) } : {}),
-    }));
+  const scored = Object.entries(defs).map(([name, d]) => {
+    const hay = `${name.replace(/_/g, " ")} ${d.description}`.toLowerCase();
+    const hits = tokens.filter((t) => hay.includes(t)).length;
+    return { name, d, hits };
+  });
+  const allMatch = scored.filter((x) => x.hits === tokens.length);
+  const matched =
+    allMatch.length || tokens.length <= 1
+      ? allMatch
+      : scored.filter((x) => x.hits > 0).sort((a, b) => b.hits - a.hits);
+  return matched.map(({ name, d }) => ({
+    name,
+    description: d.description,
+    ...(query ? { inputSchema: z.toJSONSchema(d.schema) } : {}),
+  }));
 }

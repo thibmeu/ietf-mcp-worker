@@ -82,6 +82,9 @@ it("includes mail, transcripts, polls, resources and governance in group gathers
       "history",
     ]),
   );
+  expect(tasks.find((t) => t.type === "milestones")?.url).toContain(
+    "/api/v1/group/groupmilestone/",
+  );
 });
 it("discovers GitHub organization repos and captures PR review comments and timestamps", async () => {
   const orgRes = await Effect.runPromise(

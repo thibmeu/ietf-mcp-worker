@@ -12,7 +12,11 @@ import { sharedFetch } from "../src/fetch";
 import { definitions, discover, invoke } from "../src/tools";
 import { Corpus } from "../src/corpus";
 import { SharedFetch } from "../src/fetch";
-import { POOLING, QUERY_PREFIX } from "../src/embeddings";
+import {
+  clearQueryEmbeddingCache,
+  POOLING,
+  QUERY_PREFIX,
+} from "../src/embeddings";
 import { gzip, sha256, tar } from "./tar";
 
 const env = bindings as unknown as Env;
@@ -60,6 +64,7 @@ beforeEach(() => {
 afterEach(async () => {
   const pending = [...responses.values()].reduce((n, r) => n + r.length, 0);
   responses.clear();
+  clearQueryEmbeddingCache();
   vi.restoreAllMocks();
   await reset();
   expect(pending).toBe(0);
@@ -1554,6 +1559,7 @@ describe("semantic search", () => {
     ]);
 
     // Pre-filtered search_rfc_text(limit=30): caps topK=50, 1 DO RPC, collapses duplicate chunks.
+    // Repeat query "cache" reuses the cached query embedding without another AI.run call.
     rpcLog.length = 0;
     aiQueries.length = 0;
     const rfcRes = (await invoke(definitions(semEnv), "search_rfc_text", {
@@ -1574,6 +1580,14 @@ describe("semantic search", () => {
     expect(vec.queryCalls.at(-1)?.filter).toEqual({
       document: { $eq: "rfcs/rfc9111" },
     });
+    expect(aiQueries).toHaveLength(0);
+
+    // Fresh query embeds with QUERY_PREFIX.
+    await invoke(definitions(semEnv), "search_rfc_text", {
+      query: "cache rules",
+      rfc: 9111,
+      limit: 5,
+    });
     expect(aiQueries[0].text[0].startsWith(QUERY_PREFIX)).toBe(true);
 
     // find_related: no query prefix, excludes self.
@@ -1585,11 +1599,11 @@ describe("semantic search", () => {
     expect(aiQueries[0].text[0].startsWith(QUERY_PREFIX)).toBe(false);
     expect(related.items).toEqual([]);
 
-    // search_corpora embeds once across multiple corpora.
+    // search_corpora embeds once across multiple corpora for a fresh query.
     aiQueries.length = 0;
     const multi = (await invoke(definitions(semEnv), "search_corpora", {
       corpora: ["rfcs", "wg-a"],
-      query: "cache",
+      query: "cache freshness",
     })) as any[];
     expect(aiQueries).toHaveLength(1);
     expect(multi.map((m) => [m.corpus, m.mode, m.reason])).toEqual([
@@ -1652,7 +1666,7 @@ describe("semantic search", () => {
     expect(
       await invoke(definitions(semEnv), "search_corpus", {
         corpus: "rfcs",
-        query: "cache",
+        query: "uncached failure query",
       }),
     ).toMatchObject({ mode: "lexical_fallback", reason: "embed_failed" });
     failAi = false;
@@ -2299,5 +2313,380 @@ describe("audit hardening", () => {
       uri: "ietf-skill:///ietf-http/SKILL.md",
       mimeType: "text/markdown",
     });
+  });
+
+  it("fixes milestones, compact projections, label aggregation, flexible IDs, batch RPC, draft collapse, discover OR fallback, vectorize_empty fallback, and grep escaping", async () => {
+    const dt = fetchMock.get("https://datatracker.ietf.org");
+    dt.intercept({
+      path: "/api/v1/group/groupmilestone/?group__acronym=httpbis&limit=100",
+    }).reply(
+      200,
+      JSON.stringify({
+        objects: [
+          {
+            id: 1,
+            desc: "Submit Cache Groups",
+            due: "2026-06-01",
+            state: "/api/v1/name/groupmilestonestatename/active/",
+            resolved: "",
+            docs: ["/api/v1/doc/document/draft-ietf-httpbis-cache-groups/"],
+          },
+        ],
+      }),
+    );
+    dt.intercept({
+      path: "/api/v1/group/groupevent/?group__acronym=httpbis&limit=50&order_by=-id",
+    }).reply(
+      200,
+      JSON.stringify({
+        objects: [
+          {
+            id: 10,
+            time: "2026-06-01T00:00:00Z",
+            type: "changed_milestone",
+            desc: "x".repeat(400),
+            by: "/api/v1/person/person/12345/",
+          },
+        ],
+      }),
+    );
+    dt.intercept({
+      path: "/api/v1/doc/documentauthor/?document__name=draft-ietf-httpbis-cache-groups&limit=100",
+    }).reply(
+      200,
+      JSON.stringify({
+        objects: [
+          {
+            order: 1,
+            person: "/api/v1/person/person/103881/",
+            email: "/api/v1/person/email/mnot@mnot.net/",
+            affiliation: "Cloudflare",
+            country: "AU",
+          },
+        ],
+      }),
+    );
+    const defs = definitions(env);
+    const ms = (await invoke(defs, "list_milestones", {
+      group: "httpbis",
+    })) as any;
+    expect(ms.items).toEqual([
+      {
+        id: 1,
+        desc: "Submit Cache Groups",
+        due: "2026-06-01",
+        state: "active",
+        resolved: "",
+        docs: ["draft-ietf-httpbis-cache-groups"],
+      },
+    ]);
+    const tl = (await invoke(defs, "group_timeline", {
+      group: "httpbis",
+    })) as any;
+    expect(tl.items[0]).toMatchObject({
+      id: 10,
+      type: "changed_milestone",
+      by: "12345",
+    });
+    expect(tl.items[0].desc.length).toBe(300);
+    const authors = (await invoke(defs, "draft_authors", {
+      name: "draft-ietf-httpbis-cache-groups-07",
+    })) as any;
+    expect(authors.items).toEqual([
+      {
+        order: 1,
+        personId: "103881",
+        email: "mnot@mnot.net",
+        affiliation: "Cloudflare",
+        country: "AU",
+      },
+    ]);
+
+    // Multi-concept discover falls back to token-count ranking when no single tool matches every token.
+    const multiDiscover = discover(defs, "topic summary person").map(
+      (d) => d.name,
+    );
+    expect(multiDiscover).toEqual(
+      expect.arrayContaining(["list_topics", "find_person"]),
+    );
+
+    // Seed a corpus with sessions, minutes, issues/labels, drafts, and RFCs.
+    const wgStub = env.CORPUS.get(env.CORPUS.idFromName("fix-wg"));
+    await runInDurableObject(wgStub, async (_i, s) => {
+      await seedPublished(s, "fix-wg", "v1", [
+        {
+          id: "sessions/1",
+          kind: "sessions",
+          text: "huge raw json ".repeat(2000),
+          date: "2025-11-01",
+        },
+        {
+          id: "meetings/124/minutes-124-fix-wg",
+          kind: "minutes",
+          text: "Minutes text for 100%_test\\slash and café",
+          date: "2025-11-01",
+        },
+        {
+          id: "issues/org-repo/16",
+          kind: "issues",
+          text: "Issue body 16",
+          date: "2026-01-01",
+        },
+        {
+          id: "issues/org-repo/17",
+          kind: "issues",
+          text: "Issue body 17",
+          date: "2026-01-02",
+        },
+        {
+          id: "drafts/draft-wg-foo-00",
+          kind: "drafts",
+          text: "Cache policy old rev",
+          date: "2026-01-01",
+        },
+        {
+          id: "drafts/draft-wg-foo-01",
+          kind: "drafts",
+          text: "Cache policy new rev",
+          date: "2026-02-01",
+        },
+      ]);
+      s.storage.sql.exec(
+        "UPDATE documents SET metadata=? WHERE version='v1' AND id='sessions/1'",
+        JSON.stringify({
+          meeting: "124",
+          requested_duration: "2:00:00",
+          attendees: 80,
+        }),
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET labels=? WHERE version='v1' AND id='issues/org-repo/16'",
+        JSON.stringify(["bug", "editorial"]),
+      );
+      s.storage.sql.exec(
+        "UPDATE documents SET labels=? WHERE version='v1' AND id='issues/org-repo/17'",
+        JSON.stringify(["editorial"]),
+      );
+    });
+
+    // list_meetings projects compact metadata without dumping raw text.
+    const meetings = (await invoke(defs, "list_meetings", {
+      corpus: "fix-wg",
+    })) as any;
+    expect(meetings.items).toEqual([
+      {
+        id: "sessions/1",
+        meeting: "124",
+        title: "sessions/1",
+        date: "2025-11-01",
+        url: "https://example.org/sessions/1",
+        duration: "2:00:00",
+        attendees: 80,
+      },
+    ]);
+
+    // list_labels aggregates distinct labels with exact counts sorted by frequency.
+    const labels = (await invoke(defs, "list_labels", {
+      corpus: "fix-wg",
+    })) as any;
+    expect(labels.labels).toEqual([
+      { label: "editorial", count: 2 },
+      { label: "bug", count: 1 },
+    ]);
+
+    // read_minutes resolves meeting code ("124" / "ietf124") and get_issue resolves "#16".
+    expect(
+      await invoke(defs, "read_minutes", { corpus: "fix-wg", id: "ietf124" }),
+    ).toMatchObject({ id: "meetings/124/minutes-124-fix-wg" });
+    expect(
+      await invoke(defs, "get_issue", { corpus: "fix-wg", id: "#16" }),
+    ).toMatchObject({ id: "issues/org-repo/16", text: "Issue body 16" });
+
+    // grep_corpus escapes SQL LIKE metacharacters and handles non-ASCII literals.
+    expect(
+      (
+        (await invoke(defs, "grep_corpus", {
+          corpus: "fix-wg",
+          pattern: "100%_test\\slash",
+        })) as any
+      ).matches,
+    ).toBe(1);
+    expect(
+      (
+        (await invoke(defs, "grep_corpus", {
+          corpus: "fix-wg",
+          pattern: "CAFÉ",
+        })) as any
+      ).matches,
+    ).toBe(1);
+
+    // get_chunks_batch uses a single getBatch DO RPC instead of N+1 get RPCs.
+    const rpcLog: string[] = [];
+    const spiedCorpus = {
+      idFromName: (n: string) => env.CORPUS.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const real = env.CORPUS.get(id) as unknown as Record<
+          string,
+          (...a: unknown[]) => unknown
+        >;
+        return new Proxy(
+          {},
+          {
+            get:
+              (_t, prop) =>
+              (...args: unknown[]) => {
+                rpcLog.push(String(prop));
+                return real[String(prop)](...args);
+              },
+          },
+        );
+      },
+    } as unknown as DurableObjectNamespace;
+    const batch = (await invoke(
+      definitions({ ...env, CORPUS: spiedCorpus }),
+      "get_chunks_batch",
+      {
+        corpus: "fix-wg",
+        ids: ["issues/org-repo/16", "issues/org-repo/17", "missing/id"],
+      },
+    )) as any[];
+    expect(rpcLog).toEqual(["getBatch"]);
+    expect(batch.map((x) => x.id)).toEqual([
+      "issues/org-repo/16",
+      "issues/org-repo/17",
+      "missing/id",
+    ]);
+    expect(batch[2].error).toContain("not in the published snapshot");
+
+    // Repeated read-only tool calls hit the 300s edge cache with 0 DO RPCs.
+    rpcLog.length = 0;
+    const spiedDefs = definitions({ ...env, CORPUS: spiedCorpus });
+    const ov1 = await invoke(spiedDefs, "overview", { corpus: "fix-wg" });
+    const ov2 = await invoke(spiedDefs, "overview", { corpus: "fix-wg" });
+    expect(ov2).toEqual(ov1);
+    expect(rpcLog).toEqual(["overview"]);
+
+    // search_rfc_index returns compact catalogue entries without full bodies.
+    const rfcStub = env.CORPUS.get(env.CORPUS.idFromName("rfcs"));
+    await runInDurableObject(rfcStub, async (_i, s) => {
+      await seedPublished(s, "rfcs", "v1", [
+        {
+          id: "rfcs/rfc9111",
+          kind: "rfcs",
+          text: "HTTP Caching. Full RFC body ".repeat(1000),
+          date: "2022-06-01",
+        },
+      ]);
+      s.storage.sql.exec(
+        "UPDATE documents SET title='HTTP Caching', metadata=? WHERE version='v1' AND id='rfcs/rfc9111'",
+        JSON.stringify({
+          doc_id: "RFC9111",
+          status: "INTERNET STANDARD",
+          pub_date: "June 2022",
+          obsoleted_by: [],
+          updated_by: [],
+          abstract: "Defines HTTP caches.",
+        }),
+      );
+    });
+    const rfcIdx = (await invoke(defs, "search_rfc_index", {
+      query: "HTTP Caching",
+    })) as any;
+    expect(rfcIdx.items[0]).toMatchObject({
+      id: "rfcs/rfc9111",
+      rfc: "RFC9111",
+      title: "HTTP Caching",
+      status: "INTERNET STANDARD",
+      abstract: "Defines HTTP caches.",
+    });
+    expect(rfcIdx.items[0].text).toBeUndefined();
+
+    // Semantic search collapses duplicate draft revisions and falls back on empty Vectorize.
+    const vec = mockVectorize();
+    const ai = {
+      run: async (_m: string, a: { text: string[] }) => ({
+        data: a.text.map(fakeVec),
+      }),
+    } as unknown as Ai;
+    const h0 = await sha256(new TextEncoder().encode("Cache policy old rev"));
+    const h1 = await sha256(new TextEncoder().encode("Cache policy new rev"));
+    await runInDurableObject(wgStub, async (_i, s) => {
+      s.storage.sql.exec(
+        "INSERT INTO vectors VALUES ('drafts/draft-wg-foo-00',?,1,'fix-wg'),('drafts/draft-wg-foo-01',?,1,'fix-wg')",
+        h0,
+        h1,
+      );
+    });
+    const semDefs = definitions({
+      ...env,
+      AI: ai,
+      VECTORS: vec.index,
+      EMBEDDINGS: "on",
+    });
+    // Empty Vectorize namespace falls back to lexical with explicit vectorize_empty reason.
+    const emptyFallback = (await invoke(semDefs, "search_corpus", {
+      corpus: "fix-wg",
+      query: "Cache policy",
+    })) as any;
+    expect(emptyFallback).toMatchObject({
+      mode: "lexical_fallback",
+      reason: "vectorize_empty",
+    });
+    expect(emptyFallback.items.length).toBeGreaterThan(0);
+
+    // Populated Vectorize collapses draft-wg-foo-00 and draft-wg-foo-01 into one result.
+    await vec.index.upsert([
+      {
+        id: "1".repeat(64),
+        namespace: "fix-wg",
+        values: fakeVec("Cache policy"),
+        metadata: {
+          document: "drafts/draft-wg-foo-01",
+          hash: h1,
+          kind: "drafts",
+          date: 20260201,
+          startLine: 1,
+          endLine: 1,
+        },
+      },
+      {
+        id: "2".repeat(64),
+        namespace: "fix-wg",
+        values: fakeVec("Cache policy"),
+        metadata: {
+          document: "drafts/draft-wg-foo-00",
+          hash: h0,
+          kind: "drafts",
+          date: 20260101,
+          startLine: 1,
+          endLine: 1,
+        },
+      },
+    ]);
+    const collapsed = (await invoke(semDefs, "search_corpus", {
+      corpus: "fix-wg",
+      query: "Cache policy",
+    })) as any;
+    expect(collapsed.mode).toBe("semantic");
+    expect(collapsed.items).toHaveLength(1);
+
+    // Server-Timing header is emitted on MCP responses.
+    const timed = await worker.fetch(
+      new Request("https://test/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {},
+        }),
+      }),
+      env,
+    );
+    expect(timed.headers.get("server-timing")).toMatch(/^mcp;dur=\d+\.\d+$/);
   });
 });

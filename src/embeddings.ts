@@ -143,8 +143,60 @@ export async function embed(env: Env, texts: string[]) {
   return fetchClient(env, "embeddings-v1").embeddings(texts);
 }
 
+const QUERY_CACHE_MAX = 256;
+const queryEmbedCache = new Map<string, number[]>();
+
+export function clearQueryEmbeddingCache() {
+  queryEmbedCache.clear();
+}
+
+function lruGet(key: string): number[] | undefined {
+  const hit = queryEmbedCache.get(key);
+  if (!hit) return undefined;
+  queryEmbedCache.delete(key);
+  queryEmbedCache.set(key, hit);
+  return hit;
+}
+
+function lruSet(key: string, vec: number[]) {
+  if (queryEmbedCache.has(key)) queryEmbedCache.delete(key);
+  else if (queryEmbedCache.size >= QUERY_CACHE_MAX) {
+    const oldest = queryEmbedCache.keys().next().value;
+    if (oldest !== undefined) queryEmbedCache.delete(oldest);
+  }
+  queryEmbedCache.set(key, vec);
+}
+
 async function runEmbed(env: Env, text: string): Promise<number[]> {
   if (!env.AI) throw new Error("Workers AI is not configured");
+  const cacheKey = `${model}:${POOLING}:${text}`;
+  const mem = lruGet(cacheKey);
+  if (mem) return mem;
+  const edge =
+    typeof caches !== "undefined"
+      ? (caches as unknown as { default?: Cache }).default
+      : undefined;
+  let edgeReq: Request | undefined;
+  if (edge) {
+    try {
+      const digest = await hash(cacheKey);
+      edgeReq = new Request(
+        `https://edge-cache.ietf-mcp.internal/embed/${digest}`,
+        { method: "GET" },
+      );
+      const hit = await edge.match(edgeReq);
+      if (hit) {
+        const buf = await hit.arrayBuffer();
+        if (buf.byteLength === 384 * 4) {
+          const vec = Array.from(new Float32Array(buf));
+          lruSet(cacheKey, vec);
+          return vec;
+        }
+      }
+    } catch {
+      // Edge cache is best-effort; fall through to Workers AI.
+    }
+  }
   const result = await env.AI.run(model, { text: [text], pooling: POOLING });
   const vector = "data" in result ? result.data?.[0] : undefined;
   if (
@@ -153,6 +205,23 @@ async function runEmbed(env: Env, text: string): Promise<number[]> {
     vector.some((v) => !Number.isFinite(v))
   )
     throw new Error("Invalid embedding vector");
+  lruSet(cacheKey, vector);
+  if (edge && edgeReq) {
+    try {
+      await edge.put(
+        edgeReq,
+        new Response(new Float32Array(vector).buffer, {
+          status: 200,
+          headers: {
+            "Cache-Control": "public, max-age=86400",
+            "Content-Type": "application/octet-stream",
+          },
+        }),
+      );
+    } catch {
+      // Best-effort edge cache write.
+    }
+  }
   return vector;
 }
 

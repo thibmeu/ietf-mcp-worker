@@ -130,6 +130,13 @@ function continuation(hasMore: boolean, next: number) {
 export class Corpus extends DurableObject<Env> {
   private writer = Semaphore.makeUnsafe(1);
   private cancelled = new Set<string>();
+  private cachedIndexing?: {
+    version: string;
+    docs: number;
+    vecs: number;
+    indexed: number;
+    eligible: number;
+  };
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS documents (
@@ -884,6 +891,7 @@ export class Corpus extends DurableObject<Env> {
           : "Gather produced no documents",
       );
     const version = job.id;
+    this.cachedIndexing = undefined;
     this.ctx.storage.transactionSync(() => {
       this.ensurePublication();
       this.ctx.storage.sql.exec("DELETE FROM publication");
@@ -951,6 +959,7 @@ export class Corpus extends DurableObject<Env> {
           row.id,
           row.hash,
         );
+        this.cachedIndexing = undefined;
         if (Date.now() - startedAt >= BUDGET_MS) {
           await this.ctx.storage.setAlarm(Date.now() + 250);
           return;
@@ -1030,6 +1039,7 @@ export class Corpus extends DurableObject<Env> {
             corpusName,
           );
         }
+        this.cachedIndexing = undefined;
         const last = group.at(-1)!;
         cursor = { date: last.date, id: last.id };
         if (
@@ -1283,13 +1293,20 @@ export class Corpus extends DurableObject<Env> {
     const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
     const offset = Math.max(0, Math.min(100_000, filters.offset ?? 0));
     const needle = pattern.toLowerCase();
+    // Pre-filter ASCII literals with SQLite LIKE (case-insensitive) to avoid lowercasing non-matching blobs.
+    const ascii = /^[\x00-\x7f]+$/.test(needle);
+    const likeExpr = ascii
+      ? `%${needle.replace(/[\\%_]/g, "\\$&")}%`
+      : undefined;
+    const preSql = likeExpr ? " AND text LIKE ? ESCAPE '\\'" : "";
+    const preBind = likeExpr ? [likeExpr] : [];
     const rows = this.ctx.storage.sql
       .exec<{ id: string; url: string; excerpt: string; hits: number }>(
         `SELECT id, url, substr(text, max(1, pos - 150), ?) excerpt, count(*) OVER() hits
          FROM (
            SELECT id, url, text, date, instr(lower(text), ?) pos
            FROM documents
-           WHERE version=?${base.sql}
+           WHERE version=?${base.sql}${preSql}
          )
          WHERE pos > 0
          ORDER BY date, id
@@ -1298,6 +1315,7 @@ export class Corpus extends DurableObject<Env> {
         needle,
         version,
         ...base.bindings,
+        ...preBind,
         limit + 1,
         offset,
       )
@@ -1309,9 +1327,10 @@ export class Corpus extends DurableObject<Env> {
           ? 0
           : this.ctx.storage.sql
               .exec<{ n: number }>(
-                `SELECT count(*) n FROM documents WHERE version=?${base.sql} AND instr(lower(text), ?)>0`,
+                `SELECT count(*) n FROM documents WHERE version=?${base.sql}${preSql} AND instr(lower(text), ?)>0`,
                 version,
                 ...base.bindings,
+                ...preBind,
                 needle,
               )
               .one().n;
@@ -1460,6 +1479,51 @@ export class Corpus extends DurableObject<Env> {
       .toArray()[0];
     return row ? { ...unpack(row), version: row.version } : null;
   }
+  getBatch(ids: string[]) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
+    const unique = [...new Set(ids)].slice(0, 20);
+    if (!unique.length) return [];
+    const placeholders = unique.map(() => "?").join(",");
+    return this.ctx.storage.sql
+      .exec<Stored>(
+        `SELECT * FROM documents WHERE version=? AND id IN (${placeholders})`,
+        version,
+        ...unique,
+      )
+      .toArray()
+      .map((row) => ({ ...unpack(row), version: row.version }));
+  }
+  labels(filters: Filters = {}) {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version)
+      throw new Error("No published snapshot; inspect gather_status");
+    const clause = where({ ...filters, kind: "issues" });
+    const limit = Math.max(1, Math.min(200, filters.limit ?? 100));
+    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
+    const rows = this.ctx.storage.sql
+      .exec<{ label: string; count: number }>(
+        `SELECT j.value label, count(*) count
+         FROM documents, json_each(documents.labels) j
+         WHERE documents.version=?${clause.sql}
+         GROUP BY j.value
+         ORDER BY count DESC, label ASC
+         LIMIT ? OFFSET ?`,
+        version,
+        ...clause.bindings,
+        limit + 1,
+        offset,
+      )
+      .toArray();
+    return {
+      labels: rows.slice(0, limit),
+      ...continuation(rows.length > limit, offset + limit),
+      version,
+    };
+  }
   search(query: string, filters: Filters = {}, chars = 1200) {
     this.ensurePublication();
     const version = this.active();
@@ -1514,6 +1578,25 @@ export class Corpus extends DurableObject<Env> {
   }
   private indexingStats(version: string | undefined) {
     if (!version) return { indexed: 0, eligible: 0 };
+    const docs = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        "SELECT count(*) n FROM documents WHERE version=?",
+        version,
+      )
+      .one().n;
+    const vecs = this.ctx.storage.sql
+      .exec<{ n: number }>("SELECT count(*) n FROM vectors")
+      .one().n;
+    if (
+      this.cachedIndexing &&
+      this.cachedIndexing.version === version &&
+      this.cachedIndexing.docs === docs &&
+      this.cachedIndexing.vecs === vecs
+    )
+      return {
+        indexed: this.cachedIndexing.indexed,
+        eligible: this.cachedIndexing.eligible,
+      };
     const row = this.ctx.storage.sql
       .exec<{ eligible: number; done: number }>(
         `SELECT count(*) eligible,
@@ -1523,12 +1606,19 @@ export class Corpus extends DurableObject<Env> {
         version,
       )
       .one();
+    this.cachedIndexing = {
+      version,
+      docs,
+      vecs,
+      indexed: row.done,
+      eligible: row.eligible,
+    };
     return { indexed: row.done, eligible: row.eligible };
   }
   /**
    * Single-RPC batch resolution for Vectorize hits: reuses SQL `where(filters)`
    * to verify snapshot, exact ID (guarding 64-byte metadata truncation), and all
-   * filters in one query, then collapses duplicate chunks per document.
+   * filters in one query, then collapses duplicate chunks and draft revisions.
    */
   resolveChunks(hits: ChunkHit[], filters: Filters = {}) {
     this.ensurePublication();
@@ -1539,13 +1629,17 @@ export class Corpus extends DurableObject<Env> {
     const limit = Math.max(1, Math.min(50, filters.limit ?? 20));
     const capped = hits.slice(0, 50);
     const uniqueIds = [...new Set(capped.map((h) => h.id))];
-    const byId = new Map<string, Stored>();
+    type ChunkRow = Pick<
+      Stored,
+      "id" | "url" | "title" | "date" | "author" | "kind" | "hash" | "text"
+    >;
+    const byId = new Map<string, ChunkRow>();
     if (uniqueIds.length) {
       const clause = where(filters);
       const placeholders = uniqueIds.map(() => "?").join(",");
       for (const row of this.ctx.storage.sql
-        .exec<Stored>(
-          `SELECT * FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
+        .exec<ChunkRow>(
+          `SELECT id,url,title,date,author,kind,hash,text FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
           version,
           ...uniqueIds,
           ...clause.bindings,
@@ -1556,10 +1650,16 @@ export class Corpus extends DurableObject<Env> {
     }
     const items = [];
     const seen = new Set<string>();
+    const collapseDrafts = !filters.file;
     for (const hit of capped) {
       const row = byId.get(hit.id);
-      if (!row || row.hash !== hit.hash || seen.has(row.id)) continue;
-      seen.add(row.id);
+      if (!row || row.hash !== hit.hash) continue;
+      const dedupKey =
+        collapseDrafts && row.kind === "drafts"
+          ? row.id.replace(/-\d{2}$/, "")
+          : row.id;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
       const startLine = Math.max(1, Math.floor(hit.startLine || 1));
       const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
       const win = windowText(row.text, startLine, endLine - startLine + 1);
@@ -1573,7 +1673,7 @@ export class Corpus extends DurableObject<Env> {
         score: hit.score,
         startLine: win.start,
         endLine: win.end,
-        text: win.text.length > 2000 ? win.text.slice(0, 2000) : win.text,
+        text: win.text.length > 1000 ? win.text.slice(0, 1000) : win.text,
       });
       if (items.length >= limit) break;
     }

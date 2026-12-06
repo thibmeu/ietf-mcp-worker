@@ -8,6 +8,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "check": "npm run format:check && npm run typecheck && npm test && npm run build",
+    "bench": "node scripts/bench.ts",
     "deploy": "npm run build && wrangler deploy",
     "deploy:temporary": "wrangler deploy --temporary --config wrangler.preview.jsonc",
     "skills": "node scripts/skills.mjs",
