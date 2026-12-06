@@ -3880,19 +3880,60 @@ describe("audit hardening", () => {
       expect(st.job?.skipped ?? []).toEqual([]);
     });
 
-    // 11. /admin auth relies purely on ctx.access.getIdentity() (rejects raw header without ctx.access).
-    const headerOnly = await worker.fetch(
+    // 11. Dedicated ietf-mcp-admin Worker relies purely on ctx.access.getIdentity() and proxies Corpus DO ops.
+    const adminWorker = (await import("../src/admin-worker")).default;
+    const adminEnv: Env = {
+      ...env,
+      CF_ACCESS_AUD: "aud-tag-123",
+      OPERATOR_EMAIL: "op@example.com",
+    };
+    const noCtx = await adminWorker.fetch(
       new Request("https://test/admin", { headers: { "Cf-Access-Jwt-Assertion": "a.b.c" } }),
-      { ...env, CF_ACCESS_AUD: "aud-tag-123", OPERATOR_EMAIL: "op@example.com" },
+      adminEnv,
     );
-    expect(headerOnly.status).toBe(401);
-    const ctxOk = await worker.fetch(
-      new Request("https://test/admin"),
-      { ...env, CF_ACCESS_AUD: "aud-tag-123", OPERATOR_EMAIL: "op@example.com" },
-      {
-        access: { aud: "aud-tag-123", getIdentity: async () => ({ email: "op@example.com" }) },
-      } as unknown as ExecutionContext,
+    expect(noCtx.status).toBe(401);
+    const badOrigin = await adminWorker.fetch(
+      new Request("https://test/admin/stop", {
+        method: "POST",
+        headers: { origin: "https://evil.example", "content-type": "application/json" },
+        body: JSON.stringify({ corpus: "ux-wg" }),
+      }),
+      adminEnv,
     );
-    expect(ctxOk.status).toBe(200);
+    expect(badOrigin.status).toBe(403);
+    const okCtx = {
+      access: { aud: "aud-tag-123", getIdentity: async () => ({ email: "op@example.com" }) },
+    } as unknown as ExecutionContext;
+    const adminHtml = await adminWorker.fetch(new Request("https://test/admin"), adminEnv, okCtx);
+    expect(adminHtml.status).toBe(200);
+    expect(adminHtml.headers.get("content-type")).toContain("text/html");
+    const adminJson = await adminWorker.fetch(
+      new Request("https://test/admin/analytics"),
+      adminEnv,
+      okCtx,
+    );
+    expect(adminJson.status).toBe(200);
+    expect((await adminJson.json()) as any).toHaveProperty("totals");
+    const stopRes = await adminWorker.fetch(
+      new Request("https://test/admin/stop", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ corpus: "ux-wg" }),
+      }),
+      adminEnv,
+      okCtx,
+    );
+    expect(stopRes.status).toBe(200);
+    const idxRes = await adminWorker.fetch(
+      new Request("https://test/admin/index", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ corpus: "ux-wg" }),
+      }),
+      adminEnv,
+      okCtx,
+    );
+    expect(idxRes.status).toBe(200);
+    expect(await idxRes.json()).toMatchObject({ corpus: "ux-wg" });
   });
 });

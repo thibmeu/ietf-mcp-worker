@@ -28,7 +28,7 @@
     "format:check": "oxfmt --check",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm run build && npm test",
     "bench": "node scripts/bench.ts",
-    "deploy": "npm run build && wrangler deploy -c dist/ietf_mcp_eval/wrangler.json && wrangler deploy",
+    "deploy": "npm run build && wrangler deploy -c dist/ietf_mcp_eval/wrangler.json && wrangler deploy && wrangler deploy -c dist/ietf_mcp_admin/wrangler.json",
     "deploy:temporary": "wrangler deploy --temporary --config wrangler.preview.jsonc",
     "skills": "node scripts/skills.mjs"
   },

@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ietf-mcp-admin",
+  "main": "src/admin-worker.ts",
+  "compatibility_date": "2026-11-14",
+  "workers_dev": false,
+  "routes": [{ "pattern": "ietf-mcp.thibmeu.com/admin*", "zone_name": "thibmeu.com" }],
+  "vars": {
+    "DAILY_EXECUTIONS": "100",
+    "DAILY_GATHERS": "20",
+    "DAILY_SUMMARIES": "200",
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "CORPUS", "class_name": "Corpus", "script_name": "ietf-mcp-worker" }],
+  },
+  "vectorize": [{ "binding": "VECTORS", "index_name": "ietf-mcp-vectors" }],
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+  "limits": { "cpu_ms": 30000 },
+}
