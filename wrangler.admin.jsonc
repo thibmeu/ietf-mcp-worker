@@ -4,7 +4,10 @@
   "main": "src/admin-worker.ts",
   "compatibility_date": "2026-11-14",
   "workers_dev": false,
-  "routes": [{ "pattern": "ietf-mcp.thibmeu.com/admin*", "zone_name": "thibmeu.com" }],
+  "routes": [
+    { "pattern": "ietf-mcp.thibmeu.com/admin*", "zone_name": "thibmeu.com" },
+    { "pattern": "ietf-mcp.thibmeu.com/cdn-cgi/access/*", "zone_name": "thibmeu.com" },
+  ],
   "vars": {
     "DAILY_EXECUTIONS": "100",
     "DAILY_GATHERS": "20",
