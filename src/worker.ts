@@ -9,9 +9,33 @@ import skills from "./skills.json";
 export { Corpus } from "./corpus";
 export { SharedFetch } from "./fetch";
 
+declare const __BUILD_TIME__: string | undefined;
+
+const LAST_MODIFIED =
+  typeof __BUILD_TIME__ === "string"
+    ? __BUILD_TIME__
+    : new Date().toUTCString();
+const LAST_MODIFIED_MS = Math.floor(Date.parse(LAST_MODIFIED) / 1000) * 1000;
+const LANDING = [
+  "IETF Research MCP (by Thibault Meunier)",
+  "Shared IETF/IRTF research MCP server — charters, drafts, RFCs, mailing lists, GitHub issues/PRs, and meeting records.",
+  "Connect via Streamable HTTP at /mcp (hybrid code mode) or /mcp/classic (all direct tools).",
+  "Source & issues: https://github.com/thibmeu/ietf-mcp-worker",
+  "",
+].join("\n");
+const LANDING_BYTES = new TextEncoder().encode(LANDING);
+const LANDING_ETAG = (() => {
+  let h = 0x811c9dc5;
+  for (const b of LANDING_BYTES) h = Math.imul(h ^ b, 0x01000193);
+  return `"${(h >>> 0).toString(16).padStart(8, "0")}-${LANDING_BYTES.byteLength}"`;
+})();
+const HEALTH_BYTES = new TextEncoder().encode(
+  JSON.stringify({ status: "ok", service: "ietf-mcp-worker" }),
+);
+
 const MCP_CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
   "Access-Control-Allow-Headers":
     "Content-Type, Accept, Authorization, Cf-Access-Jwt-Assertion, Mcp-Session-Id, Mcp-Protocol-Version",
   "Access-Control-Expose-Headers": "Mcp-Session-Id, Mcp-Protocol-Version",
@@ -33,13 +57,66 @@ const DIRECT_IN_CODE_MODE = [
   "read_skill",
 ] as const;
 
-function withCors(response: Response): Response {
+function finalize(
+  response: Response,
+  opts: {
+    cors?: boolean;
+    cache?: string;
+    cdnCache?: string;
+    allow?: string;
+  } = {},
+): Response {
   const headers = new Headers(response.headers);
-  for (const [key, value] of Object.entries(MCP_CORS)) headers.set(key, value);
+  headers.set("X-Content-Type-Options", "nosniff");
+  if (!headers.has("Cache-Control"))
+    headers.set("Cache-Control", opts.cache ?? "no-store");
+  if (opts.cdnCache) headers.set("CDN-Cache-Control", opts.cdnCache);
+  if (opts.allow) headers.set("Allow", opts.allow);
+  if (opts.cors)
+    for (const [key, value] of Object.entries(MCP_CORS))
+      headers.set(key, value);
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
+  });
+}
+
+function isNotModified(
+  request: Request,
+  etag: string,
+  lastModifiedMs: number,
+): boolean {
+  const inm = request.headers.get("if-none-match");
+  if (inm !== null) {
+    if (inm.trim() === "*") return true;
+    return inm
+      .split(",")
+      .some((tag) => tag.trim().replace(/^W\//, "") === etag);
+  }
+  const ims = request.headers.get("if-modified-since");
+  if (ims !== null) {
+    const since = Date.parse(ims);
+    if (!Number.isNaN(since) && since >= lastModifiedMs) return true;
+  }
+  return false;
+}
+
+function textResponse(
+  body: string | Uint8Array<ArrayBuffer>,
+  status: number,
+  head = false,
+  extraHeaders?: Record<string, string>,
+): Response {
+  const bytes =
+    typeof body === "string" ? new TextEncoder().encode(body) : body;
+  return new Response(head ? null : bytes, {
+    status,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": String(bytes.byteLength),
+      ...extraHeaders,
+    },
   });
 }
 
@@ -306,8 +383,27 @@ export default {
     ctx?: ExecutionContext,
   ): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/health")
-      return Response.json({ status: "ok", service: "ietf-mcp-worker" });
+    const method = request.method;
+    const isHead = method === "HEAD";
+    if (url.pathname === "/health") {
+      if (method === "OPTIONS")
+        return finalize(new Response(null, { status: 204 }), {
+          allow: "GET, HEAD, OPTIONS",
+        });
+      if (method !== "GET" && !isHead)
+        return finalize(textResponse("Method not allowed", 405), {
+          allow: "GET, HEAD, OPTIONS",
+        });
+      return finalize(
+        new Response(isHead ? null : HEALTH_BYTES, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(HEALTH_BYTES.byteLength),
+          },
+        }),
+      );
+    }
     const isMcp = url.pathname === "/mcp" || url.pathname === "/mcp/classic";
     const adminOp =
       url.pathname === "/admin/gather"
@@ -318,47 +414,102 @@ export default {
             ? "index_corpus"
             : undefined;
     const isAdmin = adminOp !== undefined;
-    if (!isMcp && !isAdmin)
-      return new Response(
-        [
-          "IETF Research MCP (by Thibault Meunier)",
-          "Shared IETF/IRTF research MCP server — charters, drafts, RFCs, mailing lists, GitHub issues/PRs, and meeting records.",
-          "Connect via Streamable HTTP at /mcp (hybrid code mode) or /mcp/classic (all direct tools).",
-          "Source & issues: https://github.com/thibmeu/ietf-mcp-worker",
-          "",
-        ].join("\n"),
-        { status: url.pathname === "/" ? 200 : 404 },
-      );
-    if (isMcp && request.method === "OPTIONS")
-      return new Response(null, { status: 204, headers: MCP_CORS });
+    if (!isMcp && !isAdmin) {
+      if (url.pathname !== "/")
+        return finalize(textResponse(LANDING, 404, isHead));
+      if (method === "OPTIONS")
+        return finalize(new Response(null, { status: 204 }), {
+          allow: "GET, HEAD, OPTIONS",
+        });
+      if (method !== "GET" && !isHead)
+        return finalize(textResponse("Method not allowed", 405), {
+          allow: "GET, HEAD, OPTIONS",
+        });
+      const cache = "public, max-age=300, stale-while-revalidate=86400";
+      const cdnCache = "public, max-age=3600, stale-while-revalidate=86400";
+      const validators = {
+        ETag: LANDING_ETAG,
+        "Last-Modified": LAST_MODIFIED,
+      };
+      if (isNotModified(request, LANDING_ETAG, LAST_MODIFIED_MS))
+        return finalize(
+          new Response(null, { status: 304, headers: validators }),
+          {
+            cache,
+            cdnCache,
+          },
+        );
+      return finalize(textResponse(LANDING_BYTES, 200, isHead, validators), {
+        cache,
+        cdnCache,
+      });
+    }
+    if (isMcp && method === "OPTIONS")
+      return finalize(new Response(null, { status: 204 }), {
+        cors: true,
+        allow: "POST, OPTIONS",
+      });
     const origin = request.headers.get("origin");
     if (isAdmin && origin && origin !== url.origin)
-      return new Response("Origin not allowed", { status: 403 });
+      return finalize(textResponse("Origin not allowed", 403, isHead));
     const operator = await isOperator(env, ctx);
     if (isAdmin && !operator)
-      return new Response("Cloudflare Access authentication required", {
-        status: 401,
+      return finalize(
+        textResponse("Cloudflare Access authentication required", 401, isHead),
+      );
+    if (isMcp && method !== "POST")
+      return finalize(
+        new Response(
+          isHead
+            ? null
+            : JSON.stringify({
+                jsonrpc: "2.0",
+                error: { code: -32000, message: "Method not allowed." },
+                id: null,
+              }),
+          {
+            status: 405,
+            headers: { "Content-Type": "application/json" },
+          },
+        ),
+        { cors: true, allow: "POST, OPTIONS" },
+      );
+    if (isAdmin && method === "OPTIONS")
+      return finalize(new Response(null, { status: 204 }), {
+        allow: "POST, OPTIONS",
+      });
+    if (isAdmin && method !== "POST")
+      return finalize(textResponse("POST required", 405, isHead), {
+        allow: "POST, OPTIONS",
       });
     if (!operator) {
       const key = request.headers.get("CF-Connecting-IP") ?? "local";
       if (!(await env.RATE_LIMIT.limit({ key })).success) {
-        const limited = new Response("Rate limit exceeded", {
-          status: 429,
-          headers: { "Retry-After": "60" },
-        });
-        return isMcp ? withCors(limited) : limited;
+        const limited = isMcp
+          ? Response.json(
+              { error: "Rate limit exceeded" },
+              { status: 429, headers: { "Retry-After": "60" } },
+            )
+          : textResponse("Rate limit exceeded", 429, false, {
+              "Retry-After": "60",
+            });
+        return finalize(limited, { cors: isMcp });
       }
     }
-    if (request.method === "POST") {
+    if (method === "POST") {
       const declared = Number(request.headers.get("content-length") ?? "0");
       if (Number.isFinite(declared) && declared > 64000) {
-        const tooLarge = new Response("Request exceeds 64 KB", { status: 413 });
-        return isMcp ? withCors(tooLarge) : tooLarge;
+        const tooLarge = isMcp
+          ? Response.json({ error: "Request exceeds 64 KB" }, { status: 413 })
+          : textResponse("Request exceeds 64 KB", 413);
+        return finalize(tooLarge, { cors: isMcp });
       }
       const reader = request.body?.getReader();
       if (!reader) {
-        const missing = new Response("Body required", { status: 400 });
-        return isMcp ? withCors(missing) : missing;
+        const missing = isMcp
+          ? Response.json({ error: "Body required" }, { status: 400 })
+          : textResponse("Body required", 400);
+        return finalize(missing, { cors: isMcp });
       }
       const chunks: Uint8Array[] = [];
       let size = 0;
@@ -368,10 +519,10 @@ export default {
         size += part.value.byteLength;
         if (size > 64000) {
           await reader.cancel();
-          const tooLarge = new Response("Request exceeds 64 KB", {
-            status: 413,
-          });
-          return isMcp ? withCors(tooLarge) : tooLarge;
+          const tooLarge = isMcp
+            ? Response.json({ error: "Request exceeds 64 KB" }, { status: 413 })
+            : textResponse("Request exceeds 64 KB", 413);
+          return finalize(tooLarge, { cors: isMcp });
         }
         chunks.push(part.value);
       }
@@ -385,12 +536,12 @@ export default {
     }
     try {
       if (adminOp) {
-        if (request.method !== "POST")
-          return new Response("POST required", { status: 405 });
         const defs = definitions(env, true);
-        return Response.json(await invoke(defs, adminOp, await request.json()));
+        return finalize(
+          Response.json(await invoke(defs, adminOp, await request.json())),
+        );
       }
-      return withCors(await mcp(request, env, operator));
+      return finalize(await mcp(request, env, operator), { cors: true });
     } catch (error) {
       console.error(
         JSON.stringify({
@@ -411,7 +562,7 @@ export default {
             },
         { status: clientError ? 400 : 500 },
       );
-      return isMcp ? withCors(response) : response;
+      return finalize(response, { cors: isMcp });
     }
   },
 } satisfies ExportedHandler<Env>;

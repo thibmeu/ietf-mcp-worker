@@ -2027,4 +2027,138 @@ describe("audit hardening", () => {
     );
     expect(remainingTasks).toBe(0);
   });
+
+  it("sets cache, content-type, security, and conditional/HEAD/OPTIONS headers across routes", async () => {
+    const landing = await worker.fetch(new Request("https://test/"), env);
+    expect(landing.status).toBe(200);
+    expect(landing.headers.get("content-type")).toBe(
+      "text/plain; charset=utf-8",
+    );
+    expect(landing.headers.get("cache-control")).toContain("public");
+    expect(landing.headers.get("cdn-cache-control")).toContain("max-age=3600");
+    expect(landing.headers.get("x-content-type-options")).toBe("nosniff");
+    const etag = landing.headers.get("etag")!;
+    const lastMod = landing.headers.get("last-modified")!;
+    expect(etag).toMatch(/^"[0-9a-f]{8}-\d+"$/);
+    expect(Number.isNaN(Date.parse(lastMod))).toBe(false);
+    expect(Number(landing.headers.get("content-length"))).toBe(
+      (await landing.arrayBuffer()).byteLength,
+    );
+
+    const headLanding = await worker.fetch(
+      new Request("https://test/", { method: "HEAD" }),
+      env,
+    );
+    expect(headLanding.status).toBe(200);
+    expect(headLanding.headers.get("etag")).toBe(etag);
+    expect(headLanding.headers.get("last-modified")).toBe(lastMod);
+    expect(await headLanding.text()).toBe("");
+
+    const condEtag = await worker.fetch(
+      new Request("https://test/", {
+        headers: { "if-none-match": `W/${etag}` },
+      }),
+      env,
+    );
+    expect(condEtag.status).toBe(304);
+    expect(condEtag.headers.get("etag")).toBe(etag);
+    expect(condEtag.headers.get("cdn-cache-control")).toContain("max-age=3600");
+
+    // Per RFC 9110 §13.1.3, non-matching If-None-Match overrides matching If-Modified-Since.
+    const inmPriority = await worker.fetch(
+      new Request("https://test/", {
+        headers: { "if-none-match": '"other"', "if-modified-since": lastMod },
+      }),
+      env,
+    );
+    expect(inmPriority.status).toBe(200);
+
+    const condIms = await worker.fetch(
+      new Request("https://test/", {
+        headers: { "if-modified-since": lastMod },
+      }),
+      env,
+    );
+    expect(condIms.status).toBe(304);
+
+    const optLanding = await worker.fetch(
+      new Request("https://test/", { method: "OPTIONS" }),
+      env,
+    );
+    expect(optLanding.status).toBe(204);
+    expect(optLanding.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
+
+    const postLanding = await worker.fetch(
+      new Request("https://test/", { method: "POST" }),
+      env,
+    );
+    expect(postLanding.status).toBe(405);
+    expect(postLanding.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
+
+    // /health is never cached and supports GET, HEAD, OPTIONS.
+    const health = await worker.fetch(new Request("https://test/health"), env);
+    expect(health.status).toBe(200);
+    expect(health.headers.get("content-type")).toBe("application/json");
+    expect(health.headers.get("cache-control")).toBe("no-store");
+    expect(health.headers.get("x-content-type-options")).toBe("nosniff");
+    const headHealth = await worker.fetch(
+      new Request("https://test/health", { method: "HEAD" }),
+      env,
+    );
+    expect(headHealth.status).toBe(200);
+    expect(await headHealth.text()).toBe("");
+    const postHealth = await worker.fetch(
+      new Request("https://test/health", { method: "POST" }),
+      env,
+    );
+    expect(postHealth.status).toBe(405);
+    expect(postHealth.headers.get("allow")).toBe("GET, HEAD, OPTIONS");
+
+    // Stateless /mcp rejects GET with 405 + Allow: POST, OPTIONS and sets Cache-Control: no-store.
+    const getMcp = await worker.fetch(
+      new Request("https://test/mcp", {
+        headers: { accept: "text/event-stream" },
+      }),
+      env,
+    );
+    expect(getMcp.status).toBe(405);
+    expect(getMcp.headers.get("allow")).toBe("POST, OPTIONS");
+    expect(getMcp.headers.get("cache-control")).toBe("no-store");
+    expect(getMcp.headers.get("content-type")).toBe("application/json");
+    expect(getMcp.headers.get("access-control-allow-origin")).toBe("*");
+
+    const optMcp = await worker.fetch(
+      new Request("https://test/mcp", { method: "OPTIONS" }),
+      env,
+    );
+    expect(optMcp.status).toBe(204);
+    expect(optMcp.headers.get("allow")).toBe("POST, OPTIONS");
+    expect(optMcp.headers.get("access-control-allow-methods")).toBe(
+      "POST, OPTIONS",
+    );
+
+    // Authenticated /admin/* sets Cache-Control: no-store and Allow: POST, OPTIONS on OPTIONS/405.
+    const adminCtx = {
+      access: {
+        aud: "a",
+        getIdentity: async () => ({ email: "op@example.com" }),
+      },
+    } as unknown as ExecutionContext;
+    const getAdmin = await worker.fetch(
+      new Request("https://test/admin/stop"),
+      env,
+      adminCtx,
+    );
+    expect(getAdmin.status).toBe(405);
+    expect(getAdmin.headers.get("allow")).toBe("POST, OPTIONS");
+    expect(getAdmin.headers.get("cache-control")).toBe("no-store");
+    const optAdmin = await worker.fetch(
+      new Request("https://test/admin/stop", { method: "OPTIONS" }),
+      env,
+      adminCtx,
+    );
+    expect(optAdmin.status).toBe(204);
+    expect(optAdmin.headers.get("allow")).toBe("POST, OPTIONS");
+    expect(optAdmin.headers.get("access-control-allow-origin")).toBeNull();
+  });
 });

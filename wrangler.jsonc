@@ -36,5 +36,6 @@
     },
   ],
   "observability": { "enabled": true, "head_sampling_rate": 0.01 },
+  "cache": { "enabled": true },
   "limits": { "cpu_ms": 60000 },
 }
