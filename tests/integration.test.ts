@@ -2717,6 +2717,13 @@ describe("audit hardening", () => {
     expect(init.body.result.instructions).toContain(
       "https://github.com/martinthomson/i-d-template",
     );
+    expect(init.body.result.instructions).toContain(
+      "https://www.ietf.org/participate/",
+    );
+    expect(init.body.result.instructions).toContain(
+      "https://www.ietf.org/process/new-work/",
+    );
+    expect(init.body.result.instructions).toContain("experienced IETF");
     expect(init.body.result.instructions).toContain("-00");
     expect(init.body.result.instructions).toContain(
       "https://github.com/mnot/ietf-comments",
