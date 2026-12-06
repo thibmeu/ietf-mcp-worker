@@ -3880,80 +3880,19 @@ describe("audit hardening", () => {
       expect(st.job?.skipped ?? []).toEqual([]);
     });
 
-    // 11. Cf-Access-Jwt-Assertion RS256 JWKS verification authorizes /admin when ctx.access is absent and rejects forged/expired/wrong-aud/wrong-email JWTs.
-    const kp = (await crypto.subtle.generateKey(
-      {
-        name: "RSASSA-PKCS1-v1_5",
-        modulusLength: 2048,
-        publicExponent: new Uint8Array([1, 0, 1]),
-        hash: "SHA-256",
-      },
-      true,
-      ["sign", "verify"],
-    )) as CryptoKeyPair;
-    const pubJwk = (await crypto.subtle.exportKey("jwk", kp.publicKey)) as JsonWebKey;
-    const b64u = (buf: Uint8Array) =>
-      btoa(String.fromCharCode(...buf))
-        .replace(/\+/g, "-")
-        .replace(/\//g, "_")
-        .replace(/=+$/, "");
-    const signJwt = async (payload: Record<string, unknown>, kid = "k1") => {
-      const head = b64u(new TextEncoder().encode(JSON.stringify({ alg: "RS256", kid })));
-      const body = b64u(new TextEncoder().encode(JSON.stringify(payload)));
-      const sig = new Uint8Array(
-        await crypto.subtle.sign(
-          "RSASSA-PKCS1-v1_5",
-          kp.privateKey,
-          new TextEncoder().encode(`${head}.${body}`),
-        ),
-      );
-      return `${head}.${body}.${b64u(sig)}`;
-    };
-    const team = "https://team-test.cloudflareaccess.com";
-    const aud = "aud-tag-123";
-    const nowSec = Math.floor(Date.now() / 1000);
-    fetchMock
-      .get(team)
-      .intercept({ path: "/cdn-cgi/access/certs" })
-      .reply(200, JSON.stringify({ keys: [{ ...pubJwk, kid: "k1", alg: "RS256", use: "sig" }] }));
-    const jwtEnv: Env = {
-      ...env,
-      CF_ACCESS_TEAM_DOMAIN: team,
-      CF_ACCESS_AUD: aud,
-      OPERATOR_EMAIL: "op@example.com",
-    };
-    const validJwt = await signJwt({
-      iss: team,
-      aud: [aud],
-      exp: nowSec + 300,
-      nbf: nowSec - 10,
-      email: "op@example.com",
-    });
-    const okAdmin = await worker.fetch(
-      new Request("https://test/admin", { headers: { "Cf-Access-Jwt-Assertion": validJwt } }),
-      jwtEnv,
+    // 11. /admin auth relies purely on ctx.access.getIdentity() (rejects raw header without ctx.access).
+    const headerOnly = await worker.fetch(
+      new Request("https://test/admin", { headers: { "Cf-Access-Jwt-Assertion": "a.b.c" } }),
+      { ...env, CF_ACCESS_AUD: "aud-tag-123", OPERATOR_EMAIL: "op@example.com" },
     );
-    expect(okAdmin.status).toBe(200);
-    expect(okAdmin.headers.get("content-type")).toContain("text/html");
-
-    const badTokens = [
-      `${validJwt.slice(0, -4)}AAAA`, // tampered signature
-      await signJwt({ iss: team, aud: ["wrong"], exp: nowSec + 300, email: "op@example.com" }),
-      await signJwt({
-        iss: "https://evil.example",
-        aud: [aud],
-        exp: nowSec + 300,
-        email: "op@example.com",
-      }),
-      await signJwt({ iss: team, aud: [aud], exp: nowSec - 10, email: "op@example.com" }),
-      await signJwt({ iss: team, aud: [aud], exp: nowSec + 300, email: "other@example.com" }),
-    ];
-    for (const bad of badTokens) {
-      const denied = await worker.fetch(
-        new Request("https://test/admin", { headers: { "Cf-Access-Jwt-Assertion": bad } }),
-        jwtEnv,
-      );
-      expect(denied.status).toBe(401);
-    }
+    expect(headerOnly.status).toBe(401);
+    const ctxOk = await worker.fetch(
+      new Request("https://test/admin"),
+      { ...env, CF_ACCESS_AUD: "aud-tag-123", OPERATOR_EMAIL: "op@example.com" },
+      {
+        access: { aud: "aud-tag-123", getIdentity: async () => ({ email: "op@example.com" }) },
+      } as unknown as ExecutionContext,
+    );
+    expect(ctxOk.status).toBe(200);
   });
 });
