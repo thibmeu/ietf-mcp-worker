@@ -1,6 +1,12 @@
 import { Effect } from "effect";
 import { expect, it } from "vitest";
-import { processTask, Upstream, initialTasks } from "../src/sources";
+import {
+  discoverDraftRepos,
+  discoverMailRepos,
+  initialTasks,
+  processTask,
+  Upstream,
+} from "../src/sources";
 import slide from "./fixtures/slide.json";
 it("extracts slide PDF text locally without an AI call", async () => {
   const result = await Effect.runPromise(
@@ -256,5 +262,69 @@ it("falls back to probing ietf-wg-<group> and <group> GitHub orgs when groupextr
   );
   expect(orgRepos.tasks.map((t) => t.data?.repo)).toEqual([
     "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+  ]);
+});
+it("autodiscovers GitHub repos from draft preambles and mailing list threads without noise", async () => {
+  const draftText = `
+Abstract
+
+   Protocol spec.
+
+About This Document
+
+   Source for this draft and an issue tracker can be found at
+   https://github.com/webbotauth/draft-ietf-
+   webbotauth-httpsig-protocol.
+   Related label link https://github.com/mnot/I-D/labels/webbotauth-use-cases.
+
+Status of This Memo
+
+   Third-party implementation: https://github.com/cloudflare/web-bot-auth.
+`;
+  expect(discoverDraftRepos(draftText)).toEqual([
+    "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+  ]);
+  const res = await Effect.runPromise(
+    processTask({
+      type: "text",
+      url: "https://www.ietf.org/archive/id/draft-ietf-webbotauth-httpsig-protocol-01.txt",
+      data: {
+        id: "drafts/draft-ietf-webbotauth-httpsig-protocol-01",
+        kind: "drafts",
+        title: "Protocol",
+        url: "https://www.ietf.org/archive/id/draft-ietf-webbotauth-httpsig-protocol-01.txt",
+        metadata: { revision: "01", latest: true },
+      },
+    }).pipe(
+      Effect.provideService(Upstream, {
+        get: () =>
+          Effect.succeed({
+            body: draftText,
+            type: "text/plain",
+            status: 200,
+            fetchedAt: 0,
+          }),
+      }),
+    ),
+  );
+  expect(res.tasks.map((t) => t.data?.repo)).toEqual([
+    "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+  ]);
+  expect(
+    discoverMailRepos(
+      [
+        {
+          id: "threads/1",
+          kind: "threads",
+          title: "Issue discussion",
+          url: "https://mailarchive.ietf.org/arch/msg/web-bot-auth/1",
+          text: "See https://github.com/webbotauth/draft-ietf-webbotauth-httpsig-protocol/issues/12 and https://github.com/ekr/draft-rescorla-webbotauth-anon. Also unrelated https://github.com/openssl/openssl/issues/1.",
+        },
+      ],
+      "webbotauth",
+    ),
+  ).toEqual([
+    "webbotauth/draft-ietf-webbotauth-httpsig-protocol",
+    "ekr/draft-rescorla-webbotauth-anon",
   ]);
 });

@@ -13,7 +13,13 @@ import {
 } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { sharedFetch } from "./fetch";
-import { initialTasks, processTask, Upstream } from "./sources";
+import {
+  discoverMailRepos,
+  githubRepoTask,
+  initialTasks,
+  processTask,
+  Upstream,
+} from "./sources";
 import { fetchMail } from "./mail";
 import {
   SKIP_INDEX_KINDS,
@@ -1123,7 +1129,19 @@ export class Corpus extends DurableObject<Env> {
           return await this.seedPass(job, next.id, task);
         const result =
           task.type === "mail"
-            ? await fetchMail(task, this.env)
+            ? await fetchMail(task, this.env).then((r) =>
+                typeof task.data?.group === "string" && !task.data?.append
+                  ? {
+                      docs: r.docs,
+                      tasks: [
+                        ...r.tasks,
+                        ...discoverMailRepos(r.docs, task.data.group).map(
+                          githubRepoTask,
+                        ),
+                      ],
+                    }
+                  : r,
+              )
             : task.type === "topic-embed"
               ? await this.embedUnits(job.id, task)
               : await Effect.runPromise(

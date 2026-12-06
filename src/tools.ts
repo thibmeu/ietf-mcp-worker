@@ -2029,7 +2029,11 @@ function isCacheableResult(value: unknown): boolean {
   if (!value || typeof value !== "object") return true;
   if (Array.isArray(value)) return value.every(isCacheableResult);
   const v = value as Record<string, unknown>;
-  return !("error" in v) && !("reason" in v);
+  return (
+    !("error" in v) &&
+    !("reason" in v) &&
+    !(Array.isArray(v.coverage) && !v.version)
+  );
 }
 
 export async function invoke(

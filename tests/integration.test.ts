@@ -3179,4 +3179,104 @@ describe("audit hardening", () => {
     expect(sub1.text).toContain("Sub one");
     expect(sub1.text).not.toContain("Sub two");
   });
+
+  it("retries GitHub org-policy 403 without token and isolates unauthenticated rate limits from backoff", async () => {
+    const stub = env.UPSTREAM.get(env.UPSTREAM.idFromName("gh-fallback-test"));
+    const calls: { url: string; auth?: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      const auth = new Headers(init?.headers).get("authorization") ?? undefined;
+      calls.push({ url, auth });
+      if (url === "https://api.github.com/repos/org/ok/issues") {
+        if (auth)
+          return new Response(
+            JSON.stringify({ message: "org forbids fine-grained PAT" }),
+            {
+              status: 403,
+              headers: {
+                "content-type": "application/json",
+                "x-ratelimit-remaining": "4999",
+              },
+            },
+          );
+        return new Response(JSON.stringify([{ number: 1 }]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (url === "https://api.github.com/repos/org/rl/issues") {
+        if (auth)
+          return new Response(
+            JSON.stringify({ message: "org forbids fine-grained PAT" }),
+            {
+              status: 403,
+              headers: {
+                "content-type": "application/json",
+                "x-ratelimit-remaining": "4999",
+              },
+            },
+          );
+        return new Response(
+          JSON.stringify({ message: "API rate limit exceeded" }),
+          {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 3600),
+            },
+          },
+        );
+      }
+      if (url === "https://api.github.com/repos/ietf-wg/other/issues")
+        return new Response(JSON.stringify([{ number: 2 }]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    const out = await runInDurableObject(stub, async (_inst, state) => {
+      const sf = new SharedFetch(state, { ...env, GITHUB_TOKEN: "pat-tok" });
+      const ok = await sf.get(
+        "https://api.github.com/repos/org/ok/issues",
+        "application/json",
+        60,
+      );
+      let rlError = "";
+      try {
+        await sf.get(
+          "https://api.github.com/repos/org/rl/issues",
+          "application/json",
+          60,
+        );
+      } catch (e) {
+        rlError = String(e);
+      }
+      // Unauthenticated 403 rate limit must not lock out authenticated calls to other orgs.
+      const other = await sf.get(
+        "https://api.github.com/repos/ietf-wg/other/issues",
+        "application/json",
+        60,
+      );
+      return { ok: ok.body, rlError, other: other.body };
+    });
+    expect(JSON.parse(out.ok)).toEqual([{ number: 1 }]);
+    expect(out.rlError).toContain("API rate limit exceeded");
+    expect(out.rlError).toContain("[ratelimit-remaining=0]");
+    expect(JSON.parse(out.other)).toEqual([{ number: 2 }]);
+    expect(
+      calls.map((c) => [c.url.split("/").slice(-2).join("/"), !!c.auth]),
+    ).toEqual([
+      ["ok/issues", true],
+      ["ok/issues", false],
+      ["rl/issues", true],
+      ["rl/issues", false],
+      ["other/issues", true],
+    ]);
+  });
 });

@@ -23,6 +23,43 @@ export const api = (path: string, params: Record<string, string> = {}) => {
   return url.href;
 };
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const githubRepoTask = (repo: string): Task => ({
+  type: "github",
+  url: `https://api.github.com/repos/${repo}/issues?state=all&per_page=100&page=1`,
+  data: { repo },
+});
+/** Extract GitHub issue-tracker repos from a draft's About This Document / Discussion Venues preamble. */
+export function discoverDraftRepos(text: string): string[] {
+  const cut = text.search(/\r?\n(?:Status of This Memo|Table of Contents)\b/i);
+  const head = (cut > 0 ? text.slice(0, cut) : text.slice(0, 4000))
+    .slice(0, 4000)
+    .replace(/([/-])\r?\n\s+/g, "$1");
+  const repos = new Set<string>();
+  const re =
+    /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)(?:\.git)?(?=\/issues\b|[.)>,;\s]|$)/gi;
+  for (const m of head.matchAll(re)) repos.add(m[1]);
+  return [...repos];
+}
+/** Extract group-owned or group-draft GitHub repos referenced in mailing list threads. */
+export function discoverMailRepos(docs: Document[], group: string): string[] {
+  const g = group.toLowerCase();
+  const repos = new Set<string>();
+  const re =
+    /https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+?)(?:\.git)?(?=\/(?:issues|pulls|pull)\b|[.)>,;\s]|$)/gi;
+  for (const d of docs) {
+    for (const m of d.text.matchAll(re)) {
+      const owner = m[1].toLowerCase();
+      const name = m[2].toLowerCase();
+      if (
+        owner === g ||
+        owner === `ietf-wg-${g}` ||
+        (name.startsWith("draft-") && name.includes(`-${g}`))
+      )
+        repos.add(`${m[1]}/${m[2]}`);
+    }
+  }
+  return [...repos];
+}
 const defaultSince = () => {
   const d = new Date();
   d.setUTCFullYear(d.getUTCFullYear() - 2);
@@ -189,6 +226,13 @@ export function processTask(
       }
       if (response.type.includes("text/html")) text = stripHtml(text);
       docs.push({ ...data, text });
+      if (
+        data.kind === "drafts" &&
+        (data.metadata?.latest === true || !data.metadata?.revision)
+      ) {
+        for (const repo of discoverDraftRepos(text))
+          tasks.push(githubRepoTask(repo));
+      }
       return { docs, tasks };
     }
     if (task.type === "transcripts") {
@@ -300,7 +344,10 @@ export function processTask(
             tasks.push({
               type: "mail",
               url: list,
-              data: { since: task.data?.since ?? defaultSince() },
+              data: {
+                since: task.data?.since ?? defaultSince(),
+                group: row.acronym,
+              },
             });
         }
       } else if (task.type === "charter") {

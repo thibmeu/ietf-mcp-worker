@@ -253,31 +253,51 @@ export class SharedFetch extends DurableObject<Env> {
         };
         if (cached?.etag) headers["If-None-Match"] = cached.etag;
         if (cached?.modified) headers["If-Modified-Since"] = cached.modified;
-        if (url.hostname === "api.github.com" && this.env.GITHUB_TOKEN)
+        let usedAuth = false;
+        if (url.hostname === "api.github.com" && this.env.GITHUB_TOKEN) {
           headers.Authorization = `Bearer ${this.env.GITHUB_TOKEN}`;
-        let current = url;
-        let response: Response | undefined;
-        for (let redirects = 0; redirects < 5; redirects++) {
-          response = await fetch(current, {
-            headers,
-            signal,
-            redirect: "manual",
-          });
-          if (![301, 302, 303, 307, 308].includes(response.status)) break;
-          const location = response.headers.get("location");
-          await response.body?.cancel();
-          if (!location)
-            throw new Failure({
-              message: `Upstream ${current.hostname} returned redirect without location`,
-            });
-          const next = publicUrl(new URL(location, current).href);
-          if (next.origin !== current.origin) delete headers.Authorization;
-          current = next;
+          usedAuth = true;
         }
-        if (!response) throw new Error("No upstream response");
-        if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const fetchFollow = async () => {
+          let current = url;
+          let res: Response | undefined;
+          for (let redirects = 0; redirects < 5; redirects++) {
+            res = await fetch(current, {
+              headers,
+              signal,
+              redirect: "manual",
+            });
+            if (![301, 302, 303, 307, 308].includes(res.status)) break;
+            const location = res.headers.get("location");
+            await res.body?.cancel();
+            if (!location)
+              throw new Failure({
+                message: `Upstream ${current.hostname} returned redirect without location`,
+              });
+            const next = publicUrl(new URL(location, current).href);
+            if (next.origin !== current.origin) delete headers.Authorization;
+            current = next;
+          }
+          if (!res) throw new Error("No upstream response");
+          if ([301, 302, 303, 307, 308].includes(res.status)) {
+            await res.body?.cancel();
+            throw new Failure({ message: "Too many upstream redirects" });
+          }
+          return res;
+        };
+        let response = await fetchFollow();
+        // Fine-grained PATs can be rejected by org policies (403, not rate-limited) on public repos; retry unauthenticated once.
+        if (
+          url.hostname === "api.github.com" &&
+          usedAuth &&
+          response.status === 403 &&
+          response.headers.get("x-ratelimit-remaining") !== "0" &&
+          !response.headers.has("retry-after")
+        ) {
           await response.body?.cancel();
-          throw new Failure({ message: "Too many upstream redirects" });
+          delete headers.Authorization;
+          usedAuth = false;
+          response = await fetchFollow();
         }
         if (response.status === 304 && cached) {
           await response.body?.cancel();
@@ -300,6 +320,7 @@ export class SharedFetch extends DurableObject<Env> {
           response.headers.get("x-ratelimit-remaining") === "0";
         if (
           !response.ok &&
+          (usedAuth || !this.env.GITHUB_TOKEN) &&
           (response.status === 429 ||
             githubRateLimited ||
             response.headers.has("retry-after"))
@@ -322,9 +343,37 @@ export class SharedFetch extends DurableObject<Env> {
           );
         }
         if (!response.ok) {
-          await response.body?.cancel();
+          let detail = "";
+          if (response.body) {
+            const reader = response.body.getReader();
+            const decoder = new TextDecoder();
+            let raw = "";
+            try {
+              while (raw.length < 2048) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                raw += decoder.decode(value, { stream: true });
+              }
+              raw += decoder.decode();
+            } catch {
+              // Ignore body read errors on failed responses.
+            } finally {
+              await reader.cancel().catch(() => {});
+            }
+            try {
+              const parsed = JSON.parse(raw) as { message?: unknown };
+              if (typeof parsed.message === "string" && parsed.message)
+                detail = `: ${parsed.message.slice(0, 200)}`;
+            } catch {
+              const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 120);
+              if (snippet) detail = `: ${snippet}`;
+            }
+          }
+          const rem = response.headers.get("x-ratelimit-remaining");
+          if (response.status === 403 && rem !== null)
+            detail += ` [ratelimit-remaining=${rem}]`;
           throw new Failure({
-            message: `Upstream ${url.hostname} returned ${response.status}`,
+            message: `Upstream ${url.hostname} returned ${response.status}${detail}`,
             retryable:
               response.status >= 500 && !response.headers.has("retry-after"),
           });
