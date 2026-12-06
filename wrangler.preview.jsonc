@@ -4,9 +4,6 @@
   "compatibility_date": "2026-11-14",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "vars": {
-    "DAILY_EXECUTIONS": "100",
-  },
   "durable_objects": {
     "bindings": [
       {

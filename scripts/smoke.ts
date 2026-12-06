@@ -11,10 +11,8 @@ if (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET) {
 }
 const hasAccess = Object.keys(headers).length > 0;
 const client = new Client({ name: "ietf-smoke", version: "0.1.0" });
-const url = new URL(base);
-url.pathname = "/mcp/classic";
 await client.connect(
-  new StreamableHTTPClientTransport(url, {
+  new StreamableHTTPClientTransport(new URL(base), {
     requestInit: { headers },
   }),
 );
@@ -47,31 +45,12 @@ try {
     section: "outline",
   });
   assert(read.outline.length > 0);
-  const codeClient = new Client({ name: "ietf-smoke-code", version: "0.1.0" });
-  await codeClient.connect(
-    new StreamableHTTPClientTransport(new URL(base), {
-      requestInit: { headers },
-    }),
-  );
-  let hasCode = false;
-  let code: number;
-  try {
-    hasCode = (await codeClient.listTools()).tools.some((tool) => tool.name === "execute");
-    if (hasCode) {
-      const res = await codeClient.callTool({
-        name: "execute",
-        arguments: {
-          code: "async () => { const r = await ietf.call('count', {corpus:'http-caching'}); return r.count; }",
-        },
-      });
-      assert(!res.isError, JSON.stringify(res));
-      code = JSON.parse((res.content as { text: string }[])[0].text);
-    } else {
-      code = (await call("count", { corpus: "http-caching" })).count;
-    }
-  } finally {
-    await codeClient.close();
-  }
+  const hasCode = (await client.listTools()).tools.some((tool) => tool.name === "execute");
+  const code = hasCode
+    ? await call("execute", {
+        code: "async () => { const r = await ietf.call('count', {corpus:'http-caching'}); return r.count; }",
+      })
+    : (await call("count", { corpus: "http-caching" })).count;
   assert.equal(code, 1);
   console.log(
     JSON.stringify(

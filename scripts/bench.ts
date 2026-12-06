@@ -15,9 +15,8 @@ const hasFlag = (name: string) => argv.includes(name);
 const baseUrl = new URL(
   flag("--url") ?? process.env.IETF_MCP_URL ?? "https://ietf-mcp.thibmeu.com/mcp",
 );
-const classicUrl = new URL(baseUrl);
-classicUrl.pathname = "/mcp/classic";
 const runs = Math.max(1, Number(flag("--runs") ?? "2"));
+const cold = hasFlag("--cold");
 const jsonOut = flag("--json");
 const noLocal = hasFlag("--no-ietf-llm");
 const localBin = noLocal ? undefined : (flag("--ietf-llm") ?? findIetfLlm());
@@ -128,7 +127,7 @@ const CASES: BenchCase[] = [
   },
   {
     id: "list_meetings:webbotauth",
-    worker: { tool: "list_meetings", args: { corpus: "webbotauth" } },
+    worker: { tool: "read_digest", args: { corpus: "webbotauth", kind: "sessions" } },
     local: { tool: "list_meetings", args: { corpus: "webbotauth" } },
   },
   {
@@ -184,29 +183,10 @@ const CASES: BenchCase[] = [
     },
   },
   {
-    id: "search_corpora:multi",
-    worker: {
-      tool: "search_corpora",
-      args: {
-        corpora: ["httpbis", "webbotauth"],
-        query: "http message signatures",
-        limit: 5,
-      },
-    },
-    local: {
-      tool: "search_corpora",
-      args: {
-        corpora: ["httpbis", "webbotauth"],
-        query: "http message signatures",
-        limit: 5,
-      },
-    },
-  },
-  {
     id: "read_topic:webbot",
     worker: {
-      tool: "read_topic",
-      args: { corpus: "webbotauth", query: "key discovery", limit: 5 },
+      tool: "search_corpus",
+      args: { corpus: "webbotauth", query: "key discovery", sort: "date", limit: 5 },
     },
     local: {
       tool: "read_topic",
@@ -231,14 +211,14 @@ const CASES: BenchCase[] = [
   },
   {
     id: "search_rfc_index",
-    worker: { tool: "search_rfc_index", args: { query: "http caching" } },
+    worker: { tool: "search_rfcs", args: { query: "http caching", mode: "index" } },
     local: { tool: "search_rfc_index", args: { query: "http caching" } },
   },
   {
     id: "search_rfc_text",
     worker: {
-      tool: "search_rfc_text",
-      args: { query: "stale-while-revalidate", limit: 5 },
+      tool: "search_rfcs",
+      args: { query: "stale-while-revalidate", mode: "text", limit: 5 },
     },
     local: {
       tool: "search_rfc_text",
@@ -334,9 +314,9 @@ const WORKFLOWS: Workflow[] = [
     code: `async () => {
       const [info, idx, sec, hits] = await Promise.all([
         ietf.call("get_rfc_info", { rfc: 9111 }),
-        ietf.call("search_rfc_index", { query: "http caching", limit: 5 }),
+        ietf.call("search_rfcs", { query: "http caching", mode: "index", limit: 5 }),
         ietf.call("get_rfc_section", { rfc: 9111, section: "4.2", lines: 80 }),
-        ietf.call("search_rfc_text", { query: "stale-while-revalidate", limit: 3 }),
+        ietf.call("search_rfcs", { query: "stale-while-revalidate", mode: "text", limit: 3 }),
       ]);
       return {
         status: info.status,
@@ -348,14 +328,14 @@ const WORKFLOWS: Workflow[] = [
     }`,
     classicSteps: [
       { tool: "get_rfc_info", args: { rfc: "9111" } },
-      { tool: "search_rfc_index", args: { query: "http caching", limit: 5 } },
+      { tool: "search_rfcs", args: { query: "http caching", mode: "index", limit: 5 } },
       {
         tool: "get_rfc_section",
         args: { rfc: "9111", section: "4.2", lines: 80 },
       },
       {
-        tool: "search_rfc_text",
-        args: { query: "stale-while-revalidate", limit: 3 },
+        tool: "search_rfcs",
+        args: { query: "stale-while-revalidate", mode: "text", limit: 3 },
       },
     ],
     localSteps: [
@@ -425,12 +405,29 @@ const WORKFLOWS: Workflow[] = [
   },
 ];
 
-const classic = new Client({ name: "bench-classic", version: "0.1.0" });
 const hybrid = new Client({ name: "bench-hybrid", version: "0.1.0" });
-await classic.connect(new StreamableHTTPClientTransport(classicUrl, { fetch: timedFetch }));
 await hybrid.connect(new StreamableHTTPClientTransport(baseUrl, { fetch: timedFetch }));
-const hybridTools = (await hybrid.listTools()).tools.map((t) => t.name);
-const hasCodeMode = hybridTools.includes("execute");
+const directTools = new Set((await hybrid.listTools()).tools.map((t) => t.name));
+const hasCodeMode = directTools.has("execute");
+
+async function callWorker(tool: string, args: Record<string, unknown>): Promise<CallResult> {
+  if (directTools.has(tool)) return callTool(hybrid, tool, args, true);
+  return callTool(
+    hybrid,
+    "execute",
+    { code: `async () => ietf.call(${JSON.stringify(tool)}, ${JSON.stringify(args)})` },
+    true,
+  );
+}
+
+// Vary limit/lines slightly on --cold so every run misses caches.default on queryable tools.
+function bustArgs(args: Record<string, unknown>, run: number): Record<string, unknown> {
+  if (!cold) return args;
+  if (typeof args.limit === "number") return { ...args, limit: args.limit + run + 1 };
+  if (typeof args.lines === "number") return { ...args, lines: args.lines + run + 1 };
+  if ("query" in args) return { ...args, limit: 10 + run + 1 };
+  return args;
+}
 
 let local: Client | undefined;
 if (localBin) {
@@ -439,17 +436,19 @@ if (localBin) {
 }
 
 console.log(
-  `Benchmarking ${baseUrl.href} (codeMode=${hasCodeMode}, runs=${runs})` +
+  `Benchmarking ${baseUrl.href} (codeMode=${hasCodeMode}, runs=${runs}${cold ? ", cold=true" : ""})` +
     (localBin ? ` vs ${localBin}` : " (ietf-llm skipped)"),
 );
-console.log("\n=== Single-tool calls (cold -> warm ms, srv=Server-Timing) ===");
+console.log(
+  `\n=== Single-tool calls (${cold ? "cold runs" : "cold -> warm"} ms, srv=Server-Timing) ===`,
+);
 
 const singleOut: unknown[] = [];
 for (const c of CASES) {
   const wRuns: CallResult[] = [];
   const lRuns: CallResult[] = [];
   for (let i = 0; i < runs; i++) {
-    wRuns.push(await callTool(classic, c.worker.tool, c.worker.args, true));
+    wRuns.push(await callWorker(c.worker.tool, bustArgs(c.worker.args, i)));
     if (local) lRuns.push(await callTool(local, c.local.tool, c.local.args));
   }
   const wFirst = wRuns[0];
@@ -457,12 +456,13 @@ for (const c of CASES) {
   const lWarm = lRuns[lRuns.length - 1];
   const wStatus = !wWarm.ok ? "ERR" : wWarm.truncated ? "CAP" : "OK ";
   const srv = wWarm.serverMs !== null ? `srv=${String(wWarm.serverMs).padStart(4)}ms` : "         ";
-  let line = `${c.id.padEnd(25)} | worker: ${wStatus} ${String(wFirst.ms).padStart(4)}->${String(wWarm.ms).padStart(4)}ms ${srv} ${String(wWarm.chars).padStart(6)}ch`;
+  const via = directTools.has(c.worker.tool) ? "dir" : "exe";
+  let line = `${c.id.padEnd(25)} | worker(${via}): ${wStatus} ${String(wFirst.ms).padStart(4)}->${String(wWarm.ms).padStart(4)}ms ${srv} ${String(wWarm.chars).padStart(6)}ch`;
   if (lWarm) {
     line += ` | local: ${lWarm.ok ? "OK " : "ERR"} ${String(lRuns[0].ms).padStart(4)}->${String(lWarm.ms).padStart(4)}ms ${String(lWarm.chars).padStart(6)}ch`;
   }
   console.log(line);
-  singleOut.push({ id: c.id, worker: wRuns, local: lRuns });
+  singleOut.push({ id: c.id, via, worker: wRuns, local: lRuns });
 }
 
 console.log("\n=== Multi-step workflows: Code Mode execute (1 RTT) vs sequential calls ===");
@@ -471,14 +471,14 @@ for (const wf of WORKFLOWS) {
   const codeRes = hasCodeMode
     ? await callTool(hybrid, "execute", { code: wf.code }, true)
     : undefined;
-  let classicMs = 0,
-    classicChars = 0,
-    classicOk = true;
+  let seqMs = 0,
+    seqChars = 0,
+    seqOk = true;
   for (const s of wf.classicSteps) {
-    const r = await callTool(classic, s.tool, s.args, true);
-    classicMs += r.ms;
-    classicChars += r.chars;
-    if (!r.ok) classicOk = false;
+    const r = await callWorker(s.tool, s.args);
+    seqMs += r.ms;
+    seqChars += r.chars;
+    if (!r.ok) seqOk = false;
   }
   let localMs = 0,
     localChars = 0,
@@ -494,14 +494,14 @@ for (const wf of WORKFLOWS) {
   let line = `${wf.id.padEnd(28)}`;
   if (codeRes)
     line += ` | code-mode: ${codeRes.ok ? "OK " : "ERR"} ${String(codeRes.ms).padStart(4)}ms ${String(codeRes.chars).padStart(5)}ch`;
-  line += ` | classic-seq: ${classicOk ? "OK " : "ERR"} ${String(classicMs).padStart(4)}ms ${String(classicChars).padStart(6)}ch`;
+  line += ` | worker-seq: ${seqOk ? "OK " : "ERR"} ${String(seqMs).padStart(4)}ms ${String(seqChars).padStart(6)}ch`;
   if (local)
     line += ` | local-seq: ${localOk ? "OK " : "ERR"} ${String(localMs).padStart(4)}ms ${String(localChars).padStart(6)}ch`;
   console.log(line);
   workflowOut.push({
     id: wf.id,
     codeMode: codeRes,
-    classicSeq: { ok: classicOk, ms: classicMs, chars: classicChars },
+    workerSeq: { ok: seqOk, ms: seqMs, chars: seqChars },
     ...(local ? { localSeq: { ok: localOk, ms: localMs, chars: localChars } } : {}),
   });
 }
@@ -514,6 +514,7 @@ if (jsonOut) {
         target: baseUrl.href,
         localBin: localBin ?? null,
         runs,
+        cold,
         single: singleOut,
         workflows: workflowOut,
       },
@@ -524,6 +525,5 @@ if (jsonOut) {
   console.log(`\nSaved JSON report to ${jsonOut}`);
 }
 
-await classic.close();
 await hybrid.close();
 await local?.close();

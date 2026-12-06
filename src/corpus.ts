@@ -1,255 +1,51 @@
 import { DurableObject } from "cloudflare:workers";
-import { Effect, Semaphore } from "effect";
 import {
   CorpusConfig,
-  attempt,
+  Gate,
   hash,
-  windowText,
   type Document,
   type Filters,
   type Job,
   type Task,
-  type Json,
 } from "./domain";
 import { corpusClient, type Env } from "./env";
-import { sharedFetch } from "./fetch";
-import { discoverMailRepos, githubRepoTask, initialTasks, processTask, Upstream } from "./sources";
+import { publicUrl, sharedFetch, USER_AGENT } from "./fetch";
+import { api, discoverMailRepos, githubRepoTask, initialTasks, processTask, slug } from "./sources";
 import { fetchMail } from "./mail";
 import { SKIP_INDEX_KINDS, embed, indexDocuments, vectorId, type IndexableDoc } from "./embeddings";
-import { RE2JS } from "re2js";
-import { api } from "./sources";
-import { publicUrl, USER_AGENT } from "./fetch";
 import { SEED, SEED_SCHEMA, seedDocuments, seedWanted, tarFiles } from "./seed";
-import {
-  consolidate,
-  isAutomatedIdentity,
-  mailAddress,
-  parseSeedPeopleDigest,
-  peopleDocuments,
-  roleLabel,
-  roleTagsFromText,
-  type SeedPerson,
-} from "./people";
-import { slug } from "./sources";
+import { consolidate, mailAddress, peopleDocuments, roleLabel } from "./people";
 import { clusterCount, kmeans, topicDocuments, type Unit } from "./topics";
+import {
+  attachRoles,
+  buildRoleIndex,
+  findReplies,
+  grepDocs,
+  listLabels,
+  listPeople,
+  listThreads,
+  queryDocs,
+  resolveSearchChunks,
+  scanDocs,
+  searchDocs,
+  unpack,
+  where,
+  whereWithRole,
+  type ChunkHit,
+  type RoleIndex,
+  type Stored,
+} from "./corpus-read";
 
-type Stored = {
-  id: string;
-  kind: string;
-  title: string;
-  text: string;
-  url: string;
-  date: string;
-  author: string;
-  thread: string;
-  replyTo: string;
-  state: string;
-  labels: string;
-  metadata: string;
-  hash: string;
-  version: string;
-};
-const unpack = (
-  row: Stored,
-): Omit<Stored, "labels" | "metadata"> & {
-  labels: string[];
-  metadata: { [key: string]: Json };
-} => ({
-  ...row,
-  labels: JSON.parse(row.labels),
-  metadata: JSON.parse(row.metadata),
-});
+export { where, type ChunkHit };
 
-export function where(filters: Filters, prefix = "") {
-  const clauses: string[] = [],
-    bindings: (string | number)[] = [];
-  for (const key of ["kind", "state", "replyTo", "thread"] as const)
-    if (filters[key]) {
-      clauses.push(`${prefix}${key}=?`);
-      bindings.push(filters[key]);
-    }
-  for (const [key, column] of [
-    ["author", "author"],
-    ["contains", "text"],
-  ] as const)
-    if (filters[key]) {
-      clauses.push(`instr(lower(${prefix}${column}),lower(?))>0`);
-      bindings.push(filters[key]);
-    }
-  if (filters.file) {
-    clauses.push(`${prefix}id GLOB ?`);
-    bindings.push(filters.file);
-  }
-  if (filters.since) {
-    clauses.push(`${prefix}date>=?`);
-    bindings.push(filters.since);
-  }
-  if (filters.until) {
-    clauses.push(`${prefix}date<=?`);
-    bindings.push(filters.until.slice(0, 10) + "T23:59:59.999Z");
-  }
-  if (filters.person) {
-    // A person record lists every author alias it consolidates.
-    clauses.push(
-      `${prefix}author IN (SELECT a.value FROM documents p, json_each(p.metadata,'$.aliases') a WHERE p.id=? AND p.version=${prefix || "documents."}version)`,
-    );
-    bindings.push(filters.person);
-  }
-  if (filters.label) {
-    clauses.push(`EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE value=?)`);
-    bindings.push(filters.label);
-  }
-  return {
-    sql: clauses.length ? " AND " + clauses.join(" AND ") : "",
-    bindings,
-  };
-}
-
-const MAX_OFFSET = 100_000;
 const MAX_SEED_BYTES = 256 * 1024 * 1024;
 const SEED_CHUNK = 1_000_000;
 const SKIP_KINDS_SQL = [...SKIP_INDEX_KINDS].map((k) => `'${k}'`).join(",");
-const SEARCH_STOP_WORDS = new Set([
-  "a",
-  "about",
-  "after",
-  "all",
-  "also",
-  "an",
-  "and",
-  "any",
-  "are",
-  "as",
-  "at",
-  "be",
-  "because",
-  "been",
-  "before",
-  "being",
-  "between",
-  "both",
-  "but",
-  "by",
-  "can",
-  "could",
-  "did",
-  "do",
-  "does",
-  "each",
-  "few",
-  "for",
-  "from",
-  "had",
-  "has",
-  "have",
-  "how",
-  "if",
-  "in",
-  "into",
-  "is",
-  "it",
-  "its",
-  "just",
-  "like",
-  "many",
-  "may",
-  "might",
-  "more",
-  "most",
-  "much",
-  "must",
-  "no",
-  "not",
-  "now",
-  "of",
-  "on",
-  "only",
-  "or",
-  "other",
-  "our",
-  "out",
-  "over",
-  "own",
-  "same",
-  "shall",
-  "should",
-  "so",
-  "some",
-  "such",
-  "than",
-  "that",
-  "the",
-  "their",
-  "them",
-  "then",
-  "there",
-  "these",
-  "they",
-  "this",
-  "those",
-  "through",
-  "to",
-  "under",
-  "until",
-  "up",
-  "use",
-  "used",
-  "using",
-  "versus",
-  "very",
-  "vs",
-  "was",
-  "we",
-  "were",
-  "what",
-  "when",
-  "where",
-  "which",
-  "while",
-  "who",
-  "why",
-  "will",
-  "with",
-  "would",
-  "you",
-  "your",
-]);
-
-function searchGroupKey(
-  row: { id: string; kind: string; thread?: string },
-  filters: Filters,
-): string {
-  if (!filters.file && row.kind === "drafts") return row.id.replace(/-\d{2}$/, "");
-  if (
-    !filters.thread &&
-    !filters.file &&
-    (row.kind === "threads" || row.kind === "issues" || row.kind === "pulls")
-  )
-    return (row.thread || row.id).replace(/\/details$/, "");
-  return row.id;
-}
-
-export type ChunkHit = {
-  id: string;
-  hash: string;
-  score: number;
-  startLine: number;
-  endLine: number;
-};
-
-function continuation(hasMore: boolean, next: number) {
-  if (!hasMore) return { nextOffset: null as number | null };
-  if (next > MAX_OFFSET)
-    return {
-      nextOffset: null as number | null,
-      truncated: true,
-      reason: `Pagination limit (offset ${MAX_OFFSET}) reached; narrow results with since, until, kind, author, person, thread, state, or label.`,
-    };
-  return { nextOffset: next as number | null };
-}
+const FULL_REBUILD_MS = 7 * 86400_000;
+const PUBLIC_REFRESH_COOLDOWN_MS = 3600_000;
 
 export class Corpus extends DurableObject<Env> {
-  private writer = Semaphore.makeUnsafe(1);
+  private writer = new Gate(1);
   private writing = false;
   private cancelled = new Set<string>();
   private cachedIndexing?: {
@@ -259,14 +55,8 @@ export class Corpus extends DurableObject<Env> {
     indexed: number;
     eligible: number;
   };
-  private cachedRoles?: {
-    version: string;
-    leadership: { name: string; role: string; email?: string; affiliation?: string }[];
-    seedPeople: SeedPerson[];
-    byKey: Map<string, { roles: string[]; affiliation?: string }>;
-    exactAuthors: { author: string; roles: string[] }[];
-    hasMetadataRole: boolean;
-  };
+  private cachedRoles?: RoleIndex;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS documents (
@@ -288,7 +78,7 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS by_reply ON documents(version,replyTo)");
     ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS by_author ON documents(version,author)");
     ctx.storage.sql.exec(
-      "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(version UNINDEXED,id UNINDEXED,title,text)",
+      "CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(title,text,content='documents',content_rowid='rowid')",
     );
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY, job TEXT, task TEXT, done INTEGER DEFAULT 0, UNIQUE(job,task))",
@@ -322,11 +112,15 @@ export class Corpus extends DurableObject<Env> {
       "CREATE TABLE IF NOT EXISTS identity_links (version TEXT, alias TEXT, personId TEXT, PRIMARY KEY(version,alias))",
     );
     ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
+    );
+    ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS seed_blob (job TEXT, part INTEGER, data BLOB, PRIMARY KEY(job,part))",
     );
   }
-  /** Atomic shared daily budget per kind (execute, gather, summary). */
-  reserveExecution(limit: number, kind = "execute") {
+
+  /** Atomic shared daily budget per kind (gather, summary). */
+  reserveExecution(limit: number, kind = "gather") {
     if (!Number.isSafeInteger(limit) || limit < 1) return false;
     const day = new Date().toISOString().slice(0, 10);
     const rows = this.ctx.storage.sql
@@ -370,6 +164,13 @@ export class Corpus extends DurableObject<Env> {
       partial ? 1 : 0,
     );
   }
+  private hasLegacyFts() {
+    return (
+      this.ctx.storage.sql
+        .exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search'")
+        .toArray().length > 0
+    );
+  }
   private active() {
     return this.ctx.storage.sql
       .exec<{ version: string }>("SELECT version FROM publication LIMIT 1")
@@ -379,6 +180,11 @@ export class Corpus extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
     );
+  }
+  private roleIndex(version: string) {
+    if (this.cachedRoles?.version === version) return this.cachedRoles;
+    this.cachedRoles = buildRoleIndex(this.ctx.storage.sql, version);
+    return this.cachedRoles;
   }
   async register(config: CorpusConfig) {
     const value = CorpusConfig.parse(config);
@@ -394,28 +200,171 @@ export class Corpus extends DurableObject<Env> {
       .toArray()
       .map((r) => ({ name: r.name, config: JSON.parse(r.config) }));
   }
-  private cleanStaging(keep?: string) {
+  /** Delete up to `limit` non-active document rows (and their FTS entries) in one short sync txn. */
+  private purgeOldBatch(keep: string, nonFts: Set<string>, limit = 250): boolean {
+    const rows = this.ctx.storage.sql
+      .exec<{ rowid: number; version: string; title: string; text: string }>(
+        "SELECT rowid, version, title, text FROM documents WHERE version != ? LIMIT ?",
+        keep,
+        limit,
+      )
+      .toArray();
+    if (!rows.length) return false;
+    this.ctx.storage.transactionSync(() => {
+      for (const r of rows) {
+        if (!nonFts.has(r.version)) {
+          this.ctx.storage.sql.exec(
+            "INSERT INTO search_fts(search_fts, rowid, title, text) VALUES('delete', ?, ?, ?)",
+            r.rowid,
+            r.title,
+            r.text,
+          );
+        }
+        this.ctx.storage.sql.exec("DELETE FROM documents WHERE rowid=?", r.rowid);
+      }
+    });
+    return rows.length === limit;
+  }
+  private async purgeOldTick(): Promise<boolean> {
+    this.ensurePublication();
+    const keep = this.active() ?? "";
+    const nonFts = new Set((await this.ctx.storage.get<string[]>("non_fts_versions")) ?? []);
+    const startedAt = Date.now();
+    for (let i = 0; i < 4; i++) {
+      const more = this.purgeOldBatch(keep, nonFts, 250);
+      if (!more) {
+        if (nonFts.size) await this.ctx.storage.delete("non_fts_versions");
+        return false;
+      }
+      if (Date.now() - startedAt > 1_500) break;
+    }
+    await this.ctx.storage.setAlarm(Date.now() + 50);
+    return true;
+  }
+  private async cleanStaging(keep?: string): Promise<boolean> {
     const active = keep ?? this.active() ?? "";
+    const nonFts = new Set((await this.ctx.storage.get<string[]>("non_fts_versions")) ?? []);
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM tasks");
-      this.ctx.storage.sql.exec("DELETE FROM documents WHERE version != ?", active);
-      this.ctx.storage.sql.exec("DELETE FROM search WHERE version != ?", active);
       this.ctx.storage.sql.exec("DELETE FROM unit_vectors");
-      this.ctx.storage.sql.exec("DELETE FROM identity_links");
+      this.ctx.storage.sql.exec("DELETE FROM identity_links WHERE version != '_cache'");
       this.ctx.storage.sql.exec("DELETE FROM seed_blob");
     });
+    let more = false;
+    for (let i = 0; i < 2; i++) {
+      more = this.purgeOldBatch(active, nonFts, 250);
+      if (!more) break;
+    }
+    if (!more && nonFts.size) await this.ctx.storage.delete("non_fts_versions");
+    return more;
   }
   private async jobActive(jobId: string) {
     if (this.cancelled.has(jobId)) return false;
     const current = await this.ctx.storage.get<Job>("job");
     return !this.cancelled.has(jobId) && current?.id === jobId && current.state === "running";
   }
-  async start(input: unknown, options?: { publicBudget?: number }) {
-    return Effect.runPromise(
-      this.writer.withPermits(1)(attempt(() => this.startJob(input, options))),
-    );
+  async start(
+    input: unknown,
+    options?: { publicBudget?: number; delta?: boolean; full?: boolean },
+  ) {
+    return this.writer.run(() => this.startJob(input, options));
   }
-  private async startJob(input: unknown, options?: { publicBudget?: number }) {
+  private deltaTasks(config: CorpusConfig, version: string, sinceIso: string): Task[] {
+    const tasks: Task[] = [];
+    const sinceDate = sinceIso.slice(0, 10);
+
+    // 1. Mailing lists via IMAP UID cursor (group's primary list + explicit config.lists).
+    const lists = new Set<string>(config.lists ?? []);
+    if (config.group) {
+      const grp = this.ctx.storage.sql
+        .exec<{ metadata: string }>(
+          "SELECT metadata FROM documents WHERE version=? AND kind='group' LIMIT 1",
+          version,
+        )
+        .toArray()[0];
+      if (grp) {
+        const email = (JSON.parse(grp.metadata) as { list_email?: string }).list_email;
+        const list = email ? String(email).split("@")[0] : "";
+        if (/^[a-z0-9][a-z0-9._-]+$/.test(list)) lists.add(list);
+      }
+    }
+    for (const list of lists) {
+      const row = this.ctx.storage.sql
+        .exec<{ maxUid: number | null; epoch: string | null; latestDate: string | null }>(
+          `SELECT
+             max(CAST(json_extract(metadata, '$.uid') AS INTEGER)) maxUid,
+             max(CAST(json_extract(metadata, '$.uidValidity') AS TEXT)) epoch,
+             max(date) latestDate
+           FROM documents WHERE version=? AND kind='threads' AND id GLOB ?`,
+          version,
+          `threads/${list}/*`,
+        )
+        .one();
+      const mailSince = row.latestDate
+        ? new Date(Math.max(0, Date.parse(row.latestDate) - 86400_000)).toISOString().slice(0, 10)
+        : sinceDate;
+      tasks.push({
+        type: "mail",
+        url: list,
+        data: {
+          since: mailSince,
+          ...(row.maxUid && row.maxUid > 0 ? { after: row.maxUid } : {}),
+          ...(row.epoch ? { epoch: row.epoch } : {}),
+          append: true,
+        },
+      });
+    }
+
+    // 2. GitHub repos updated since watermark (config.repos + repos already gathered in snapshot).
+    const repos = new Set<string>(config.repos ?? []);
+    for (const { id } of this.ctx.storage.sql
+      .exec<{ id: string }>(
+        "SELECT id FROM documents WHERE version=? AND kind IN ('issues','pulls') AND id NOT LIKE '%/comments/%' AND id NOT LIKE '%/details'",
+        version,
+      )
+      .toArray()) {
+      const parts = id.split("/");
+      if (parts.length >= 4) repos.add(`${parts[1]}/${parts[2]}`);
+    }
+    for (const repo of repos) {
+      tasks.push({
+        type: "github",
+        url: `https://api.github.com/repos/${repo}/issues?state=all&since=${encodeURIComponent(sinceIso)}&per_page=100&page=1`,
+        data: { repo },
+      });
+    }
+
+    // 3. Datatracker drafts updated since watermark.
+    if (config.group) {
+      tasks.push({
+        type: "documents",
+        url: api("doc/document", {
+          group__acronym: config.group,
+          type: "draft",
+          time__gte: sinceIso,
+        }),
+      });
+    }
+
+    // 4. Recent draft submissions.
+    if (config.recentDays) {
+      tasks.push({
+        type: "submissions",
+        url: api("submit/submission", {
+          state: "posted",
+          submission_date__gte: sinceDate,
+          order_by: "-id",
+          ...(config.newDraftsOnly ? { rev: "00" } : {}),
+        }),
+      });
+    }
+
+    return tasks;
+  }
+  private async startJob(
+    input: unknown,
+    options?: { publicBudget?: number; delta?: boolean; full?: boolean },
+  ) {
     let config = CorpusConfig.parse(input);
     if (
       !config.group &&
@@ -430,20 +379,65 @@ export class Corpus extends DurableObject<Env> {
     const running = await this.reconcileDeadJob();
     if (running?.state === "running") return { ...running, joined: true };
     this.ensurePublication();
+    const activeVersion = this.active();
     if (options?.publicBudget !== undefined) {
       const finished = Date.parse(running?.finished ?? "");
-      if (this.active() && running?.state === "done" && Date.now() - finished < 86400_000)
-        return { reused: true, ...(await this.status()) };
-      if (
+      if (activeVersion) {
+        // Existing corpora allow 1 refresh/hour without consuming the new-corpus daily creation cap.
+        if (running?.state === "done" && Date.now() - finished < PUBLIC_REFRESH_COOLDOWN_MS)
+          return { reused: true, ...(await this.status()) };
+      } else if (
         !Number.isSafeInteger(options.publicBudget) ||
         options.publicBudget < 1 ||
         !(await corpusClient(this.env, "_registry").reserveExecution(
           options.publicBudget,
           "gather",
         ))
-      )
+      ) {
         throw new Error("Daily shared gather budget reached; existing corpora remain readable.");
+      }
     }
+
+    const lastFull = (await this.ctx.storage.get<number>("last_full_publish")) ?? 0;
+    const sameConfig = running ? JSON.stringify(running.config) === JSON.stringify(config) : false;
+    const canDelta =
+      Boolean(activeVersion) &&
+      !this.hasLegacyFts() &&
+      !options?.full &&
+      sameConfig &&
+      !["rfcs", "groups"].includes(config.name) &&
+      (options?.delta === true || (lastFull > 0 && Date.now() - lastFull < FULL_REBUILD_MS));
+
+    if (canDelta && activeVersion) {
+      const pubRow = this.ctx.storage.sql
+        .exec<{ published: string }>("SELECT published FROM publication LIMIT 1")
+        .toArray()[0];
+      const watermarkMs = Math.max(
+        0,
+        (Date.parse(running?.finished ?? pubRow?.published ?? "") || Date.now() - 3600_000) -
+          300_000,
+      );
+      const dTasks = this.deltaTasks(config, activeVersion, new Date(watermarkMs).toISOString());
+      if (dTasks.length) {
+        const job: Job = {
+          id: crypto.randomUUID(),
+          config,
+          state: "running",
+          started: new Date().toISOString(),
+          completed: 0,
+          delta: true,
+        };
+        this.cancelled.clear();
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("DELETE FROM tasks");
+          for (const task of dTasks) this.enqueue(job.id, task);
+        });
+        await this.ctx.storage.put("job", job);
+        await this.ctx.storage.setAlarm(Date.now() + 1);
+        return job;
+      }
+    }
+
     const bareGroup =
       config.group === config.name &&
       !config.lists?.length &&
@@ -460,7 +454,7 @@ export class Corpus extends DurableObject<Env> {
       !config.rfcs?.length &&
       !config.recentDays;
     const seedName =
-      !this.active() && (bareGroup || bareList || config.name === "groups")
+      !activeVersion && (bareGroup || bareList || config.name === "groups")
         ? config.name === "groups"
           ? "_groups"
           : config.name
@@ -477,7 +471,7 @@ export class Corpus extends DurableObject<Env> {
     const tasks = seed ? [seed] : initialTasks(config);
     if (!tasks.length) throw new Error("No sources configured");
     this.cancelled.clear();
-    this.cleanStaging();
+    await this.cleanStaging();
     this.ctx.storage.transactionSync(() => {
       for (const task of tasks) this.enqueue(job.id, task);
     });
@@ -485,6 +479,7 @@ export class Corpus extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(Date.now() + 1);
     return job;
   }
+
   /** A prebuilt ietf-llm snapshot, when the seed store covers this corpus. */
   private async seedTask(name: string): Promise<Task | undefined> {
     try {
@@ -528,9 +523,7 @@ export class Corpus extends DurableObject<Env> {
         "application/json",
         300,
       );
-      const data = JSON.parse(res.body) as {
-        objects?: { list_email?: string }[];
-      };
+      const data = JSON.parse(res.body) as { objects?: { list_email?: string }[] };
       const email = data.objects?.[0]?.list_email;
       const list = email ? String(email).split("@")[0] : "";
       if (!/^[a-z0-9][a-z0-9._-]+$/.test(list)) return;
@@ -542,11 +535,7 @@ export class Corpus extends DurableObject<Env> {
         .one().d;
       const since =
         latest?.slice(0, 10) ?? new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
-      return {
-        type: "mail",
-        url: list,
-        data: { since, append: true },
-      };
+      return { type: "mail", url: list, data: { since, append: true } };
     } catch {
       return;
     }
@@ -564,7 +553,8 @@ export class Corpus extends DurableObject<Env> {
         finished: new Date().toISOString(),
       };
       this.ensurePublication();
-      this.cleanStaging();
+      if (job.delta) this.ctx.storage.sql.exec("DELETE FROM tasks");
+      else await this.cleanStaging();
       await this.ctx.storage.put("job", failed);
       return failed;
     }
@@ -576,11 +566,7 @@ export class Corpus extends DurableObject<Env> {
    * then stream bounded passes from that immutable verified copy.
    */
   private async seedPass(job: Job, taskId: number, task: Task) {
-    const data = task.data as {
-      sha256: string;
-      done: number;
-      verified?: boolean;
-    };
+    const data = task.data as { sha256: string; done: number; verified?: boolean };
     const passStart = Date.now();
     if (!data.verified) {
       const response = await fetch(publicUrl(task.url), {
@@ -693,7 +679,6 @@ export class Corpus extends DurableObject<Env> {
         if (!(await this.writeDocs(job.id, batch))) return;
         batch = [];
       }
-      // Bound bytes, document count (threads split into many small messages), and wall time per alarm.
       if (budget > 8_000_000 || docsWritten >= 1500 || Date.now() - passStart > 8_000) {
         resumeAt = entry.index + 1;
         break;
@@ -721,34 +706,60 @@ export class Corpus extends DurableObject<Env> {
   }
   private insert(version: string, docs: (Document & { hash: string })[]) {
     for (const d of docs) {
-      // Check PRIMARY KEY(version,id) in O(log N) to avoid O(N) unindexed FTS5 DELETE scans on fresh inserts.
-      const existed =
-        this.ctx.storage.sql
-          .exec("SELECT 1 FROM documents WHERE version=? AND id=?", version, d.id)
-          .toArray().length > 0;
+      const labelsJson = JSON.stringify(d.labels ?? []);
+      const state = d.state ?? "";
+      const prev = this.ctx.storage.sql
+        .exec<{
+          rowid: number;
+          title: string;
+          text: string;
+          hash: string;
+          state: string;
+          labels: string;
+        }>(
+          "SELECT rowid, title, text, hash, state, labels FROM documents WHERE version=? AND id=?",
+          version,
+          d.id,
+        )
+        .toArray()[0];
+      if (
+        prev &&
+        prev.hash === d.hash &&
+        prev.title === d.title &&
+        prev.state === state &&
+        prev.labels === labelsJson
+      )
+        continue;
+      if (prev) {
+        this.ctx.storage.sql.exec(
+          "INSERT INTO search_fts(search_fts, rowid, title, text) VALUES('delete', ?, ?, ?)",
+          prev.rowid,
+          prev.title,
+          prev.text,
+        );
+      }
+      const inserted = this.ctx.storage.sql
+        .exec<{ rowid: number }>(
+          "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING rowid",
+          version,
+          d.id,
+          d.kind,
+          d.title,
+          d.text,
+          d.url,
+          d.date ?? "",
+          d.author ?? "",
+          d.thread ?? "",
+          d.replyTo ?? "",
+          state,
+          labelsJson,
+          JSON.stringify(d.metadata ?? {}),
+          d.hash,
+        )
+        .one();
       this.ctx.storage.sql.exec(
-        "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        version,
-        d.id,
-        d.kind,
-        d.title,
-        d.text,
-        d.url,
-        d.date ?? "",
-        d.author ?? "",
-        d.thread ?? "",
-        d.replyTo ?? "",
-        d.state ?? "",
-        JSON.stringify(d.labels ?? []),
-        JSON.stringify(d.metadata ?? {}),
-        d.hash,
-      );
-      if (existed)
-        this.ctx.storage.sql.exec("DELETE FROM search WHERE version=? AND id=?", version, d.id);
-      this.ctx.storage.sql.exec(
-        "INSERT INTO search VALUES (?,?,?,?)",
-        version,
-        d.id,
+        "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
+        inserted.rowid,
         d.title,
         d.text,
       );
@@ -760,12 +771,6 @@ export class Corpus extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => this.insert(version, hashed));
     return true;
   }
-  /**
-   * Explicit phase state machine run after primary tasks drain:
-   * - seed jobs: undefined -> delta (optional IMAP tail) -> publish
-   * - cold jobs: undefined -> people -> topics -> final -> publish
-   * Returns true while the newly entered phase has queued work.
-   */
   private async advancePhase(job: Job) {
     if (job.seed) {
       if (job.config.group && job.phase !== "delta") {
@@ -805,9 +810,13 @@ export class Corpus extends DurableObject<Env> {
     return true;
   }
   private peopleTasks(version: string): Task[] {
+    // Reuse persisted alias -> personId links so repeat full rebuilds only look up new authors.
     const tasks: Task[] = this.ctx.storage.sql
       .exec<{ author: string }>(
-        "SELECT DISTINCT author FROM documents WHERE version=? AND kind='threads' AND author!='' LIMIT 3000",
+        `SELECT DISTINCT author FROM documents d
+         WHERE d.version=? AND d.kind='threads' AND d.author!=''
+           AND NOT EXISTS (SELECT 1 FROM identity_links l WHERE l.version='_cache' AND l.alias=d.author)
+         LIMIT 3000`,
         version,
       )
       .toArray()
@@ -846,7 +855,7 @@ export class Corpus extends DurableObject<Env> {
     const byLower = new Map(identities.map((i) => [i.alias.toLowerCase(), i.alias]));
     const links = this.ctx.storage.sql
       .exec<{ alias: string; personId: string }>(
-        "SELECT alias, personId FROM identity_links WHERE version=?",
+        "SELECT alias, personId FROM identity_links WHERE version IN (?, '_cache')",
         version,
       )
       .toArray()
@@ -888,7 +897,6 @@ export class Corpus extends DurableObject<Env> {
       await this.writeDocs(version, peopleDocuments(consolidate(identities, links), rolesByKey));
     }
   }
-  /** One unit per mail thread or top-level issue/PR, embedded in batches of 32. */
   private topicTasks(version: string): Task[] {
     if (!this.env.AI) return [];
     const rows = this.ctx.storage.sql
@@ -984,6 +992,7 @@ export class Corpus extends DurableObject<Env> {
   }
   async stop() {
     const job = await this.ctx.storage.get<Job>("job");
+    let moreToPurge = false;
     if (job?.state === "running") {
       this.cancelled.add(job.id);
       await this.ctx.storage.put("job", {
@@ -991,15 +1000,28 @@ export class Corpus extends DurableObject<Env> {
         state: "cancelled",
         finished: new Date().toISOString(),
       });
-      // Clean staging immediately when idle; if an alarm holds the writer lock,
-      // alarm()'s finally block cleans staging once the running pass aborts.
       if (!this.writing) {
         this.ensurePublication();
-        this.cleanStaging();
+        if (job.delta) this.ctx.storage.sql.exec("DELETE FROM tasks");
+        else moreToPurge = await this.cleanStaging();
       }
     }
-    await this.ctx.storage.deleteAlarm();
+    if (moreToPurge) await this.ctx.storage.setAlarm(Date.now() + 50);
+    else await this.ctx.storage.deleteAlarm();
     return this.status();
+  }
+  private async finishDelta(job: Job) {
+    if (!(await this.jobActive(job.id))) return;
+    this.cachedIndexing = undefined;
+    this.cachedRoles = undefined;
+    const now = new Date().toISOString();
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE publication SET published=?", now);
+      this.ctx.storage.sql.exec("DELETE FROM tasks");
+    });
+    await this.ctx.storage.delete("index_cursor");
+    await this.ctx.storage.put("job", { ...job, state: "done", finished: now });
+    if (this.env.VECTORS) await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private async publishJob(job: Job) {
     if (!(await this.jobActive(job.id))) return;
@@ -1013,47 +1035,48 @@ export class Corpus extends DurableObject<Env> {
           : "Gather produced no documents",
       );
     const version = job.id;
+    this.ensurePublication();
+    const prevActive = this.active();
+    const wasLegacy = this.hasLegacyFts();
     this.cachedIndexing = undefined;
     this.cachedRoles = undefined;
+    const now = new Date().toISOString();
     this.ctx.storage.transactionSync(() => {
       this.ensurePublication();
       this.ctx.storage.sql.exec("DELETE FROM publication");
-      this.ctx.storage.sql.exec(
-        "INSERT INTO publication VALUES (?,?)",
-        version,
-        new Date().toISOString(),
-      );
-      this.ctx.storage.sql.exec("DELETE FROM search WHERE version != ?", version);
-      this.ctx.storage.sql.exec("DELETE FROM documents WHERE version != ?", version);
+      this.ctx.storage.sql.exec("INSERT INTO publication VALUES (?,?)", version, now);
+      if (wasLegacy) this.ctx.storage.sql.exec("DROP TABLE IF EXISTS search");
       this.ctx.storage.sql.exec("DELETE FROM tasks");
-      this.ctx.storage.sql.exec("DELETE FROM identity_links");
       this.ctx.storage.sql.exec("DELETE FROM seed_blob");
     });
-    await this.ctx.storage.put("job", {
-      ...job,
-      state: "done",
-      finished: new Date().toISOString(),
-    });
-    if (this.env.VECTORS) await this.ctx.storage.setAlarm(Date.now() + 250);
+    if (wasLegacy && prevActive && prevActive !== version) {
+      const existing = (await this.ctx.storage.get<string[]>("non_fts_versions")) ?? [];
+      if (!existing.includes(prevActive))
+        await this.ctx.storage.put("non_fts_versions", [...existing, prevActive]);
+    }
+    await this.ctx.storage.put("last_full_publish", Date.now());
+    await this.ctx.storage.put("job", { ...job, state: "done", finished: now });
+    const hasOld =
+      this.ctx.storage.sql
+        .exec("SELECT 1 FROM documents WHERE version != ? LIMIT 1", version)
+        .toArray().length > 0;
+    if (hasOld || this.env.VECTORS) await this.ctx.storage.setAlarm(Date.now() + 50);
   }
   async alarm() {
-    return Effect.runPromise(
-      this.writer.withPermits(1)(
-        attempt(async () => {
-          this.writing = true;
-          try {
-            await this.tick();
-          } finally {
-            this.writing = false;
-            const job = await this.ctx.storage.get<Job>("job");
-            if (job?.state === "cancelled" || (job && this.cancelled.has(job.id))) {
-              this.ensurePublication();
-              this.cleanStaging();
-            }
-          }
-        }),
-      ),
-    );
+    return this.writer.run(async () => {
+      this.writing = true;
+      try {
+        await this.tick();
+      } finally {
+        this.writing = false;
+        const job = await this.ctx.storage.get<Job>("job");
+        if (job?.state === "cancelled" || (job && this.cancelled.has(job.id))) {
+          this.ensurePublication();
+          if (job.delta) this.ctx.storage.sql.exec("DELETE FROM tasks");
+          else if (await this.cleanStaging()) await this.ctx.storage.setAlarm(Date.now() + 50);
+        }
+      }
+    });
   }
   private async indexTick(initial: Job | undefined) {
     if (!this.env.VECTORS) return;
@@ -1062,7 +1085,6 @@ export class Corpus extends DurableObject<Env> {
     const startedAt = Date.now();
     const BUDGET_MS = 5_000;
 
-    // 1. Sweep stale vectors first (preserving rows if deleteByIds throws so we retry).
     while (Date.now() - startedAt < BUDGET_MS) {
       if ((await this.ctx.storage.get<Job>("job"))?.state === "running") return;
       const stale = this.ctx.storage.sql
@@ -1092,15 +1114,12 @@ export class Corpus extends DurableObject<Env> {
       }
     }
 
-    // 2. Index active, eligible documents not yet in Vectorize (keyset-paged, 32-chunk batched).
     const corpusName = initial?.config?.name;
     if (!version || !corpusName || this.env.EMBEDDINGS !== "on" || !this.env.AI) return;
 
-    const saved = await this.ctx.storage.get<{
-      version: string;
-      date: string;
-      id: string;
-    }>("index_cursor");
+    const saved = await this.ctx.storage.get<{ version: string; date: string; id: string }>(
+      "index_cursor",
+    );
     let cursor = saved?.version === version ? { date: saved.date, id: saved.id } : undefined;
 
     while (Date.now() - startedAt < BUDGET_MS) {
@@ -1128,7 +1147,6 @@ export class Corpus extends DurableObject<Env> {
         if (saved) await this.ctx.storage.delete("index_cursor");
         return;
       }
-      // Group small documents together to fill 32-chunk Workers AI / Vectorize batches.
       const groups: (IndexableDoc & { date: string })[][] = [];
       let current: (IndexableDoc & { date: string })[] = [];
       let chars = 0;
@@ -1145,7 +1163,6 @@ export class Corpus extends DurableObject<Env> {
 
       const indexBatch = async (docs: (IndexableDoc & { date: string })[]) => {
         const counts = await indexDocuments(this.env, corpusName, docs, (prepared) => {
-          // Record pending chunk counts BEFORE the first Vectorize upsert so mid-batch failures still sweep cleanly.
           for (const doc of docs) {
             this.ctx.storage.sql.exec(
               "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
@@ -1157,7 +1174,6 @@ export class Corpus extends DurableObject<Env> {
           }
           this.cachedIndexing = undefined;
         });
-        // Mark complete only after every chunk batch has been upserted to Vectorize.
         for (const doc of docs) {
           this.ctx.storage.sql.exec(
             "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
@@ -1192,7 +1208,6 @@ export class Corpus extends DurableObject<Env> {
           if (group.length === 1) {
             markFailed(group[0]);
           } else {
-            // Isolate poison-pill documents so one failing doc cannot permanently stall index_cursor.
             for (const doc of group) {
               if (
                 (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
@@ -1227,17 +1242,28 @@ export class Corpus extends DurableObject<Env> {
   private async tick() {
     const initial = await this.ctx.storage.get<Job>("job");
     if (!initial || initial.state !== "running") {
+      if (await this.purgeOldTick()) return;
       await this.indexTick(initial);
       return;
     }
     let job: Job = initial;
+    const targetVersion = job.delta ? this.active() : job.id;
+    if (!targetVersion) {
+      await this.ctx.storage.put("job", {
+        ...job,
+        state: "failed",
+        error: "Delta refresh requires a published snapshot",
+        finished: new Date().toISOString(),
+      });
+      return;
+    }
     const startedAt = Date.now();
     for (let processed = 0; processed < 12; processed++) {
       if (processed > 0 && Date.now() - startedAt > 3500) {
         await this.ctx.storage.setAlarm(Date.now() + 50);
         return;
       }
-      const next: { id: number; task: string } | undefined = this.ctx.storage.sql
+      const next = this.ctx.storage.sql
         .exec<{ id: number; task: string }>(
           "SELECT id,task FROM tasks WHERE job=? AND done=0 ORDER BY id LIMIT 1",
           job.id,
@@ -1245,6 +1271,10 @@ export class Corpus extends DurableObject<Env> {
         .toArray()[0];
       try {
         if (!next) {
+          if (job.delta) {
+            await this.finishDelta(job);
+            return;
+          }
           if (await this.advancePhase(job)) return;
           await this.publishJob(job);
           return;
@@ -1266,13 +1296,8 @@ export class Corpus extends DurableObject<Env> {
               )
             : task.type === "topic-embed"
               ? await this.embedUnits(job.id, task)
-              : await Effect.runPromise(
-                  processTask(task).pipe(
-                    Effect.provideService(Upstream, {
-                      get: (url, accept, ttl) =>
-                        attempt(() => sharedFetch(this.env, url, accept, ttl)),
-                    }),
-                  ),
+              : await processTask(task, (url, accept, ttl) =>
+                  sharedFetch(this.env, url, accept, ttl),
                 );
         const identityLinks: { alias: string; personId: string }[] = [];
         const regularDocs: Document[] = [];
@@ -1280,10 +1305,7 @@ export class Corpus extends DurableObject<Env> {
           if (d.kind === "identity-links") {
             const meta = d.metadata as { alias?: string; personId?: string };
             if (meta?.alias && meta?.personId)
-              identityLinks.push({
-                alias: meta.alias,
-                personId: meta.personId,
-              });
+              identityLinks.push({ alias: meta.alias, personId: meta.personId });
           } else {
             regularDocs.push(d);
           }
@@ -1298,11 +1320,10 @@ export class Corpus extends DurableObject<Env> {
         const current = await this.ctx.storage.get<Job>("job");
         if (current?.id !== job.id || current.state !== "running") return;
         this.ctx.storage.transactionSync(() => {
-          this.insert(job!.id, docs);
+          this.insert(targetVersion, docs);
           for (const link of identityLinks)
             this.ctx.storage.sql.exec(
-              "INSERT OR REPLACE INTO identity_links VALUES (?,?,?)",
-              job!.id,
+              "INSERT OR REPLACE INTO identity_links VALUES ('_cache',?,?)",
               link.alias,
               link.personId,
             );
@@ -1322,7 +1343,6 @@ export class Corpus extends DurableObject<Env> {
         const parsedTask = next ? (JSON.parse(next.task) as Task) : undefined;
         const taskUrl = parsedTask?.url ?? "";
         const optional = Boolean(parsedTask?.data?.optional);
-        // Skip gone sources (404/410) and Cloudflare-challenged Datatracker materials (403); anything else fails the job.
         const skippable =
           next &&
           (/returned (404|410)\b/.test(message) ||
@@ -1332,13 +1352,11 @@ export class Corpus extends DurableObject<Env> {
           job = {
             ...job,
             completed: job.completed + 1,
-            // Speculative probes (fallback GitHub orgs, ietfminutes.org) don't pollute job.skipped on 404/410.
             ...(optional ? {} : { skipped: [...(job.skipped ?? []), taskUrl].slice(0, 100) }),
           };
           await this.ctx.storage.put("job", job);
           continue;
         }
-        // Mail delta before publishing a seed is best-effort: publish the verified seed on IMAP errors.
         if (job.phase === "delta") {
           if (next) this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
           await this.publishJob({
@@ -1348,7 +1366,8 @@ export class Corpus extends DurableObject<Env> {
           return;
         }
         this.ensurePublication();
-        this.cleanStaging();
+        if (job.delta) this.ctx.storage.sql.exec("DELETE FROM tasks");
+        else if (await this.cleanStaging()) await this.ctx.storage.setAlarm(Date.now() + 50);
         await this.ctx.storage.put("job", {
           ...job,
           state: "failed",
@@ -1360,487 +1379,37 @@ export class Corpus extends DurableObject<Env> {
     }
     if (await this.jobActive(job.id)) await this.ctx.storage.setAlarm(Date.now() + 50);
   }
-  private roleIndex(version: string) {
-    if (this.cachedRoles?.version === version) return this.cachedRoles;
-    const byKey = new Map<string, { roles: string[]; affiliation?: string }>();
-    const addKey = (raw: string | undefined, roles: string[], affiliation?: string) => {
-      const k = raw?.trim().toLowerCase();
-      if (!k || (!roles.length && !affiliation)) return;
-      const cur = byKey.get(k);
-      if (cur) {
-        cur.roles = [...new Set([...cur.roles, ...roles])];
-        if (!cur.affiliation && affiliation) cur.affiliation = affiliation;
-      } else {
-        byKey.set(k, { roles: [...new Set(roles)], ...(affiliation ? { affiliation } : {}) });
-      }
-    };
-    const leadership: { name: string; role: string; email?: string; affiliation?: string }[] = [];
-    const seenLeadership = new Set<string>();
-    let seedPeople: SeedPerson[] = [];
 
-    // 1. Seeded digests/people.md (covers all 42 pre-built seed corpora immediately).
-    const seedDigest = this.ctx.storage.sql
-      .exec<{ text: string }>(
-        "SELECT text FROM documents WHERE version=? AND id='digests/people' LIMIT 1",
-        version,
-      )
-      .toArray()[0];
-    if (seedDigest) {
-      const parsed = parseSeedPeopleDigest(seedDigest.text);
-      seedPeople = parsed.people;
-      for (const l of parsed.leadership) {
-        const lk = `${l.role}:${l.name.toLowerCase()}`;
-        if (!seenLeadership.has(lk)) {
-          seenLeadership.add(lk);
-          leadership.push(l);
-        }
-      }
-      for (const p of parsed.people) {
-        addKey(p.name, p.roles, p.affiliation);
-        if (p.email) addKey(p.email, p.roles, p.affiliation);
-      }
-    }
-
-    // 2. Datatracker group/role + doc/documentauthor + consolidated people records (cold-gathered corpora).
-    const dtRolesByPerson = new Map<string, string[]>();
-    const dtRolesByEmail = new Map<string, string[]>();
-    const dtAffByPerson = new Map<string, string>();
-    const dtAffByEmail = new Map<string, string>();
-    const dtRoleRows = this.ctx.storage.sql
-      .exec<{ metadata: string }>(
-        "SELECT metadata FROM documents WHERE version=? AND kind='roles'",
-        version,
-      )
-      .toArray();
-    const dtRawLeadership: { role: string; personId: string; email: string }[] = [];
-    for (const row of dtRoleRows) {
-      const m = JSON.parse(row.metadata) as { name?: string; person?: string; email?: string };
-      const role = m.name ? roleLabel(slug(m.name)) : "";
-      if (!role) continue;
-      const pid = m.person ? slug(m.person) : "";
-      const email = m.email ? slug(m.email).toLowerCase() : "";
-      if (pid) dtRolesByPerson.set(pid, [...new Set([...(dtRolesByPerson.get(pid) ?? []), role])]);
-      if (email) {
-        dtRolesByEmail.set(email, [...new Set([...(dtRolesByEmail.get(email) ?? []), role])]);
-        addKey(email, [role]);
-      }
-      if (["Chair", "Area Director", "Secretary"].includes(role))
-        dtRawLeadership.push({ role, personId: pid, email });
-    }
-    for (const row of this.ctx.storage.sql
-      .exec<{ metadata: string }>(
-        "SELECT metadata FROM documents WHERE version=? AND kind='draft-authors'",
-        version,
-      )
-      .toArray()) {
-      const m = JSON.parse(row.metadata) as {
-        person?: string;
-        email?: string;
-        affiliation?: string;
-      };
-      const pid = m.person ? slug(m.person) : "";
-      const email = m.email ? slug(m.email).toLowerCase() : "";
-      const aff = typeof m.affiliation === "string" ? m.affiliation.trim() : "";
-      if (pid) {
-        dtRolesByPerson.set(pid, [...new Set([...(dtRolesByPerson.get(pid) ?? []), "Author"])]);
-        if (aff && !dtAffByPerson.has(pid)) dtAffByPerson.set(pid, aff);
-      }
-      if (email) {
-        dtRolesByEmail.set(email, [...new Set([...(dtRolesByEmail.get(email) ?? []), "Author"])]);
-        if (aff && !dtAffByEmail.has(email)) dtAffByEmail.set(email, aff);
-        addKey(email, ["Author"], aff || undefined);
-      }
-    }
-    const nameByPersonId = new Map<string, string>();
-    const nameByEmail = new Map<string, string>();
-    for (const row of this.ctx.storage.sql
-      .exec<{ title: string; metadata: string }>(
-        "SELECT title, metadata FROM documents WHERE version=? AND kind='people'",
-        version,
-      )
-      .toArray()) {
-      const m = JSON.parse(row.metadata) as {
-        personId?: string | null;
-        aliases?: string[];
-        emails?: string[];
-        github?: string[];
-        roles?: string[];
-      };
-      if (m.personId) nameByPersonId.set(m.personId, row.title);
-      for (const e of m.emails ?? []) nameByEmail.set(e.toLowerCase(), row.title);
-      const roles = new Set<string>(m.roles ?? []);
-      let aff: string | undefined;
-      if (m.personId) {
-        for (const r of dtRolesByPerson.get(m.personId) ?? []) roles.add(r);
-        aff = dtAffByPerson.get(m.personId);
-      }
-      for (const e of m.emails ?? []) {
-        const el = e.toLowerCase();
-        for (const r of dtRolesByEmail.get(el) ?? []) roles.add(r);
-        if (!aff) aff = dtAffByEmail.get(el);
-      }
-      const list = [...roles];
-      if (!list.length && !aff) continue;
-      addKey(row.title, list, aff);
-      for (const a of m.aliases ?? []) addKey(a, list, aff);
-      for (const e of m.emails ?? []) addKey(e, list, aff);
-      for (const g of m.github ?? []) addKey(g, list, aff);
-    }
-    for (const entry of dtRawLeadership) {
-      const name =
-        (entry.personId && nameByPersonId.get(entry.personId)) ||
-        (entry.email && nameByEmail.get(entry.email)) ||
-        entry.email ||
-        entry.personId;
-      if (!name) continue;
-      const lk = `${entry.role}:${name.toLowerCase()}`;
-      if (!seenLeadership.has(lk)) {
-        seenLeadership.add(lk);
-        leadership.push({ name, role: entry.role, ...(entry.email ? { email: entry.email } : {}) });
-      }
-    }
-
-    // Pre-resolve exact document author strings once per snapshot so role filters hit by_author index.
-    const exactAuthors: { author: string; roles: string[] }[] = [];
-    for (const { author } of this.ctx.storage.sql
-      .exec<{ author: string }>(
-        "SELECT DISTINCT author FROM documents WHERE version=? AND author!=''",
-        version,
-      )
-      .toArray()) {
-      const found = new Set<string>();
-      const checkAuthor = (k: string | undefined) => {
-        if (!k) return;
-        const hit = byKey.get(k.trim().toLowerCase());
-        if (hit) for (const r of hit.roles) found.add(r);
-      };
-      checkAuthor(author);
-      checkAuthor(mailAddress(author));
-      checkAuthor(
-        author
-          .replace(/<[^>]*>\s*$/, "")
-          .replace(/\s+via\s+.*$/i, "")
-          .replace(/["']/g, "")
-          .trim(),
-      );
-      if (found.size) exactAuthors.push({ author, roles: [...found] });
-    }
-    const hasMetadataRole =
-      this.ctx.storage.sql
-        .exec(
-          `SELECT 1 FROM documents WHERE version=? AND instr(metadata, '"role":')>0 LIMIT 1`,
-          version,
-        )
-        .toArray().length > 0;
-
-    this.cachedRoles = { version, leadership, seedPeople, byKey, exactAuthors, hasMetadataRole };
-    return this.cachedRoles;
+  private requireActive() {
+    this.ensurePublication();
+    const version = this.active();
+    if (!version) throw new Error("No published snapshot; inspect gather_status");
+    return version;
   }
-  private lookupRoles(version: string, author: string, metadata?: Record<string, unknown>) {
-    const idx = this.roleIndex(version);
-    const roles = new Set<string>();
-    let affiliation: string | undefined;
-    if (Array.isArray(metadata?.roles))
-      for (const r of metadata.roles) if (typeof r === "string") roles.add(r);
-    if (typeof metadata?.role === "string" && metadata.role)
-      for (const r of roleTagsFromText(metadata.role)) roles.add(r);
-    const check = (k: string | undefined) => {
-      if (!k) return;
-      const hit = idx.byKey.get(k.trim().toLowerCase());
-      if (!hit) return;
-      for (const r of hit.roles) roles.add(r);
-      if (!affiliation && hit.affiliation) affiliation = hit.affiliation;
-    };
-    if (author) {
-      check(author);
-      check(mailAddress(author));
-      const cleanName = author
-        .replace(/<[^>]*>\s*$/, "")
-        .replace(/\s+via\s+.*$/i, "")
-        .replace(/["']/g, "")
-        .trim();
-      check(cleanName);
-    }
-    return { roles: [...roles], affiliation };
-  }
-  private attachRoles<
-    T extends { kind: string; author?: string; title?: string; metadata?: Record<string, unknown> },
-  >(version: string, item: T): T & { roles?: string[]; affiliation?: string } {
-    if (!["threads", "issues", "pulls", "people"].includes(item.kind)) return item;
-    const key = item.kind === "people" ? (item.title ?? "") : (item.author ?? "");
-    const { roles, affiliation } = this.lookupRoles(version, key, item.metadata);
-    return {
-      ...item,
-      ...(roles.length ? { roles } : {}),
-      ...(affiliation ? { affiliation } : {}),
-    };
-  }
-  private whereWithRole(version: string, filters: Filters, prefix = "") {
-    const base = where(filters, prefix);
-    if (!filters.role) return base;
-    const needle = filters.role.trim().toLowerCase();
-    const idx = this.roleIndex(version);
-    const authors = idx.exactAuthors
-      .filter((a) => a.roles.some((r) => r.toLowerCase().includes(needle)))
-      .map((a) => a.author)
-      .slice(0, 200);
-    const titleKeys: string[] = [];
-    for (const [k, v] of idx.byKey) {
-      if (v.roles.some((r) => r.toLowerCase().includes(needle))) titleKeys.push(k);
-    }
-    const keys = titleKeys.slice(0, 200);
-    const parts: string[] = [];
-    const bindings: (string | number)[] = [...base.bindings];
-    if (authors.length) {
-      parts.push(`${prefix}author IN (${authors.map(() => "?").join(",")})`);
-      bindings.push(...authors);
-    }
-    if (keys.length) {
-      parts.push(
-        `(${prefix}kind='people' AND lower(${prefix}title) IN (${keys.map(() => "?").join(",")}))`,
-      );
-      bindings.push(...keys);
-    }
-    if (idx.hasMetadataRole) {
-      parts.push(`instr(lower(coalesce(json_extract(${prefix}metadata,'$.role'),'')), ?)>0`);
-      bindings.push(needle);
-    }
-    parts.push(
-      `(${prefix}labels != '[]' AND EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE instr(lower(value), ?)>0))`,
-    );
-    bindings.push(needle);
-    return {
-      sql: `${base.sql} AND (${parts.join(" OR ")})`,
-      bindings,
-    };
-  }
-  /**
-   * Paginated structured query. Pass `chars = 0` for catalogue reads to avoid
-   * materializing document bodies in SQLite or over DO RPC; pass `chars > 0`
-   * to slice text inside SQLite.
-   */
   query(filters: Filters = {}, chars?: number) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const clause = this.whereWithRole(version, filters);
-    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
-    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const order = filters.sort === "recent" ? "date DESC, id DESC" : "date, id";
-    if (chars !== undefined) {
-      const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
-      const textExpr =
-        cap === 0
-          ? "'' text, (length(text) > 0) partial"
-          : "substr(text, 1, ?) text, (length(text) > ?) partial";
-      const rows = this.ctx.storage.sql
-        .exec<Stored & { partial: number }>(
-          `SELECT version,id,kind,title,${textExpr},url,date,author,thread,replyTo,state,labels,metadata,hash
-           FROM documents WHERE version=?${clause.sql} ORDER BY ${order} LIMIT ? OFFSET ?`,
-          ...(cap === 0 ? [] : [cap, cap]),
-          version,
-          ...clause.bindings,
-          limit + 1,
-          offset,
-        )
-        .toArray();
-      return {
-        items: rows
-          .slice(0, limit)
-          .map((row) =>
-            this.attachRoles(version, { ...unpack(row), partial: Boolean(row.partial) }),
-          ),
-        ...continuation(rows.length > limit, offset + limit),
-        version,
-      };
-    }
-    const rows = this.ctx.storage.sql
-      .exec<Stored>(
-        `SELECT * FROM documents WHERE version=?${clause.sql} ORDER BY ${order} LIMIT ? OFFSET ?`,
-        version,
-        ...clause.bindings,
-        limit + 1,
-        offset,
-      )
-      .toArray();
-    return {
-      items: rows.slice(0, limit).map((row) => this.attachRoles(version, unpack(row))),
-      ...continuation(rows.length > limit, offset + limit),
-      version,
-    };
+    const version = this.requireActive();
+    return queryDocs(this.ctx.storage.sql, version, this.roleIndex(version), filters, chars);
   }
-  /**
-   * Single-RPC case-insensitive literal substring search: computes total scanned
-   * denominator, total match count, and bounded excerpts inside SQLite without
-   * shipping full document bodies over DO RPC.
-   */
   grep(pattern: string, filters: Filters = {}) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const base = this.whereWithRole(version, { ...filters, contains: undefined });
-    const scanned = this.ctx.storage.sql
-      .exec<{ n: number }>(
-        `SELECT count(*) n FROM documents WHERE version=?${base.sql}`,
-        version,
-        ...base.bindings,
-      )
-      .one().n;
-    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
-    const offset = Math.max(0, Math.min(100_000, filters.offset ?? 0));
-    const needle = pattern.toLowerCase();
-    // Pre-filter short ASCII literals with SQLite LIKE (capped <=48 bytes to stay under DO SQLite's 50-byte LIKE limit).
-    const ascii = needle.length > 0 && [...needle].every((ch) => ch.charCodeAt(0) < 128);
-    const rawLike = ascii ? `%${needle.replace(/[\\%_]/g, "\\$&")}%` : undefined;
-    const likeExpr = rawLike && rawLike.length <= 48 ? rawLike : undefined;
-    const preSql = likeExpr ? " AND text LIKE ? ESCAPE '\\'" : "";
-    const preBind = likeExpr ? [likeExpr] : [];
-    const rows = this.ctx.storage.sql
-      .exec<{ id: string; url: string; excerpt: string; hits: number }>(
-        `SELECT id, url, substr(text, max(1, pos - 150), ?) excerpt, count(*) OVER() hits
-         FROM (
-           SELECT id, url, text, date, instr(lower(text), ?) pos
-           FROM documents
-           WHERE version=?${base.sql}${preSql}
-         )
-         WHERE pos > 0
-         ORDER BY date, id
-         LIMIT ? OFFSET ?`,
-        needle.length + 450,
-        needle,
-        version,
-        ...base.bindings,
-        ...preBind,
-        limit + 1,
-        offset,
-      )
-      .toArray();
-    const matches =
-      rows.length > 0
-        ? rows[0].hits
-        : offset === 0
-          ? 0
-          : this.ctx.storage.sql
-              .exec<{ n: number }>(
-                `SELECT count(*) n FROM documents WHERE version=?${base.sql}${preSql} AND instr(lower(text), ?)>0`,
-                version,
-                ...base.bindings,
-                ...preBind,
-                needle,
-              )
-              .one().n;
-    return {
-      scanned,
-      matches,
-      version,
-      ...continuation(rows.length > limit, offset + limit),
-      items: rows.slice(0, limit).map(({ id, url, excerpt }) => ({
-        id,
-        url,
-        excerpt,
-      })),
-    };
+    const version = this.requireActive();
+    return grepDocs(this.ctx.storage.sql, version, this.roleIndex(version), pattern, filters);
   }
-  /**
-   * Linear-time (RE2) regex scan over published records, advancing through
-   * batches until `limit` matching records are collected or the byte/time
-   * budget is hit. `nextOffset` resumes at the exact next unscanned record.
-   */
   scan(pattern: string, ignoreCase: boolean, filters: Filters = {}) {
-    let re: RE2JS;
-    try {
-      re = RE2JS.compile(pattern, RE2JS.MULTILINE | (ignoreCase ? RE2JS.CASE_INSENSITIVE : 0));
-    } catch (error) {
-      throw new Error(`Invalid regex: ${(error as Error).message}`);
-    }
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const base = this.whereWithRole(version, { ...filters, contains: undefined });
-    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const maxMatches = Math.max(1, Math.min(200, filters.limit ?? 50));
-    const total = this.ctx.storage.sql
-      .exec<{ n: number }>(
-        `SELECT count(*) n FROM documents WHERE version=?${base.sql}`,
-        version,
-        ...base.bindings,
-      )
-      .one().n;
-    const BATCH = 100;
-    const MAX_BYTES = 8_000_000;
-    const MAX_MS = 1_500;
-    const startedAt = Date.now();
-    const items = [];
-    let scanned = 0,
-      bytes = 0;
-    scanLoop: while (
-      offset + scanned < total &&
-      items.length < maxMatches &&
-      bytes < MAX_BYTES &&
-      (scanned === 0 || Date.now() - startedAt < MAX_MS)
-    ) {
-      const rows = this.ctx.storage.sql
-        .exec<Pick<Stored, "id" | "url" | "title" | "date" | "text">>(
-          `SELECT id,url,title,date,text FROM documents WHERE version=?${base.sql} ORDER BY date,id LIMIT ? OFFSET ?`,
-          version,
-          ...base.bindings,
-          BATCH,
-          offset + scanned,
-        )
-        .toArray();
-      if (!rows.length) break;
-      for (const d of rows) {
-        if (scanned > 0 && (bytes >= MAX_BYTES || Date.now() - startedAt >= MAX_MS)) break scanLoop;
-        scanned++;
-        bytes += d.text.length;
-        const m = re.matcher(d.text);
-        const hits: { line: number; text: string }[] = [];
-        let line = 1,
-          counted = 0;
-        while (hits.length < 5 && m.find()) {
-          const start = m.start();
-          for (
-            let i = d.text.indexOf("\n", counted);
-            i !== -1 && i < start;
-            i = d.text.indexOf("\n", i + 1)
-          ) {
-            line++;
-            counted = i + 1;
-          }
-          const from = d.text.lastIndexOf("\n", start - 1) + 1;
-          const end = d.text.indexOf("\n", m.end());
-          hits.push({
-            line,
-            text: d.text.slice(from, Math.min(end < 0 ? d.text.length : end, from + 400)),
-          });
-        }
-        if (hits.length) {
-          items.push({
-            id: d.id,
-            url: d.url,
-            title: d.title,
-            date: d.date,
-            hits,
-          });
-          if (items.length >= maxMatches) break scanLoop;
-        }
-      }
-      if (rows.length < BATCH) break;
-    }
-    const next = offset + scanned;
-    return {
-      items,
-      scanned,
-      total,
-      ...continuation(next < total, next),
+    const version = this.requireActive();
+    return scanDocs(
+      this.ctx.storage.sql,
       version,
-    };
+      this.roleIndex(version),
+      pattern,
+      ignoreCase,
+      filters,
+    );
   }
   count(filters: Filters = {}) {
     this.ensurePublication();
     const version = this.active();
     if (!version) throw new Error("No published snapshot");
-    const clause = this.whereWithRole(version, filters);
+    const clause = whereWithRole(this.roleIndex(version), filters);
     return {
       count: this.ctx.storage.sql
         .exec<{ n: number }>(
@@ -1862,447 +1431,36 @@ export class Corpus extends DurableObject<Env> {
         id,
       )
       .toArray()[0];
-    return row ? this.attachRoles(version, { ...unpack(row), version: row.version }) : null;
-  }
-  getBatch(ids: string[]) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const unique = [...new Set(ids)].slice(0, 20);
-    if (!unique.length) return [];
-    const placeholders = unique.map(() => "?").join(",");
-    return this.ctx.storage.sql
-      .exec<Stored>(
-        `SELECT * FROM documents WHERE version=? AND id IN (${placeholders})`,
-        version,
-        ...unique,
-      )
-      .toArray()
-      .map((row) => ({ ...unpack(row), version: row.version }));
+    return row
+      ? attachRoles(this.roleIndex(version), { ...unpack(row), version: row.version })
+      : null;
   }
   labels(filters: Filters = {}) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const clause = where({ ...filters, kind: "issues" });
-    const limit = Math.max(1, Math.min(200, filters.limit ?? 100));
-    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const rows = this.ctx.storage.sql
-      .exec<{ label: string; count: number }>(
-        `SELECT j.value label, count(*) count
-         FROM documents, json_each(documents.labels) j
-         WHERE documents.version=?${clause.sql}
-         GROUP BY j.value
-         ORDER BY count DESC, label ASC
-         LIMIT ? OFFSET ?`,
-        version,
-        ...clause.bindings,
-        limit + 1,
-        offset,
-      )
-      .toArray();
-    return {
-      labels: rows.slice(0, limit),
-      ...continuation(rows.length > limit, offset + limit),
-      version,
-    };
+    return listLabels(this.ctx.storage.sql, this.requireActive(), filters);
   }
   threads(filters: Filters = {}) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const clause = this.whereWithRole(version, { ...filters, kind: "threads" });
-    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
-    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const minMessages = Math.max(1, Math.min(10_000, filters.min_messages ?? 1));
-    const orderBy =
-      filters.sort === "oldest"
-        ? "firstDate ASC, threadKey ASC"
-        : filters.sort === "messages"
-          ? "messages DESC, lastDate DESC, threadKey ASC"
-          : filters.sort === "participants"
-            ? "participants DESC, lastDate DESC, threadKey ASC"
-            : "lastDate DESC, threadKey DESC";
-    const rows = this.ctx.storage.sql
-      .exec<{
-        threadKey: string;
-        firstMeta: string;
-        messages: number;
-        participants: number;
-        firstDate: string;
-        lastDate: string;
-      }>(
-        `SELECT
-           CASE WHEN thread != '' THEN thread ELSE id END AS threadKey,
-           min((CASE WHEN date != '' THEN date ELSE '9999' END) || char(0) || id || char(0) || url || char(0) || title) AS firstMeta,
-           count(*) AS messages,
-           count(DISTINCT CASE WHEN author != '' THEN author END) AS participants,
-           min(date) AS firstDate,
-           max(date) AS lastDate
-         FROM documents
-         WHERE version=?${clause.sql}
-         GROUP BY threadKey
-         HAVING count(*) >= ?
-         ORDER BY ${orderBy}
-         LIMIT ? OFFSET ?`,
-        version,
-        ...clause.bindings,
-        minMessages,
-        limit + 1,
-        offset,
-      )
-      .toArray();
-    return {
-      items: rows.slice(0, limit).map((r) => {
-        const [, firstId = "", url = "", ...subjectParts] = r.firstMeta.split("\0");
-        return {
-          thread: r.threadKey,
-          subject: subjectParts.join("\0"),
-          messages: r.messages,
-          participants: r.participants,
-          firstDate: r.firstDate,
-          lastDate: r.lastDate,
-          firstId,
-          url,
-        };
-      }),
-      ...continuation(rows.length > limit, offset + limit),
-      version,
-    };
+    const version = this.requireActive();
+    return listThreads(this.ctx.storage.sql, version, this.roleIndex(version), filters);
   }
-  /**
-   * Return the full transitive reply sub-thread (or entire thread when passed a thread key,
-   * include_thread=true, or when an older seeded snapshot lacks replyTo edges), chronologically.
-   */
   replies(messageId: string, filters: Filters = {}) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const limit = Math.max(1, Math.min(100, filters.limit ?? 20));
-    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const BODY_CAP = 4000;
-    const raw = messageId.trim();
-
-    // Resolve anchor by exact id, suffix '/<raw>' (avoids SQLite's 50-byte LIKE cap), metadata.messageId, or thread key.
-    let anchor = this.ctx.storage.sql
-      .exec<Stored>(
-        `SELECT * FROM documents WHERE version=? AND (id=? OR (kind='threads' AND (substr(id, -length(?) - 1) = '/' || ? OR json_extract(metadata,'$.messageId')=?))) LIMIT 1`,
-        version,
-        raw,
-        raw,
-        raw,
-        raw,
-      )
-      .toArray()[0];
-    let passedThread = false;
-    let threadKey = anchor ? anchor.thread || anchor.id : "";
-    if (!anchor) {
-      const byThread = this.ctx.storage.sql
-        .exec<Stored>(
-          "SELECT * FROM documents WHERE version=? AND kind='threads' AND thread=? ORDER BY date ASC, id ASC LIMIT 1",
-          version,
-          raw,
-        )
-        .toArray()[0];
-      if (byThread) {
-        anchor = byThread;
-        threadKey = raw;
-        passedThread = true;
-      }
-    }
-    if (!anchor) {
-      return {
-        items: [],
-        total: 0,
-        threadMessages: 0,
-        mode: "not_found" as const,
-        ...continuation(false, 0),
-        version,
-      };
-    }
-
-    const threadRows = this.ctx.storage.sql
-      .exec<Stored>(
-        `SELECT * FROM documents WHERE version=? AND kind='threads' AND (thread=? OR id=?) ORDER BY date ASC, id ASC`,
-        version,
-        threadKey,
-        threadKey,
-      )
-      .toArray();
-    const unpacked = threadRows.map(unpack);
-    const idForKey = new Map<string, string>();
-    for (const d of unpacked) {
-      idForKey.set(d.id, d.id);
-      const slash = d.id.lastIndexOf("/");
-      if (slash > 0) idForKey.set(d.id.slice(slash + 1), d.id);
-      const mid = typeof d.metadata.messageId === "string" ? d.metadata.messageId : "";
-      if (mid) idForKey.set(mid, d.id);
-    }
-    const children = new Map<string, string[]>();
-    let edgeCount = 0;
-    for (const d of unpacked) {
-      if (!d.replyTo) continue;
-      const parent = idForKey.get(d.replyTo) ?? d.replyTo;
-      if (parent === d.id) continue;
-      edgeCount++;
-      const list = children.get(parent);
-      if (list) list.push(d.id);
-      else children.set(parent, [d.id]);
-    }
-
-    const wholeThread = Boolean(passedThread || filters.include_thread || edgeCount === 0);
-    let selected: typeof unpacked;
-    let mode: "reply_tree" | "whole_thread";
-    if (wholeThread) {
-      selected = unpacked;
-      mode = "whole_thread";
-    } else {
-      const visited = new Set<string>();
-      const queue = [anchor.id];
-      const anchorMid =
-        typeof JSON.parse(anchor.metadata).messageId === "string"
-          ? (JSON.parse(anchor.metadata).messageId as string)
-          : "";
-      if (anchorMid && anchorMid !== anchor.id) queue.push(anchorMid);
-      while (queue.length) {
-        const cur = queue.shift()!;
-        for (const childId of children.get(cur) ?? []) {
-          if (!visited.has(childId) && childId !== anchor.id) {
-            visited.add(childId);
-            queue.push(childId);
-          }
-        }
-      }
-      selected = unpacked.filter((d) => visited.has(d.id));
-      mode = "reply_tree";
-    }
-
-    if (filters.role) {
-      const needle = filters.role.trim().toLowerCase();
-      selected = selected.filter((d) =>
-        this.lookupRoles(version, d.author, d.metadata).roles.some((r) =>
-          r.toLowerCase().includes(needle),
-        ),
-      );
-    }
-    if (filters.author) {
-      const needle = filters.author.trim().toLowerCase();
-      selected = selected.filter((d) => d.author.toLowerCase().includes(needle));
-    }
-    if (filters.since) selected = selected.filter((d) => d.date >= filters.since!);
-    if (filters.until) {
-      const u = filters.until.slice(0, 10) + "T23:59:59.999Z";
-      selected = selected.filter((d) => d.date <= u);
-    }
-
-    const page = selected.slice(offset, offset + limit).map((d) => {
-      const truncated = d.text.length > BODY_CAP;
-      return this.attachRoles(version, {
-        ...d,
-        text: truncated ? d.text.slice(0, BODY_CAP) : d.text,
-        partial: truncated,
-      });
-    });
-    const anchorInfo = this.attachRoles(version, unpack(anchor));
-    return {
-      anchor: {
-        id: anchorInfo.id,
-        title: anchorInfo.title,
-        author: anchorInfo.author,
-        date: anchorInfo.date,
-        url: anchorInfo.url,
-        ...(anchorInfo.roles ? { roles: anchorInfo.roles } : {}),
-        ...(anchorInfo.affiliation ? { affiliation: anchorInfo.affiliation } : {}),
-      },
-      thread: threadKey,
-      mode,
-      total: selected.length,
-      threadMessages: unpacked.length,
-      items: page,
-      ...continuation(offset + limit < selected.length, offset + limit),
-      version,
-    };
+    const version = this.requireActive();
+    return findReplies(this.ctx.storage.sql, version, this.roleIndex(version), messageId, filters);
   }
-  /** Consolidated people catalogue (supports both gathered people records and seeded digests/people.md). */
   people(filters: Filters = {}) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
-    const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
-    const hasNative =
-      this.ctx.storage.sql
-        .exec<{ n: number }>(
-          "SELECT count(*) n FROM documents WHERE version=? AND kind='people'",
-          version,
-        )
-        .one().n > 0;
-    if (hasNative) {
-      const clause = this.whereWithRole(version, { ...filters, kind: "people" });
-      const rows = this.ctx.storage.sql
-        .exec<Stored>(
-          `SELECT version,id,kind,title,'' text,url,date,author,thread,replyTo,state,labels,metadata,hash
-           FROM documents WHERE version=?${clause.sql}`,
-          version,
-          ...clause.bindings,
-        )
-        .toArray()
-        .map((row) => {
-          const item = this.attachRoles(version, unpack(row));
-          const { text: _t, ...rest } = item;
-          const m = rest.metadata as {
-            automated?: boolean;
-            emails?: string[];
-            aliases?: string[];
-            records?: number;
-          };
-          const automated =
-            Boolean(m.automated) || isAutomatedIdentity(rest.title, m.emails, m.aliases);
-          const records = typeof m.records === "number" ? m.records : 0;
-          return { item: rest, automated, records };
-        });
-      rows.sort(
-        (a, b) =>
-          Number(a.automated) - Number(b.automated) ||
-          b.records - a.records ||
-          a.item.title.localeCompare(b.item.title),
-      );
-      return {
-        items: rows.slice(offset, offset + limit).map((r) => r.item),
-        ...continuation(offset + limit < rows.length, offset + limit),
-        version,
-      };
-    }
-    const idx = this.roleIndex(version);
-    if (!idx.seedPeople.length) {
-      return {
-        items: [],
-        ...continuation(false, 0),
-        version,
-        reason: "no_people_records" as const,
-        note: "This corpus has no consolidated people records; filter by author instead.",
-      };
-    }
-    let rows = idx.seedPeople;
-    if (filters.contains) {
-      const q = filters.contains.trim().toLowerCase();
-      rows = rows.filter(
-        (p) =>
-          p.name.toLowerCase().includes(q) ||
-          (p.email?.toLowerCase().includes(q) ?? false) ||
-          (p.affiliation?.toLowerCase().includes(q) ?? false) ||
-          (p.documents?.toLowerCase().includes(q) ?? false),
-      );
-    }
-    if (filters.role) {
-      const q = filters.role.trim().toLowerCase();
-      rows = rows.filter((p) => p.roles.some((r) => r.toLowerCase().includes(q)));
-    }
-    rows = [...rows].sort(
-      (a, b) =>
-        Number(isAutomatedIdentity(a.name, a.email ? [a.email] : [])) -
-        Number(isAutomatedIdentity(b.name, b.email ? [b.email] : [])),
-    );
-    const page = rows.slice(offset, offset + limit).map((p) => ({
-      id: `people/${p.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-      kind: "people",
-      title: p.name,
-      roles: p.roles,
-      ...(p.affiliation ? { affiliation: p.affiliation } : {}),
-      ...(p.email ? { email: p.email } : {}),
-      ...(p.documents ? { documents: p.documents } : {}),
-    }));
-    return {
-      items: page,
-      ...continuation(offset + limit < rows.length, offset + limit),
-      version,
-      source: "digests/people",
-    };
+    const version = this.requireActive();
+    return listPeople(this.ctx.storage.sql, version, this.roleIndex(version), filters);
   }
   search(query: string, filters: Filters = {}, chars = 1200) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const rawTokens = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 30) ?? [];
-    if (!rawTokens.length) return { items: [], mode: "lexical" };
-    const meaningful = rawTokens.filter((t) => !SEARCH_STOP_WORDS.has(t.toLowerCase()));
-    const tokens = meaningful.length ? meaningful : rawTokens;
-    const clause = this.whereWithRole(version, filters, "documents.");
-    const limit = Math.min(100, filters.limit ?? 20);
-    const pool = Math.min(200, Math.max(limit * 3, 40));
-    const cap = Math.max(0, Math.min(20_000, Math.floor(chars)));
-    const textExpr =
-      cap === 0
-        ? "'' text, (length(documents.text) > 0) partial"
-        : "substr(documents.text, 1, ?) text, (length(documents.text) > ?) partial";
-    const runFts = (expr: string, maxRows: number) =>
-      this.ctx.storage.sql
-        .exec<Stored & { score: number; partial: number }>(
-          `SELECT documents.version,documents.id,documents.kind,documents.title,${textExpr},documents.url,documents.date,documents.author,documents.thread,documents.replyTo,documents.state,documents.labels,documents.metadata,documents.hash,bm25(search, 0, 0, 5.0, 1.0) score
-           FROM search JOIN documents USING(version,id)
-           WHERE search MATCH ? AND documents.version=?${clause.sql} ORDER BY score LIMIT ?`,
-          ...(cap === 0 ? [] : [cap, cap]),
-          expr,
-          version,
-          ...clause.bindings,
-          maxRows,
-        )
-        .toArray();
-    // Prefer documents matching all tokens; fall back to OR sorted by distinct term coverage then BM25.
-    const andRows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), pool);
-    const andIds = new Set(andRows.map((r) => r.id));
-    const rows = [...andRows];
-    if (tokens.length > 1 && rows.length < pool) {
-      const lowerTokens = [...new Set(tokens.map((t) => t.toLowerCase()))];
-      const orRows = runFts(tokens.map((t) => `"${t}"`).join(" OR "), Math.min(200, pool * 2))
-        .filter((r) => !andIds.has(r.id))
-        .map((r) => {
-          const hay = `${r.title}\n${r.text}`.toLowerCase();
-          let matched = 0;
-          for (const tok of lowerTokens) if (hay.includes(tok)) matched++;
-          return { row: r, matched };
-        })
-        .sort((a, b) => b.matched - a.matched || a.row.score - b.row.score);
-      for (const { row } of orRows) {
-        rows.push(row);
-        if (rows.length >= pool) break;
-      }
-    }
-    type SearchItem = ReturnType<typeof unpack> & {
-      roles?: string[];
-      affiliation?: string;
-      score: number;
-      partial: boolean;
-      threadHits?: number;
-      allTerms?: boolean;
-    };
-    const byGroup = new Map<string, { item: SearchItem; count: number }>();
-    const items: SearchItem[] = [];
-    for (const row of rows) {
-      const key = searchGroupKey(row, filters);
-      const existing = byGroup.get(key);
-      if (existing) {
-        if (row.kind !== "drafts") {
-          existing.count++;
-          existing.item.threadHits = existing.count;
-        }
-        continue;
-      }
-      if (items.length >= limit) continue;
-      const item: SearchItem = this.attachRoles(version, {
-        ...unpack(row),
-        score: -row.score,
-        partial: Boolean(row.partial),
-        ...(andIds.has(row.id) ? { allTerms: true } : {}),
-      });
-      byGroup.set(key, { item, count: 1 });
-      items.push(item);
-    }
-    return {
-      items,
-      mode: "lexical",
-      exhaustive: false,
-    };
+    const version = this.requireActive();
+    return searchDocs(
+      this.ctx.storage.sql,
+      version,
+      this.roleIndex(version),
+      this.hasLegacyFts(),
+      query,
+      filters,
+      chars,
+    );
   }
   private indexingStats(version: string | undefined) {
     if (!version) return { indexed: 0, eligible: 0 };
@@ -2318,10 +1476,7 @@ export class Corpus extends DurableObject<Env> {
       this.cachedIndexing.docs === docs &&
       this.cachedIndexing.vecs === vecs
     )
-      return {
-        indexed: this.cachedIndexing.indexed,
-        eligible: this.cachedIndexing.eligible,
-      };
+      return { indexed: this.cachedIndexing.indexed, eligible: this.cachedIndexing.eligible };
     const row = this.ctx.storage.sql
       .exec<{ eligible: number; done: number }>(
         `SELECT count(*) eligible,
@@ -2340,170 +1495,18 @@ export class Corpus extends DurableObject<Env> {
     };
     return { indexed: row.done, eligible: row.eligible };
   }
-  /**
-   * Single-RPC batch resolution for Vectorize hits with optional hybrid Reciprocal Rank Fusion
-   * (RRF) against pre-filtered SQLite FTS5. Collapses duplicate chunks, draft revisions, and
-   * multi-hit threads/issues into one row per thread (`threadHits`).
-   */
   resolveChunks(hits: ChunkHit[], filters: Filters = {}, lexicalQuery?: string) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    const indexing = this.indexingStats(version);
-    const limit = Math.max(1, Math.min(50, filters.limit ?? 20));
-    const capped = hits.slice(0, 50);
-    const uniqueIds = [...new Set(capped.map((h) => h.id))];
-    type ChunkRow = Pick<
-      Stored,
-      "id" | "url" | "title" | "date" | "author" | "kind" | "thread" | "hash" | "text" | "metadata"
-    >;
-    const byId = new Map<string, ChunkRow>();
-    if (uniqueIds.length) {
-      const clause = this.whereWithRole(version, filters);
-      const placeholders = uniqueIds.map(() => "?").join(",");
-      for (const row of this.ctx.storage.sql
-        .exec<ChunkRow>(
-          `SELECT id,url,title,date,author,kind,thread,hash,text,metadata FROM documents WHERE version=? AND id IN (${placeholders})${clause.sql}`,
-          version,
-          ...uniqueIds,
-          ...clause.bindings,
-        )
-        .toArray()) {
-        byId.set(row.id, row);
-      }
-    }
-    type ResolvedItem = {
-      id: string;
-      url: string;
-      title: string;
-      date: string;
-      author: string;
-      roles?: string[];
-      affiliation?: string;
-      kind: string;
-      thread?: string;
-      score: number;
-      startLine?: number;
-      endLine?: number;
-      text: string;
-      partial?: boolean;
-      threadHits?: number;
-    };
-    const semById = new Map<string, ResolvedItem>();
-    for (const hit of capped) {
-      const row = byId.get(hit.id);
-      if (!row || row.hash !== hit.hash || semById.has(row.id)) continue;
-      const startLine = Math.max(1, Math.floor(hit.startLine || 1));
-      const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
-      const win = windowText(row.text, startLine, endLine - startLine + 1);
-      const meta = row.metadata ? (JSON.parse(row.metadata) as Record<string, unknown>) : undefined;
-      const { roles, affiliation } = ["threads", "issues", "pulls", "people"].includes(row.kind)
-        ? this.lookupRoles(version, row.author, meta)
-        : { roles: [], affiliation: undefined };
-      semById.set(row.id, {
-        id: row.id,
-        url: row.url,
-        title: row.title,
-        date: row.date,
-        author: row.author,
-        ...(roles.length ? { roles } : {}),
-        ...(affiliation ? { affiliation } : {}),
-        kind: row.kind,
-        ...(row.thread ? { thread: row.thread } : {}),
-        score: hit.score,
-        startLine: win.start,
-        endLine: win.end,
-        text: win.text.length > 1000 ? win.text.slice(0, 1000) : win.text,
-      });
-    }
-    const semList = [...semById.values()];
-    const semanticCount = semList.length;
-
-    // Optional hybrid fusion with SQLite FTS5 (runs pre-filtered by role/author/person in SQL).
-    const lexItems = lexicalQuery
-      ? this.search(
-          lexicalQuery,
-          { ...filters, limit: Math.min(50, Math.max(limit * 2, 20)) },
-          1000,
-        ).items
-      : [];
-
-    const RRF_K = 60;
-    type Entry = {
-      item: ResolvedItem;
-      semRrf: number;
-      lexRrf: number;
-      docIds: Set<string>;
-      extraHits: number;
-    };
-    const byGroup = new Map<string, Entry>();
-    const mergeHit = (
-      source: "sem" | "lex",
-      item: ResolvedItem,
-      rank: number,
-      weight: number,
-      preferContent: boolean,
-      extraThreadHits = 0,
-    ) => {
-      const key = searchGroupKey(item, filters);
-      const add = weight / (RRF_K + rank);
-      const cur = byGroup.get(key);
-      if (!cur) {
-        byGroup.set(key, {
-          item: { ...item },
-          semRrf: source === "sem" ? add : 0,
-          lexRrf: source === "lex" ? add : 0,
-          docIds: new Set([item.id]),
-          extraHits: extraThreadHits,
-        });
-        return;
-      }
-      // Each group contributes at most once per ranking list (best rank), so multi-revision drafts
-      // and long threads cannot multiply their own RRF score.
-      if (source === "sem" && cur.semRrf === 0) cur.semRrf = add;
-      if (source === "lex" && cur.lexRrf === 0) cur.lexRrf = add;
-      cur.docIds.add(item.id);
-      cur.extraHits = Math.max(cur.extraHits, extraThreadHits);
-      if (preferContent && cur.item.startLine === undefined && item.startLine !== undefined) {
-        cur.item = { ...item };
-      }
-    };
-
-    semList.forEach((item, idx) => mergeHit("sem", item, idx + 1, 1, true));
-    lexItems.forEach((raw, idx) => {
-      const item: ResolvedItem = {
-        id: raw.id,
-        url: raw.url,
-        title: raw.title,
-        date: raw.date,
-        author: raw.author,
-        ...(raw.roles?.length ? { roles: raw.roles } : {}),
-        ...(raw.affiliation ? { affiliation: raw.affiliation } : {}),
-        kind: raw.kind,
-        ...(raw.thread ? { thread: raw.thread } : {}),
-        score: raw.score,
-        text: raw.text,
-        ...(raw.partial ? { partial: true } : {}),
-      };
-      // Weight exact all-term lexical matches above partial OR matches so keyword-exact docs aren't drowned by noise.
-      const weight = raw.allTerms ? 2 : 0.75;
-      mergeHit("lex", item, idx + 1, weight, false, Math.max(0, (raw.threadHits ?? 1) - 1));
-    });
-
-    const ranked = [...byGroup.values()]
-      .sort((a, b) => b.semRrf + b.lexRrf - (a.semRrf + a.lexRrf) || b.item.score - a.item.score)
-      .slice(0, limit)
-      .map((entry) => {
-        const totalHits = entry.docIds.size + entry.extraHits;
-        const rrf = entry.semRrf + entry.lexRrf;
-        return {
-          ...entry.item,
-          score: Number(rrf.toFixed(6)),
-          ...(entry.item.kind !== "drafts" && totalHits > 1 ? { threadHits: totalHits } : {}),
-        };
-      });
-
-    return { items: ranked, semanticCount, version, ...indexing };
+    const version = this.requireActive();
+    return resolveSearchChunks(
+      this.ctx.storage.sql,
+      version,
+      this.roleIndex(version),
+      this.hasLegacyFts(),
+      this.indexingStats(version),
+      hits,
+      filters,
+      lexicalQuery,
+    );
   }
   async kickIndex() {
     if (!this.env.VECTORS) return false;

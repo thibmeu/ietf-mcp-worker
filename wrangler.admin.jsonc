@@ -9,7 +9,6 @@
     { "pattern": "ietf-mcp.thibmeu.com/cdn-cgi/access/*", "zone_name": "thibmeu.com" },
   ],
   "vars": {
-    "DAILY_EXECUTIONS": "100",
     "DAILY_GATHERS": "20",
     "DAILY_SUMMARIES": "200",
   },

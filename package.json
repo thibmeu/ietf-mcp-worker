@@ -1,7 +1,7 @@
 {
   "name": "ietf-mcp-worker",
   "version": "0.1.0",
-  "description": "Shared IETF research MCP on Cloudflare Workers with TypeScript, Effect, and code mode",
+  "description": "Shared IETF research MCP on Cloudflare Workers with TypeScript, Durable Objects SQLite, and QuickJS code mode",
   "keywords": [
     "cloudflare-workers",
     "ietf",
@@ -33,10 +33,8 @@
     "skills": "node scripts/skills.mjs"
   },
   "dependencies": {
-    "@cloudflare/codemode": "^0.5.6",
     "@jitl/quickjs-wasmfile-release-sync": "^0.32.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "effect": "^4.1.4",
     "postal-mime": "^4.2.1",
     "quickjs-emscripten-core": "^0.32.0",
     "re2js": "^2.10.0",

@@ -2,6 +2,7 @@ import { env as bindings } from "cloudflare:workers";
 import { runDurableObjectAlarm, runInDurableObject, reset } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/worker";
+import adminWorker from "../src/admin-worker";
 import { UserError } from "../src/domain";
 import { corpusClient, type Env } from "../src/env";
 import { sharedFetch } from "../src/fetch";
@@ -225,8 +226,11 @@ describe("public MCP", () => {
       "search_corpus",
       "grep_corpus",
       "read_file_section",
+      "read_digest",
       "get_draft",
+      "draft_status",
       "get_rfc_info",
+      "search_rfcs",
       "get_group_info",
       "meeting_agenda",
       "format_ietf_comments",
@@ -256,8 +260,8 @@ describe("public MCP", () => {
       partial: true,
     });
   });
-  it("exposes direct tools without code-mode search when Worker Loader is unavailable", async () => {
-    const response = await rpc("tools/list", {}, { ...env, LOADER: undefined });
+  it("exposes direct tools without code-mode search when EVAL service is unavailable", async () => {
+    const response = await rpc("tools/list", {}, { ...env, EVAL: undefined });
     const names = response.body.result.tools.map((t: any) => t.name);
     expect(names).toContain("search_corpus");
     expect(names).not.toContain("execute");
@@ -313,7 +317,7 @@ describe("public MCP", () => {
     expect(crossMcp.headers.get("access-control-allow-origin")).toBe("*");
     expect(
       (
-        await worker.fetch(
+        await adminWorker.fetch(
           new Request("https://test/admin/gather", {
             method: "POST",
             body: "{}",
@@ -324,7 +328,7 @@ describe("public MCP", () => {
     ).toBe(401);
     expect(
       (
-        await worker.fetch(
+        await adminWorker.fetch(
           new Request("https://test/admin/gather", {
             method: "POST",
             headers: { origin: "https://attacker.example" },
@@ -334,6 +338,8 @@ describe("public MCP", () => {
         )
       ).status,
     ).toBe(403);
+    // Main worker no longer serves /admin/* (owned exclusively by ietf-mcp-admin).
+    expect((await worker.fetch(new Request("https://test/admin"), env)).status).toBe(404);
     expect(
       (
         await worker.fetch(
@@ -357,7 +363,7 @@ describe("public MCP", () => {
         access: { aud, getIdentity: async () => identity },
       }) as unknown as ExecutionContext;
     const postStop = (ctx?: ExecutionContext) =>
-      worker.fetch(
+      adminWorker.fetch(
         new Request("https://test/admin/stop", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -1189,28 +1195,46 @@ async function seedPublished(
   );
   state.storage.sql.exec("DELETE FROM publication");
   state.storage.sql.exec("INSERT INTO publication VALUES (?,?)", version, new Date().toISOString());
+  for (const prev of state.storage.sql
+    .exec<{ rowid: number; title: string; text: string }>(
+      "SELECT rowid, title, text FROM documents",
+    )
+    .toArray()) {
+    state.storage.sql.exec(
+      "INSERT INTO search_fts(search_fts, rowid, title, text) VALUES('delete', ?, ?, ?)",
+      prev.rowid,
+      prev.title,
+      prev.text,
+    );
+  }
   state.storage.sql.exec("DELETE FROM documents");
-  state.storage.sql.exec("DELETE FROM search");
   for (const d of docs) {
     const h = await sha256(new TextEncoder().encode(d.text));
+    const row = state.storage.sql
+      .exec<{ rowid: number }>(
+        "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING rowid",
+        version,
+        d.id,
+        d.kind,
+        d.id,
+        d.text,
+        `https://example.org/${d.id}`,
+        d.date,
+        "Alice",
+        "",
+        "",
+        "",
+        "[]",
+        "{}",
+        h,
+      )
+      .one();
     state.storage.sql.exec(
-      "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-      version,
-      d.id,
-      d.kind,
+      "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
+      row.rowid,
       d.id,
       d.text,
-      `https://example.org/${d.id}`,
-      d.date,
-      "Alice",
-      "",
-      "",
-      "",
-      "[]",
-      "{}",
-      h,
     );
-    state.storage.sql.exec("INSERT INTO search VALUES (?,?,?,?)", version, d.id, d.id, d.text);
   }
   await state.storage.put("job", {
     id: version,
@@ -1427,11 +1451,11 @@ describe("semantic search", () => {
       },
     ]);
 
-    // Pre-filtered search_rfc_text(limit=30): caps topK=50, 1 DO RPC, collapses duplicate chunks.
+    // Pre-filtered search_rfcs(limit=30): caps topK=50, 1 DO RPC, collapses duplicate chunks.
     // Repeat query "cache" reuses the cached query embedding without another AI.run call.
     rpcLog.length = 0;
     aiQueries.length = 0;
-    const rfcRes = (await invoke(definitions(semEnv), "search_rfc_text", {
+    const rfcRes = (await invoke(definitions(semEnv), "search_rfcs", {
       query: "cache",
       rfc: 9111,
       limit: 30,
@@ -1451,7 +1475,7 @@ describe("semantic search", () => {
     });
     expect(aiQueries).toHaveLength(0);
 
-    // Fresh query embeds with QUERY_PREFIX.
+    // Fresh query embeds with QUERY_PREFIX (also works via vendored-skill alias search_rfc_text).
     await invoke(definitions(semEnv), "search_rfc_text", {
       query: "cache rules",
       rfc: 9111,
@@ -1468,37 +1492,33 @@ describe("semantic search", () => {
     expect(aiQueries[0].text[0].startsWith(QUERY_PREFIX)).toBe(false);
     expect(related.items).toEqual([]);
 
-    // search_corpora embeds once across multiple corpora for a fresh query.
-    aiQueries.length = 0;
-    const multi = (await invoke(definitions(semEnv), "search_corpora", {
-      corpora: ["rfcs", "wg-a"],
-      query: "cache freshness",
-    })) as any[];
-    expect(aiQueries).toHaveLength(1);
-    expect(multi.map((m) => [m.corpus, m.mode, m.reason])).toEqual([
-      ["rfcs", "semantic", undefined],
-      ["wg-a", "lexical_fallback", "unindexed_corpus"],
-    ]);
-
-    // read_topic sorts chronologically and surfaces partially_indexed.
+    // search_corpus with sort='date' sorts chronologically and surfaces partially_indexed.
     const h2 = await sha256(new TextEncoder().encode("Earlier cache note"));
     await runInDurableObject(rfcStub, async (_i, s) => {
+      const row = s.storage.sql
+        .exec<{ rowid: number }>(
+          "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING rowid",
+          "v1",
+          "threads/early",
+          "threads",
+          "Early",
+          "Earlier cache note",
+          "https://example.org/e",
+          "2020-01-01",
+          "Bob",
+          "",
+          "",
+          "",
+          "[]",
+          "{}",
+          h2,
+        )
+        .one();
       s.storage.sql.exec(
-        "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        "v1",
-        "threads/early",
-        "threads",
+        "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
+        row.rowid,
         "Early",
         "Earlier cache note",
-        "https://example.org/e",
-        "2020-01-01",
-        "Bob",
-        "",
-        "",
-        "",
-        "[]",
-        "{}",
-        h2,
       );
     });
     await vec.index.upsert([
@@ -1516,9 +1536,10 @@ describe("semantic search", () => {
         },
       },
     ]);
-    const topic = (await invoke(definitions(semEnv), "read_topic", {
+    const topic = (await invoke(definitions(semEnv), "search_corpus", {
       corpus: "rfcs",
       query: "cache",
+      sort: "date",
     })) as any;
     expect(topic).toMatchObject({
       mode: "semantic",
@@ -1732,7 +1753,7 @@ describe("audit hardening", () => {
     ).toThrow();
 
     // Unpublished corpus throws on lexical search instead of returning silent [].
-    await expect(invoke(defs, "search_groups", { query: "http" })).rejects.toThrow(
+    await expect(invoke(defs, "find_efforts", { query: "http" })).rejects.toThrow(
       /No published snapshot/,
     );
 
@@ -2038,11 +2059,11 @@ describe("audit hardening", () => {
         getIdentity: async () => ({ email: "op@example.com" }),
       },
     } as unknown as ExecutionContext;
-    const getAdmin = await worker.fetch(new Request("https://test/admin/stop"), env, adminCtx);
+    const getAdmin = await adminWorker.fetch(new Request("https://test/admin/stop"), env, adminCtx);
     expect(getAdmin.status).toBe(405);
     expect(getAdmin.headers.get("allow")).toBe("POST, OPTIONS");
     expect(getAdmin.headers.get("cache-control")).toBe("no-store");
-    const optAdmin = await worker.fetch(
+    const optAdmin = await adminWorker.fetch(
       new Request("https://test/admin/stop", { method: "OPTIONS" }),
       env,
       adminCtx,
@@ -2331,21 +2352,19 @@ describe("audit hardening", () => {
       );
     });
 
-    // list_meetings projects compact metadata without dumping raw text.
-    const meetings = (await invoke(defs, "list_meetings", {
+    // read_digest(kind='sessions') projects compact metadata without dumping raw text.
+    const meetings = (await invoke(defs, "read_digest", {
       corpus: "fix-wg",
+      kind: "sessions",
     })) as any;
-    expect(meetings.items).toEqual([
-      {
-        id: "sessions/1",
-        meeting: "124",
-        title: "sessions/1",
-        date: "2025-11-01",
-        url: "https://example.org/sessions/1",
-        duration: "2:00:00",
-        attendees: 80,
-      },
-    ]);
+    expect(meetings.items[0]).toMatchObject({
+      id: "sessions/1",
+      kind: "sessions",
+      date: "2025-11-01",
+      url: "https://example.org/sessions/1",
+      metadata: { meeting: "124", requested_duration: "2:00:00", attendees: 80 },
+    });
+    expect(meetings.items[0].text).toBeUndefined();
 
     // list_labels aggregates distinct labels with exact counts sorted by frequency.
     const labels = (await invoke(defs, "list_labels", {
@@ -2356,11 +2375,11 @@ describe("audit hardening", () => {
       { label: "bug", count: 1 },
     ]);
 
-    // read_minutes resolves meeting code ("124" / "ietf124") and get_issue resolves "#16".
+    // read_minutes resolves meeting code ("124" / "ietf124") and read_file_section resolves "#16".
     expect(await invoke(defs, "read_minutes", { corpus: "fix-wg", id: "ietf124" })).toMatchObject({
       id: "meetings/124/minutes-124-fix-wg",
     });
-    expect(await invoke(defs, "get_issue", { corpus: "fix-wg", id: "#16" })).toMatchObject({
+    expect(await invoke(defs, "read_file_section", { corpus: "fix-wg", id: "#16" })).toMatchObject({
       id: "issues/org-repo/16",
       text: "Issue body 16",
     });
@@ -2383,7 +2402,7 @@ describe("audit hardening", () => {
       ).matches,
     ).toBe(1);
 
-    // get_chunks_batch uses a single getBatch DO RPC instead of N+1 get RPCs.
+    // Repeated read-only tool calls hit the 300s edge cache with 0 DO RPCs.
     const rpcLog: string[] = [];
     const spiedCorpus = {
       idFromName: (n: string) => env.CORPUS.idFromName(n),
@@ -2402,27 +2421,13 @@ describe("audit hardening", () => {
         );
       },
     } as unknown as DurableObjectNamespace;
-    const batch = (await invoke(definitions({ ...env, CORPUS: spiedCorpus }), "get_chunks_batch", {
-      corpus: "fix-wg",
-      ids: ["issues/org-repo/16", "issues/org-repo/17", "missing/id"],
-    })) as any[];
-    expect(rpcLog).toEqual(["getBatch"]);
-    expect(batch.map((x) => x.id)).toEqual([
-      "issues/org-repo/16",
-      "issues/org-repo/17",
-      "missing/id",
-    ]);
-    expect(batch[2].error).toContain("not in the published snapshot");
-
-    // Repeated read-only tool calls hit the 300s edge cache with 0 DO RPCs.
-    rpcLog.length = 0;
     const spiedDefs = definitions({ ...env, CORPUS: spiedCorpus });
     const ov1 = await invoke(spiedDefs, "overview", { corpus: "fix-wg" });
     const ov2 = await invoke(spiedDefs, "overview", { corpus: "fix-wg" });
     expect(ov2).toEqual(ov1);
     expect(rpcLog).toEqual(["overview"]);
 
-    // search_rfc_index returns compact catalogue entries without full bodies.
+    // search_rfcs(mode='index') returns compact catalogue entries without full bodies.
     const rfcStub = env.CORPUS.get(env.CORPUS.idFromName("rfcs"));
     await runInDurableObject(rfcStub, async (_i, s) => {
       await seedPublished(s, "rfcs", "v1", [
@@ -2445,8 +2450,9 @@ describe("audit hardening", () => {
         }),
       );
     });
-    const rfcIdx = (await invoke(defs, "search_rfc_index", {
+    const rfcIdx = (await invoke(defs, "search_rfcs", {
       query: "HTTP Caching",
+      mode: "index",
     })) as any;
     expect(rfcIdx.items[0]).toMatchObject({
       id: "rfcs/rfc9111",
@@ -2703,9 +2709,9 @@ describe("audit hardening", () => {
 
   it("serves Access-protected /admin HTML and /admin/analytics JSON backed by DO SQLite and Cloudflare GraphQL Analytics", async () => {
     // Unauthenticated callers are rejected with 401.
-    const unauth = await worker.fetch(new Request("https://test/admin"), env);
+    const unauth = await adminWorker.fetch(new Request("https://test/admin"), env);
     expect(unauth.status).toBe(401);
-    const unauthJson = await worker.fetch(new Request("https://test/admin/analytics"), env);
+    const unauthJson = await adminWorker.fetch(new Request("https://test/admin/analytics"), env);
     expect(unauthJson.status).toBe(401);
 
     const adminCtx = {
@@ -2715,12 +2721,12 @@ describe("audit hardening", () => {
       },
     } as unknown as ExecutionContext;
 
-    // Seed a registered corpus and charge 1 execution quota.
+    // Seed a registered corpus and charge 1 gather quota.
     await corpusClient(env, "_registry").register({
       name: "stats-wg",
       group: "stats-wg",
     });
-    await corpusClient(env, "_registry").reserveExecution(100, "execute");
+    await corpusClient(env, "_registry").reserveExecution(20, "gather");
     const wgStub = env.CORPUS.get(env.CORPUS.idFromName("stats-wg"));
     await runInDurableObject(wgStub, async (_i, s) => {
       await seedPublished(s, "stats-wg", "v1", [
@@ -2734,7 +2740,7 @@ describe("audit hardening", () => {
     });
 
     // Without CF_API_TOKEN, /admin still renders live DO storage, docs, and quotas cleanly.
-    const htmlRes = await worker.fetch(new Request("https://test/admin"), env, adminCtx);
+    const htmlRes = await adminWorker.fetch(new Request("https://test/admin"), env, adminCtx);
     expect(htmlRes.status).toBe(200);
     expect(htmlRes.headers.get("content-type")).toBe("text/html; charset=utf-8");
     expect(htmlRes.headers.get("cache-control")).toBe("no-store");
@@ -2783,7 +2789,7 @@ describe("audit hardening", () => {
                     {
                       count: 42,
                       sum: { totalNeurons: 320 },
-                      dimensions: { model: "@cf/baai/bge-small-en-v1.5" },
+                      dimensions: { modelId: "@cf/baai/bge-small-en-v1.5" },
                     },
                   ],
                 },
@@ -2792,7 +2798,7 @@ describe("audit hardening", () => {
           },
         }),
       );
-    const jsonRes = await worker.fetch(
+    const jsonRes = await adminWorker.fetch(
       new Request("https://test/admin/analytics?days=7"),
       { ...env, CF_ACCOUNT_ID: "acct-1", CF_API_TOKEN: "tok-1" },
       adminCtx,
@@ -2818,7 +2824,7 @@ describe("audit hardening", () => {
       cpuTimeUs: 25000,
     });
     expect(row.dbBytes).toBeGreaterThan(0);
-    expect(report.quotas.find((q: any) => q.kind === "execute")).toMatchObject({
+    expect(report.quotas.find((q: any) => q.kind === "gather")).toMatchObject({
       used: 1,
     });
   });
@@ -3126,30 +3132,14 @@ describe("audit hardening", () => {
     expect(liveFallback.text).toContain("Live ietfminutes.org markdown");
   });
 
-  it("hands off execute to QuickJS WASM when DAILY_EXECUTIONS is exhausted", async () => {
+  it("executes code mode directly in QuickJS WASM with sandbox isolation and 40-call host cap", async () => {
     const stub = env.CORPUS.get(env.CORPUS.idFromName("qjs-wg"));
     await runInDurableObject(stub, async (_i, s) => {
       await seedPublished(s, "qjs-wg", "v1", [
-        { id: "threads/1", kind: "threads", text: "QuickJS fallback test", date: "2026-06-01" },
+        { id: "threads/1", kind: "threads", text: "QuickJS sandbox test", date: "2026-06-01" },
       ]);
     });
     await corpusClient(env, "_registry").register({ name: "qjs-wg", group: "qjs-wg" });
-    // Fake LOADER so code mode is active, with DAILY_EXECUTIONS="0" forcing QuickJS handoff.
-    let dynamicCalled = false;
-    const fallbackEnv: Env = {
-      ...env,
-      DAILY_EXECUTIONS: "0",
-      LOADER: {
-        load: () => {
-          dynamicCalled = true;
-          throw new Error("Dynamic Worker should not be called when budget is exhausted");
-        },
-        get: () => {
-          dynamicCalled = true;
-          throw new Error("Dynamic Worker should not be called when budget is exhausted");
-        },
-      } as unknown as WorkerLoader,
-    };
     const callExec = async (code: string) => {
       const res = await worker.fetch(
         new Request("https://test/mcp", {
@@ -3165,7 +3155,7 @@ describe("audit hardening", () => {
             params: { name: "execute", arguments: { code } },
           }),
         }),
-        fallbackEnv,
+        env,
         { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext,
       );
       const body = (await res.json()) as any;
@@ -3190,7 +3180,6 @@ describe("audit hardening", () => {
         return { hasWg: list.some(c => c.name === "qjs-wg"), threads: ov.coverage.find(c => c.kind === "threads")?.documents };
       }`,
     );
-    expect(dynamicCalled).toBe(false);
     expect(ok.isError).toBe(false);
     expect(ok.data).toEqual({ result: { hasWg: true, threads: 1 }, logs: ["hi"] });
 
@@ -3570,7 +3559,7 @@ describe("audit hardening", () => {
       status: 404,
       instance: "/missing",
     });
-    const unauth = await worker.fetch(
+    const unauth = await adminWorker.fetch(
       new Request("https://test/admin/stop", { method: "POST", body: "{}" }),
       env,
     );
@@ -3671,6 +3660,18 @@ describe("audit hardening", () => {
     await runInDurableObject(stub, async (_i, s) => {
       await seedPublished(s, "ux-wg", "v1", docs);
       for (const d of docs) {
+        const prev = s.storage.sql
+          .exec<{ rowid: number; title: string; text: string }>(
+            "SELECT rowid, title, text FROM documents WHERE version='v1' AND id=?",
+            d.id,
+          )
+          .one();
+        s.storage.sql.exec(
+          "INSERT INTO search_fts(search_fts, rowid, title, text) VALUES('delete', ?, ?, ?)",
+          prev.rowid,
+          prev.title,
+          prev.text,
+        );
         s.storage.sql.exec(
           "UPDATE documents SET title=?, author=?, thread=?, url=? WHERE version='v1' AND id=?",
           d.title,
@@ -3679,8 +3680,12 @@ describe("audit hardening", () => {
           d.url,
           d.id,
         );
-        s.storage.sql.exec("DELETE FROM search WHERE version='v1' AND id=?", d.id);
-        s.storage.sql.exec("INSERT INTO search VALUES ('v1',?,?,?)", d.id, d.title, d.text);
+        s.storage.sql.exec(
+          "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
+          prev.rowid,
+          d.title,
+          d.text,
+        );
       }
       // Insert consolidated people including bot + Chair with linked GitHub login DavidSchinazi.
       const people = [
@@ -3884,8 +3889,14 @@ describe("audit hardening", () => {
         updated: "2026-01-01T00:00:00Z",
         completed: 0,
       });
+      const docRow = s.storage.sql
+        .exec<{ rowid: number }>(
+          "INSERT INTO documents VALUES ('j-opt','drafts/d-00','drafts','D','Draft text','https://example.org/d','2026-01-01','','','','','[]','{}','h1') RETURNING rowid",
+        )
+        .one();
       s.storage.sql.exec(
-        "INSERT INTO documents VALUES ('j-opt','drafts/d-00','drafts','D','Draft text','https://example.org/d','2026-01-01','','','','','[]','{}','h1')",
+        "INSERT INTO search_fts(rowid, title, text) VALUES (?,'D','Draft text')",
+        docRow.rowid,
       );
       s.storage.sql.exec(
         "INSERT INTO tasks(job,task) VALUES ('j-opt',?)",
@@ -3908,7 +3919,6 @@ describe("audit hardening", () => {
     });
 
     // 11. Dedicated ietf-mcp-admin Worker relies purely on ctx.access.getIdentity() and proxies Corpus DO ops.
-    const adminWorker = (await import("../src/admin-worker")).default;
     const adminEnv: Env = {
       ...env,
       CF_ACCESS_AUD: "aud-tag-123",
@@ -3962,5 +3972,129 @@ describe("audit hardening", () => {
     );
     expect(idxRes.status).toBe(200);
     expect(await idxRes.json()).toMatchObject({ corpus: "ux-wg" });
+  });
+
+  it("supports external-content FTS5 batched purge, legacy search migration, and hourly delta refreshes", async () => {
+    // 1. Legacy DO with old `search` FTS5 table serves reads before publish, then migrates to `search_fts` on full publish.
+    const legStub = env.CORPUS.get(env.CORPUS.idFromName("legacy-fts-wg"));
+    await runInDurableObject(legStub, async (_i, s) => {
+      s.storage.sql.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(version UNINDEXED,id UNINDEXED,title,text)",
+      );
+      s.storage.sql.exec("DELETE FROM publication");
+      s.storage.sql.exec("INSERT INTO publication VALUES ('v-old','2026-01-01T00:00:00Z')");
+      s.storage.sql.exec(
+        "INSERT INTO documents VALUES ('v-old','rfcs/rfc9110','rfcs','Legacy Title','Legacy uniqueword body','https://example.org/old','2026-01-01','','','','','[]','{}','h0')",
+      );
+      s.storage.sql.exec(
+        "INSERT INTO search VALUES ('v-old','rfcs/rfc9110','Legacy Title','Legacy uniqueword body')",
+      );
+      const leg = new Corpus(s, env);
+      expect(leg.search("uniqueword").items.map((x) => x.id)).toEqual(["rfcs/rfc9110"]);
+    });
+    fetchMock
+      .get("https://www.rfc-editor.org")
+      .intercept({ path: "/rfc/rfc9111.json" })
+      .reply(200, JSON.stringify({ title: "HTTP Caching", current_status: "INTERNET STANDARD" }), {
+        headers: { "content-type": "application/json" },
+      });
+    fetchMock
+      .get("https://www.rfc-editor.org")
+      .intercept({ path: "/rfc/rfc9111.txt" })
+      .reply(200, "Modern freshword caching rules.", { headers: { "content-type": "text/plain" } });
+    const legClient = corpusClient(env, "legacy-fts-wg");
+    await legClient.start({ name: "legacy-fts-wg", rfcs: [9111] });
+    for (let i = 0; i < 6; i++) await runDurableObjectAlarm(legStub);
+    expect((await legClient.search("freshword")).items.map((x) => x.id)).toEqual(["rfcs/rfc9111"]);
+    expect((await legClient.search("uniqueword")).items).toEqual([]);
+    await runInDurableObject(legStub, async (_i, s) => {
+      // Legacy `search` table dropped and old `v-old` document purged cleanly without FTS corruption.
+      const legacyTable = s.storage.sql
+        .exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='search'")
+        .toArray();
+      expect(legacyTable).toHaveLength(0);
+      const totalDocs = s.storage.sql
+        .exec<{ n: number }>("SELECT count(*) n FROM documents")
+        .one().n;
+      expect(totalDocs).toBe(1);
+    });
+
+    // 2. Hourly delta refresh upserts into active snapshot without changing version or spending new-corpus budget.
+    const deltaStub = env.CORPUS.get(env.CORPUS.idFromName("delta-wg"));
+    fetchMock
+      .get("https://api.github.com")
+      .intercept({ path: "/repos/org/spec/issues?page=1&per_page=100&state=all" })
+      .reply(
+        200,
+        JSON.stringify([
+          {
+            number: 1,
+            title: "Initial issue",
+            body: "First body",
+            html_url: "https://github.com/org/spec/issues/1",
+            created_at: "2026-06-01T00:00:00Z",
+            state: "open",
+            user: { login: "alice" },
+            labels: [],
+          },
+        ]),
+        { headers: { "content-type": "application/json" } },
+      );
+    fetchMock
+      .get("https://datatracker.ietf.org")
+      .intercept({ path: "/api/v1/person/personextresource/?limit=100&name=github_username" })
+      .reply(200, JSON.stringify({ objects: [] }), {
+        headers: { "content-type": "application/json" },
+      });
+    const deltaClient = corpusClient(env, "delta-wg");
+    await deltaClient.start({ name: "delta-wg", repos: ["org/spec"] });
+    for (let i = 0; i < 6; i++) await runDurableObjectAlarm(deltaStub);
+    const v1 = (await deltaClient.overview()).version;
+    expect(v1).toBeTruthy();
+
+    // Within 1h cooldown, public refresh reuses without calling upstream.
+    expect(
+      await deltaClient.start({ name: "delta-wg", repos: ["org/spec"] }, { publicBudget: 1 }),
+    ).toMatchObject({ reused: true });
+
+    // Backdate finished timestamp > 1h so public refresh runs as delta (and doesn't touch DAILY_GATHERS=0!).
+    const pastIso = new Date(Date.now() - 2 * 3600_000).toISOString();
+    await runInDurableObject(deltaStub, async (_i, s) => {
+      const job = (await s.storage.get<Record<string, unknown>>("job"))!;
+      await s.storage.put("job", { ...job, finished: pastIso });
+    });
+    const expectedSince = new Date(Date.parse(pastIso) - 300_000).toISOString();
+    fetchMock
+      .get("https://api.github.com")
+      .intercept({
+        path: `/repos/org/spec/issues?page=1&per_page=100&since=${encodeURIComponent(expectedSince)}&state=all`,
+      })
+      .reply(
+        200,
+        JSON.stringify([
+          {
+            number: 2,
+            title: "Second delta issue",
+            body: "Delta unique token deltaupserted",
+            html_url: "https://github.com/org/spec/issues/2",
+            created_at: "2026-06-02T00:00:00Z",
+            state: "open",
+            user: { login: "bob" },
+            labels: [],
+          },
+        ]),
+        { headers: { "content-type": "application/json" } },
+      );
+    const deltaJob = (await deltaClient.start(
+      { name: "delta-wg", repos: ["org/spec"] },
+      { publicBudget: 0 },
+    )) as any;
+    expect(deltaJob.delta).toBe(true);
+    for (let i = 0; i < 4; i++) await runDurableObjectAlarm(deltaStub);
+    expect((await deltaClient.overview()).version).toBe(v1);
+    expect((await deltaClient.search("deltaupserted")).items.map((x) => x.id)).toEqual([
+      "issues/org/spec/2",
+    ]);
+    expect((await deltaClient.count({ kind: "issues" })).count).toBe(2);
   });
 });

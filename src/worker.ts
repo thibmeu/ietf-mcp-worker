@@ -1,4 +1,3 @@
-import { DynamicWorkerExecutor } from "@cloudflare/codemode";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { RpcTarget } from "cloudflare:workers";
@@ -6,10 +5,10 @@ import { z } from "zod";
 import { mcpInstructions, publicError, UserError } from "./domain";
 import type { EvalOutcome } from "./eval-worker";
 import { corpusClient, type Env } from "./env";
+import { finalize, HTML_CSP, isOperator, problemResponse, readBoundedBody } from "./http";
 import { definitions, discover, invoke, type Definition } from "./tools";
 import { LANDING_CSS, LANDING_HTML, LANDING_MD } from "./landing";
 import { OG_PNG_BASE64 } from "./og";
-import { adminReport, renderAdminHtml } from "./admin";
 import skills from "./skills.json";
 export { Corpus } from "./corpus";
 export { SharedFetch } from "./fetch";
@@ -41,8 +40,6 @@ const LANDING_ETAG = fnvEtag(LANDING_BYTES);
 const LANDING_MD_ETAG = fnvEtag(LANDING_MD_BYTES);
 const STYLE_ETAG = fnvEtag(STYLE_BYTES);
 const OG_ETAG = fnvEtag(OG_BYTES);
-const HTML_CSP =
-  "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'";
 
 function acceptsMarkdown(request: Request): boolean {
   const accept = request.headers.get("accept") ?? "";
@@ -57,14 +54,6 @@ const HEALTH_BYTES = new TextEncoder().encode(
   JSON.stringify({ status: "ok", service: "ietf-mcp-worker" }),
 );
 
-const MCP_CORS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Accept, Authorization, Cf-Access-Jwt-Assertion, Mcp-Session-Id, Mcp-Protocol-Version",
-  "Access-Control-Expose-Headers": "Mcp-Session-Id, Mcp-Protocol-Version",
-  "Access-Control-Max-Age": "86400",
-};
 const DIRECT_IN_CODE_MODE = [
   "list_corpora",
   "overview",
@@ -72,8 +61,11 @@ const DIRECT_IN_CODE_MODE = [
   "search_corpus",
   "grep_corpus",
   "read_file_section",
+  "read_digest",
   "get_draft",
+  "draft_status",
   "get_rfc_info",
+  "search_rfcs",
   "get_group_info",
   "meeting_agenda",
   "format_ietf_comments",
@@ -91,35 +83,6 @@ const MCP_CACHE_TTL: Record<string, number> = {
   "resources/templates/list": 86_400_000,
   "resources/read": 86_400_000,
 };
-
-function finalize(
-  response: Response,
-  opts: {
-    cors?: boolean;
-    cache?: string;
-    cdnCache?: string;
-    allow?: string;
-    https?: boolean;
-    csp?: string;
-  } = {},
-): Response {
-  const headers = new Headers(response.headers);
-  headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("X-Frame-Options", "DENY");
-  headers.set("Referrer-Policy", "no-referrer");
-  headers.set("Content-Security-Policy", opts.csp ?? "default-src 'none'; frame-ancestors 'none'");
-  if (opts.https !== false)
-    headers.set("Strict-Transport-Security", "max-age=63072000; includeSubDomains");
-  if (!headers.has("Cache-Control")) headers.set("Cache-Control", opts.cache ?? "no-store");
-  if (opts.cdnCache) headers.set("CDN-Cache-Control", opts.cdnCache);
-  if (opts.allow) headers.set("Allow", opts.allow);
-  if (opts.cors) for (const [key, value] of Object.entries(MCP_CORS)) headers.set(key, value);
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
-}
 
 async function withMcpCaching(
   requestBody: Uint8Array | undefined,
@@ -200,48 +163,6 @@ function isNotModified(request: Request, etag: string, lastModifiedMs: number): 
   return false;
 }
 
-const PROBLEM_TITLES: Record<number, string> = {
-  400: "Bad Request",
-  401: "Unauthorized",
-  403: "Forbidden",
-  404: "Not Found",
-  405: "Method Not Allowed",
-  413: "Content Too Large",
-  429: "Too Many Requests",
-  500: "Internal Server Error",
-};
-
-/** RFC 9457 Problem Details response for HTTP-layer errors. */
-function problemResponse(
-  status: number,
-  detail: string,
-  instance: string,
-  opts: {
-    head?: boolean;
-    headers?: Record<string, string>;
-    ext?: Record<string, unknown>;
-  } = {},
-): Response {
-  const bytes = new TextEncoder().encode(
-    JSON.stringify({
-      type: "about:blank",
-      title: PROBLEM_TITLES[status] ?? "Error",
-      status,
-      detail,
-      instance,
-      ...opts.ext,
-    }),
-  );
-  return new Response(opts.head ? null : bytes, {
-    status,
-    headers: {
-      "Content-Type": "application/problem+json",
-      "Content-Length": String(bytes.byteLength),
-      ...opts.headers,
-    },
-  });
-}
-
 export function bounded(value: unknown, limit = 24000) {
   const excerptLimit = Math.max(1000, limit - 1000);
   const label = limit.toLocaleString("en-US");
@@ -283,27 +204,10 @@ function toolAnnotations(def: Definition) {
   };
 }
 
-async function isOperator(env: Env, ctx?: ExecutionContext): Promise<boolean> {
-  const access = ctx?.access;
-  if (!access) return false;
-  if (env.CF_ACCESS_AUD && access.aud !== env.CF_ACCESS_AUD) return false;
-  try {
-    const identity = await access.getIdentity();
-    if (!identity) return false;
-    if (identity.service_token_status === true) return true;
-    if (!identity.email) return false;
-    if (env.OPERATOR_EMAIL && identity.email.toLowerCase() !== env.OPERATOR_EMAIL.toLowerCase())
-      return false;
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export async function mcp(request: Request, env: Env, operator: boolean, requestBody?: Uint8Array) {
   const defs = definitions(env, operator);
-  const workerLoader = env.LOADER;
-  const classic = !workerLoader || new URL(request.url).pathname.endsWith("/classic");
+  const evalService = env.EVAL;
+  const codeMode = Boolean(evalService);
   const server = new McpServer(
     {
       name: "ietf-mcp-worker",
@@ -313,7 +217,7 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
         "Shared IETF/IRTF research MCP server by Thibault Meunier — searches charters, drafts, RFCs, mailing lists, GitHub issues/PRs, and meeting records. Issues: https://github.com/thibmeu/ietf-mcp-worker/issues",
       websiteUrl: "https://github.com/thibmeu/ietf-mcp-worker",
     },
-    { instructions: mcpInstructions(!classic) },
+    { instructions: mcpInstructions(codeMode) },
   );
   const registerDirect = (name: string, def: Definition) =>
     server.registerTool(
@@ -334,7 +238,7 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
         }
       },
     );
-  if (!classic && workerLoader) {
+  if (evalService) {
     server.registerTool(
       "search",
       {
@@ -377,35 +281,7 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
           }
           return invoke(defs, name, args);
         };
-        const daily = Number(env.DAILY_EXECUTIONS ?? "100");
-        const useDynamic =
-          Number.isSafeInteger(daily) &&
-          daily >= 1 &&
-          (await corpusClient(env, "_registry").reserveExecution(daily));
-        const execution: EvalOutcome = useDynamic
-          ? await (() => {
-              const limits = { cpuMs: 100, subRequests: 50 };
-              const loader: WorkerLoader = {
-                load: (c) => workerLoader.load({ ...c, limits }),
-                get: (name, getCode) =>
-                  workerLoader.get(name, async () => ({
-                    ...(await getCode()),
-                    limits,
-                  })),
-              };
-              const executor = new DynamicWorkerExecutor({
-                loader,
-                timeout: 10000,
-                globalOutbound: null,
-              });
-              return executor.execute(code, [{ name: "ietf", fns: { call: callHost } }]);
-            })()
-          : env.EVAL
-            ? await env.EVAL.eval(code, new HostBridge(callHost))
-            : {
-                error:
-                  "Daily shared code-execution safety budget reached. Direct tools remain available.",
-              };
+        const execution: EvalOutcome = await evalService.eval(code, new HostBridge(callHost));
         const logs = execution.logs?.length ? execution.logs : undefined;
         return execution.error
           ? {
@@ -421,7 +297,7 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
           : result(logs ? { result: execution.result ?? null, logs } : execution.result, 64000);
       },
     );
-    // Zero-cost static norms and skills stay directly callable without spawning a Dynamic Worker.
+    // Keep common single-lookup tools and static skills directly callable (edge-cacheable).
     for (const name of DIRECT_IN_CODE_MODE) if (defs[name]) registerDirect(name, defs[name]);
   } else {
     for (const [name, def] of Object.entries(defs)) registerDirect(name, def);
@@ -546,21 +422,8 @@ export default {
         }),
       );
     }
-    const isMcp = url.pathname === "/mcp" || url.pathname === "/mcp/classic";
-    const isAdminDashboard =
-      url.pathname === "/admin" ||
-      url.pathname === "/admin/" ||
-      url.pathname === "/admin/analytics";
-    const adminOp =
-      url.pathname === "/admin/gather"
-        ? "start_gather"
-        : url.pathname === "/admin/stop"
-          ? "stop_gather"
-          : url.pathname === "/admin/index"
-            ? "index_corpus"
-            : undefined;
-    const isAdmin = adminOp !== undefined || isAdminDashboard;
-    if (!isMcp && !isAdmin) {
+    const isMcp = url.pathname === "/mcp";
+    if (!isMcp) {
       const md = url.pathname === "/" && acceptsMarkdown(request);
       const staticAsset =
         url.pathname === "/"
@@ -640,33 +503,13 @@ export default {
         },
       );
     }
-    if (isMcp && method === "OPTIONS")
+    if (method === "OPTIONS")
       return finalize(new Response(null, { status: 204 }), {
         cors: true,
         allow: "POST, OPTIONS",
       });
-    const origin = request.headers.get("origin");
-    if (isAdmin && origin && origin !== url.origin)
-      return finalize(problemResponse(403, "Origin not allowed.", url.pathname, { head: isHead }));
     const operator = await isOperator(env, ctx);
-    if (isAdmin && !operator) {
-      console.warn(
-        JSON.stringify({
-          event: "admin_unauthorized",
-          hasCtxAccess: Boolean(ctx?.access),
-          audMatch: Boolean(
-            ctx?.access && (!env.CF_ACCESS_AUD || ctx.access.aud === env.CF_ACCESS_AUD),
-          ),
-          hasJwtHeader: request.headers.has("cf-access-jwt-assertion"),
-        }),
-      );
-      return finalize(
-        problemResponse(401, "Cloudflare Access authentication required.", url.pathname, {
-          head: isHead,
-        }),
-      );
-    }
-    if (isMcp && method !== "POST")
+    if (method !== "POST")
       return finalize(
         problemResponse(
           405,
@@ -676,22 +519,6 @@ export default {
         ),
         { cors: true, allow: "POST, OPTIONS" },
       );
-    if (isAdminDashboard && method === "OPTIONS")
-      return finalize(new Response(null, { status: 204 }), {
-        allow: "GET, HEAD, OPTIONS",
-      });
-    if (isAdminDashboard && method !== "GET" && !isHead)
-      return finalize(problemResponse(405, "GET required.", url.pathname, { head: isHead }), {
-        allow: "GET, HEAD, OPTIONS",
-      });
-    if (adminOp && method === "OPTIONS")
-      return finalize(new Response(null, { status: 204 }), {
-        allow: "POST, OPTIONS",
-      });
-    if (adminOp && method !== "POST")
-      return finalize(problemResponse(405, "POST required.", url.pathname, { head: isHead }), {
-        allow: "POST, OPTIONS",
-      });
     if (!operator) {
       const key = request.headers.get("CF-Connecting-IP") ?? "local";
       if (!(await env.RATE_LIMIT.limit({ key })).success) {
@@ -700,87 +527,16 @@ export default {
             headers: { "Retry-After": "60" },
             ext: { retryAfter: 60 },
           }),
-          { cors: isMcp },
+          { cors: true },
         );
       }
     }
-    let requestBody: Uint8Array | undefined;
-    if (method === "POST") {
-      const declared = Number(request.headers.get("content-length") ?? "0");
-      if (Number.isFinite(declared) && declared > 64000) {
-        return finalize(
-          problemResponse(413, "Request exceeds 64 KB.", url.pathname, {
-            ext: { maxBytes: 64000 },
-          }),
-          { cors: isMcp },
-        );
-      }
-      const reader = request.body?.getReader();
-      if (!reader) {
-        return finalize(problemResponse(400, "Request body required.", url.pathname), {
-          cors: isMcp,
-        });
-      }
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      while (true) {
-        const part = await reader.read();
-        if (part.done) break;
-        size += part.value.byteLength;
-        if (size > 64000) {
-          await reader.cancel();
-          return finalize(
-            problemResponse(413, "Request exceeds 64 KB.", url.pathname, {
-              ext: { maxBytes: 64000 },
-            }),
-            { cors: isMcp },
-          );
-        }
-        chunks.push(part.value);
-      }
-      const body = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) {
-        body.set(chunk, offset);
-        offset += chunk.length;
-      }
-      requestBody = body;
-      request = new Request(request, { method: request.method, body });
-    }
+    const raw = await readBoundedBody(request, url.pathname, { cors: true });
+    if (raw instanceof Response) return raw;
+    request = new Request(request, { method: request.method, body: raw });
     try {
-      if (isAdminDashboard) {
-        const days = Number(url.searchParams.get("days") ?? "7");
-        const report = await adminReport(env, days);
-        if (url.pathname === "/admin/analytics") {
-          const bytes = new TextEncoder().encode(JSON.stringify(report));
-          return finalize(
-            new Response(isHead ? null : bytes, {
-              status: 200,
-              headers: {
-                "Content-Type": "application/json",
-                "Content-Length": String(bytes.byteLength),
-              },
-            }),
-          );
-        }
-        const bytes = new TextEncoder().encode(renderAdminHtml(report));
-        return finalize(
-          new Response(isHead ? null : bytes, {
-            status: 200,
-            headers: {
-              "Content-Type": "text/html; charset=utf-8",
-              "Content-Length": String(bytes.byteLength),
-            },
-          }),
-          { csp: HTML_CSP },
-        );
-      }
-      if (adminOp) {
-        const defs = definitions(env, true);
-        return finalize(Response.json(await invoke(defs, adminOp, await request.json())));
-      }
       const started = performance.now();
-      const response = await mcp(request, env, operator, requestBody);
+      const response = await mcp(request, env, operator, raw);
       const headers = new Headers(response.headers);
       headers.set("Server-Timing", `mcp;dur=${(performance.now() - started).toFixed(1)}`);
       return finalize(
@@ -807,7 +563,7 @@ export default {
         : clientError
           ? publicError(error, false)
           : "Request failed.";
-      return finalize(problemResponse(status, detail, url.pathname), { cors: isMcp });
+      return finalize(problemResponse(status, detail, url.pathname), { cors: true });
     }
   },
 } satisfies ExportedHandler<Env>;

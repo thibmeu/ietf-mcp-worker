@@ -232,7 +232,6 @@ A fast and minimal MCP server for IETF content.
 Access all IETF public data (mailing lists, Internet-Drafts, RFCs, GitHub, meetings).
 
 - Endpoint: https://ietf-mcp.thibmeu.com/mcp (Streamable HTTP, public read, no auth)
-- Classic (all direct tools): https://ietf-mcp.thibmeu.com/mcp/classic
 - Source: https://github.com/thibmeu/ietf-mcp-worker (v0.1.0, MIT)
 
 ## Configure

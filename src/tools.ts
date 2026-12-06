@@ -331,10 +331,43 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       source: url,
     };
   }
-  async function readDocument(args: z.infer<typeof read>) {
-    const d = await stub(args.corpus).get(args.id, /^https?:\/\//i.test(args.id));
-    if (!d) throw new UserError("Document not in the published snapshot");
-    return renderDocument(d, args);
+  async function readDocument(args: z.infer<typeof read> & { repo?: string }) {
+    const c = stub(args.corpus);
+    const d = await c.get(args.id, /^https?:\/\//i.test(args.id));
+    if (d) return renderDocument(d, args);
+    const num = /^#?(\d+)$/.exec(args.id.trim())?.[1];
+    if (num) {
+      const repo = args.repo
+        ?.trim()
+        .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
+        .replace(/\/+$/, "");
+      for (const kind of ["issues", "pulls"] as const) {
+        if (repo) {
+          const exact = await c.get(`${kind}/${repo}/${num}`);
+          if (exact) return renderDocument(exact, args);
+        }
+        const file = repo ? `${kind}/*${repo}*/${num}` : `${kind}/*/${num}`;
+        const matches = await c.query({ kind, file, limit: 10 }, 0);
+        if (matches.items.length === 1) {
+          const doc = await c.get(matches.items[0].id);
+          if (doc) return renderDocument(doc, args);
+        }
+        if (matches.items.length > 1) {
+          const ownPrefixes = [`${kind}/${args.corpus}/`, `${kind}/ietf-wg-${args.corpus}/`];
+          const own = matches.items.filter((x) =>
+            ownPrefixes.some((p) => x.id.toLowerCase().startsWith(p)),
+          );
+          if (own.length === 1) {
+            const doc = await c.get(own[0].id);
+            if (doc) return renderDocument(doc, args);
+          }
+          throw new UserError(
+            `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")} (pass repo or full id)`,
+          );
+        }
+      }
+    }
+    throw new UserError("Document not in the published snapshot");
   }
   async function readDraft(args: {
     corpus?: string;
@@ -608,43 +641,11 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       schema: selection,
       run: async (a) => stub(a.corpus).count(a),
     },
-    list_files: {
-      description: "Page through record identifiers and citation URLs without bodies.",
-      schema: selection,
-      run: async (a) => {
-        const result = await stub(a.corpus).query(a, 0);
-        return {
-          ...result,
-          items: result.items.map(({ id, kind, title, url, date }) => ({
-            id,
-            kind,
-            title,
-            url,
-            date,
-          })),
-        };
-      },
-    },
     read_file_section: {
       description:
-        "Read verbatim clean text (mail threads, issues, extracted PDFs, minutes, drafts) from the corpus snapshot by record id or citation url. Use this instead of web-browsing returned URLs; section='outline' lists sections. Reports partial reads.",
-      schema: read,
+        "Read verbatim clean text (mail threads, issues, extracted PDFs, minutes, drafts) from the corpus snapshot by record id, citation url, or bare issue/PR number (e.g. '#163' with optional repo='org/repo'). Use this instead of web-browsing returned URLs; section='outline' lists sections. Reports partial reads.",
+      schema: read.extend({ repo: z.string().min(1).max(200).optional() }),
       run: readDocument,
-    },
-    get_by_url: {
-      description:
-        "Resolve a citation URL against the gathered snapshot, without arbitrary network fetching.",
-      schema: corpus.extend({ url: z.url().max(2000) }),
-      run: async (a) => {
-        const d = await stub(a.corpus).get(a.url, true);
-        return d
-          ? {
-              ...d,
-              text: d.text.slice(0, 20000),
-              partial: d.text.length > 20000,
-            }
-          : { found: false };
-      },
     },
     grep_corpus: {
       description:
@@ -706,26 +707,6 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       schema: selection,
       run: async (a) => stub(a.corpus).labels(a),
     },
-    list_drafts: {
-      description: "Gathered draft revisions and lifecycle metadata.",
-      schema: selection,
-      run: async (a) => {
-        const page = await stub(a.corpus).query({ ...a, kind: "drafts" }, 0);
-        return {
-          ...page,
-          items: page.items.map((item) => {
-            const {
-              text: _t,
-              partial: _p,
-              ...d
-            } = item as typeof item & {
-              partial?: boolean;
-            };
-            return d;
-          }),
-        };
-      },
-    },
     get_draft: {
       description:
         "Read clean plain-text Internet-Draft by gathered ID, draft name, or Datatracker/ietf.org draft URL (e.g. 'draft-ietf-httpbis-...' with or without revision). Reads from the corpus snapshot first, falling back to live IETF archive if not gathered yet; prefer this over web browsing.",
@@ -738,83 +719,6 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       }),
       openWorld: true,
       run: readDraft,
-    },
-    get_issue: {
-      description:
-        "Read a GitHub issue or pull request by record ID or bare number (e.g. id='issues/org/repo/163' or number=163, optionally with repo='org/repo').",
-      schema: corpus.extend({
-        id: text.optional(),
-        number: z.union([z.number().int().positive(), z.string().regex(/^#?\d+$/)]).optional(),
-        repo: z.string().min(1).max(200).optional(),
-        start: z.number().int().min(1).default(1),
-        lines: z.number().int().min(1).max(500).default(200),
-        section: z.string().max(80).optional(),
-      }),
-      run: async (a) => {
-        const ref = a.id?.trim() ?? (a.number !== undefined ? String(a.number) : "");
-        if (!ref) throw new UserError("Provide either id or number");
-        const c = stub(a.corpus);
-        if (a.id) {
-          const direct = await c.get(a.id, /^https?:\/\//i.test(a.id));
-          if (direct) return renderDocument(direct, a);
-        }
-        const num = /^#?(\d+)$/.exec(ref)?.[1];
-        if (num) {
-          const repo = a.repo
-            ?.trim()
-            .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
-            .replace(/\/+$/, "");
-          for (const kind of ["issues", "pulls"] as const) {
-            if (repo) {
-              const exact = await c.get(`${kind}/${repo}/${num}`);
-              if (exact) return renderDocument(exact, a);
-            }
-            const file = repo ? `${kind}/*${repo}*/${num}` : `${kind}/*/${num}`;
-            const matches = await c.query({ kind, file, limit: 10 }, 0);
-            if (matches.items.length === 1) {
-              const doc = await c.get(matches.items[0].id);
-              if (doc) return renderDocument(doc, a);
-            }
-            if (matches.items.length > 1) {
-              const ownPrefixes = [`${kind}/${a.corpus}/`, `${kind}/ietf-wg-${a.corpus}/`];
-              const own = matches.items.filter((x) =>
-                ownPrefixes.some((p) => x.id.toLowerCase().startsWith(p)),
-              );
-              if (own.length === 1) {
-                const doc = await c.get(own[0].id);
-                if (doc) return renderDocument(doc, a);
-              }
-              throw new UserError(
-                `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")} (pass repo or full id)`,
-              );
-            }
-          }
-        }
-        throw new UserError("Document not in the published snapshot");
-      },
-    },
-    list_meetings: {
-      description:
-        "Gathered session summaries and associated meeting identifiers. Use read_minutes(corpus, id, kind?) to read official minutes, transcripts, bluesheets, polls, or fallback ietfminutes.org auto-minutes.",
-      schema: selection,
-      run: async (a) => {
-        const page = await stub(a.corpus).query({ ...a, kind: "sessions" }, 0);
-        return {
-          ...page,
-          items: page.items.map((d) => {
-            const m = d.metadata as Record<string, unknown>;
-            return {
-              id: d.id,
-              meeting: m.meeting ?? null,
-              title: d.title,
-              date: d.date,
-              url: d.url,
-              duration: m.requested_duration ?? null,
-              attendees: m.attendees ?? null,
-            };
-          }),
-        };
-      },
     },
     read_minutes: {
       description:
@@ -1449,9 +1353,9 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         };
       },
     },
-    search_groups: {
+    find_efforts: {
       description:
-        "Search the gathered groups and charters mirror. Operator must gather the groups corpus first.",
+        "Find chartered IETF/IRTF efforts by searching the gathered groups and charters mirror.",
       schema: z.object({
         query: text,
         limit: z.number().int().min(1).max(100).default(20),
@@ -1527,35 +1431,46 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         };
       },
     },
-    search_rfc_index: {
+    search_rfcs: {
       description:
-        "Search the gathered RFC corpus catalogue without returning full bodies. For full status and reference graph use get_rfc_info.",
+        "Search published RFCs. mode='text' (default) searches RFC text semantically/lexically (optionally scoped to one rfc number); mode='index' returns compact RFC catalogue metadata (status, obsoletedBy, abstract).",
       schema: z.object({
         query: text,
-        limit: z.number().int().min(1).max(100).default(20),
+        mode: z.enum(["text", "index"]).default("text"),
+        rfc: RfcNumber.optional(),
+        limit: z.number().int().min(1).max(100).default(10),
       }),
       run: async (a) => {
-        const res = await stub("rfcs").search(a.query, { limit: a.limit }, 0);
-        return {
-          ...res,
-          items: res.items.map((d) => {
-            const m = d.metadata as Record<string, unknown>;
-            return {
-              id: d.id,
-              rfc: m.doc_id ?? d.id.replace(/^rfcs\//, "").toUpperCase(),
-              title: d.title,
-              url: d.url,
-              status: m.status ?? d.state,
-              pubDate: m.pub_date ?? "",
-              obsoletedBy: Array.isArray(m.obsoleted_by) ? m.obsoleted_by : [],
-              updatedBy: Array.isArray(m.updated_by) ? m.updated_by : [],
-              score: d.score,
-              ...(typeof m.abstract === "string" && m.abstract
-                ? { abstract: m.abstract.slice(0, 280) }
-                : {}),
-            };
-          }),
-        };
+        if (a.mode === "index") {
+          const res = await stub("rfcs").search(a.query, { limit: a.limit }, 0);
+          return {
+            ...res,
+            items: res.items.map((d) => {
+              const m = d.metadata as Record<string, unknown>;
+              return {
+                id: d.id,
+                rfc: m.doc_id ?? d.id.replace(/^rfcs\//, "").toUpperCase(),
+                title: d.title,
+                url: d.url,
+                status: m.status ?? d.state,
+                pubDate: m.pub_date ?? "",
+                obsoletedBy: Array.isArray(m.obsoleted_by) ? m.obsoleted_by : [],
+                updatedBy: Array.isArray(m.updated_by) ? m.updated_by : [],
+                score: d.score,
+                ...(typeof m.abstract === "string" && m.abstract
+                  ? { abstract: m.abstract.slice(0, 280) }
+                  : {}),
+              };
+            }),
+          };
+        }
+        return semantic({
+          query: a.query,
+          limit: Math.min(a.limit, 30),
+          corpus: "rfcs",
+          file: a.rfc ? `rfcs/rfc${a.rfc}` : undefined,
+          offset: 0,
+        });
       },
     },
     get_rfc_section: {
@@ -1624,32 +1539,23 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       run: async (a) => stub(a.corpus).status(),
     },
   };
-  defs.find_efforts = {
-    ...defs.search_groups,
-    description: "Find chartered efforts by searching the gathered group/charter mirror.",
-  };
   defs.search_corpus = {
     description:
-      "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text instead of web-fetching url.",
-    schema: selection.omit({ file: true, offset: true }).extend({ query: text }),
-    run: (a) => semantic({ ...a, offset: 0 }),
-  };
-  defs.search_rfc_text = {
-    description:
-      "Search what RFCs say, semantically when AI is configured. Optionally scope to one RFC number. Does not establish absence.",
-    schema: z.object({
-      query: text,
-      rfc: RfcNumber.optional(),
-      limit: z.number().int().min(1).max(30).default(10),
-    }),
-    run: (a) =>
-      semantic({
-        query: a.query,
-        limit: a.limit,
-        corpus: "rfcs",
-        file: a.rfc ? `rfcs/rfc${a.rfc}` : undefined,
-        offset: 0,
-      }),
+      "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured. Use sort='date' for chronological topic progression. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text instead of web-fetching url.",
+    schema: selection
+      .omit({ file: true, offset: true })
+      .extend({ query: text, sort: z.enum(["relevance", "date"]).optional() }),
+    run: async (a) => {
+      const { sort, ...rest } = a;
+      const result = await semantic({ ...rest, offset: 0 });
+      if (sort === "date") {
+        return {
+          ...result,
+          items: [...result.items].sort((x, y) => x.date.localeCompare(y.date)),
+        };
+      }
+      return result;
+    },
   };
   defs.find_related = {
     description: "Find passages related to a gathered document using its text as a semantic query.",
@@ -1665,78 +1571,6 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         { passage: true, excludeId: a.id },
       );
     },
-  };
-  defs.search_corpora = {
-    description: "Search up to ten named corpora and retain per-corpus failures and ranking modes.",
-    schema: z.object({
-      corpora: z.array(Name).min(1).max(10),
-      query: text,
-      limit: z.number().int().min(1).max(20).default(5),
-    }),
-    run: async (a) => {
-      let vector: number[] | undefined;
-      let embedFailed = false;
-      let embedTimedOut = false;
-      if (env.AI && env.VECTORS && env.EMBEDDINGS === "on") {
-        try {
-          vector = await embedQuery(env, a.query);
-        } catch (err) {
-          if (err instanceof EmbedTimeoutError) embedTimedOut = true;
-          else embedFailed = true;
-        }
-      }
-      return Promise.all(
-        a.corpora.map(async (corpus: string) => {
-          try {
-            return {
-              corpus,
-              ...(await semantic(
-                { ...a, corpus, offset: 0 },
-                { vector, embedFailed, embedTimedOut },
-              )),
-            };
-          } catch (error) {
-            return { corpus, error: publicError(error, operator) };
-          }
-        }),
-      );
-    },
-  };
-  defs.read_topic = {
-    description:
-      "Chronological passages about a topic, with original citations and explicit non-exhaustive ranking.",
-    schema: selection.omit({ file: true, offset: true }).extend({ query: text }),
-    run: async (a) => {
-      const result = await semantic({ ...a, offset: 0 });
-      return {
-        ...result,
-        items: result.items.sort((x, y) => x.date.localeCompare(y.date)),
-      };
-    },
-  };
-  defs.get_chunks_batch = {
-    description: "Read several gathered records in one call with per-record errors.",
-    schema: corpus.extend({ ids: z.array(text).min(1).max(20) }),
-    run: async (a) => {
-      const docs = await stub(a.corpus).getBatch(a.ids);
-      const byId = new Map(docs.map((d) => [d.id, d]));
-      return a.ids.map((id: string) => {
-        const d = byId.get(id);
-        return d
-          ? renderDocument(d, { start: 1, lines: 100 })
-          : { id, error: "Document not in the published snapshot" };
-      });
-    },
-  };
-  defs.find_citations = {
-    description:
-      "Find exact draft/RFC references in gathered records, with denominator and pagination.",
-    schema: selection.extend({ reference: text }),
-    run: async (a) => defs.grep_corpus.run({ ...a, pattern: a.reference }),
-  };
-  defs.find_message_citations = {
-    ...defs.find_citations,
-    description: "Find literal message identifiers or URLs cited in the gathered record.",
   };
   defs.find_replies = {
     description:
@@ -1775,38 +1609,52 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.which_corpus = {
     description:
-      "Search up to twenty configured corpora, returning scored matches; reports omitted corpora.",
+      "Search configured corpora (up to 100) to route a query to the most relevant corpora; reports any omitted corpora.",
     schema: z.object({ query: text }),
     run: async (a) => {
       const all = await registry.list();
-      const results = await Promise.all(
-        all.slice(0, 20).map(async (c) => {
-          try {
-            const res = await stub(c.name).search(a.query, { limit: 3 }, 0);
-            return {
-              corpus: c.name,
-              topScore: res.items[0]?.score ?? 0,
-              hits: res.items.map(({ id, kind, title, date, score }) => ({
-                id,
-                kind,
-                title,
-                date,
-                score,
-              })),
-            };
-          } catch (error) {
-            return { corpus: c.name, error: publicError(error, operator) };
+      const targets = all.slice(0, 100);
+      const results: Array<
+        | {
+            corpus: string;
+            topScore: number;
+            hits: Array<{ id: string; kind: string; title: string; date: string; score: number }>;
           }
-        }),
-      );
+        | { corpus: string; error: string }
+      > = [];
+      for (let i = 0; i < targets.length; i += 20) {
+        const batch = await Promise.all(
+          targets.slice(i, i + 20).map(async (c) => {
+            try {
+              const res = await stub(c.name).search(a.query, { limit: 3 }, 0);
+              return {
+                corpus: c.name,
+                topScore: res.items[0]?.score ?? 0,
+                hits: res.items.map(({ id, kind, title, date, score }) => ({
+                  id,
+                  kind,
+                  title,
+                  date,
+                  score,
+                })),
+              };
+            } catch (error) {
+              return { corpus: c.name, error: publicError(error, operator) };
+            }
+          }),
+        );
+        results.push(...batch);
+      }
       results.sort(
         (x, y) =>
           ("topScore" in y ? (y.topScore ?? 0) : -1) - ("topScore" in x ? (x.topScore ?? 0) : -1),
       );
       const failed = results.filter((r) => "error" in r).length;
+      const nonEmpty = results.filter((r) => "error" in r || r.hits.length > 0);
       return {
-        results,
-        omitted: Math.max(0, all.length - 20),
+        results: nonEmpty.length ? nonEmpty.slice(0, 20) : results.slice(0, 20),
+        searched: targets.length,
+        omitted: Math.max(0, all.length - targets.length),
         ...(failed ? { partial: true, failed } : {}),
       };
     },
@@ -2074,28 +1922,16 @@ const EDGE_CACHE_TOOLS = new Set([
   "overview",
   "chunks",
   "count",
-  "list_files",
   "read_file_section",
-  "get_by_url",
   "grep_corpus",
   "read_digest",
   "list_labels",
-  "list_drafts",
-  "get_issue",
-  "list_meetings",
   "read_minutes",
-  "search_groups",
   "find_efforts",
-  "search_rfc_index",
+  "search_rfcs",
   "get_rfc_section",
   "search_corpus",
-  "search_rfc_text",
   "find_related",
-  "search_corpora",
-  "read_topic",
-  "get_chunks_batch",
-  "find_citations",
-  "find_message_citations",
   "find_replies",
   "tally_positions",
   "which_corpus",
@@ -2125,7 +1961,24 @@ function isCacheableResult(value: unknown): boolean {
   return true;
 }
 
+// Back-compat shim for tool names referenced inside vendored skills/ that cannot be edited here.
+function resolveAlias(method: string, args: unknown): [string, unknown] {
+  const obj = args && typeof args === "object" ? (args as Record<string, unknown>) : {};
+  if (method === "search_rfc_text") return ["search_rfcs", { ...obj, mode: "text" }];
+  if (method === "search_rfc_index") return ["search_rfcs", { ...obj, mode: "index" }];
+  if (method === "list_files") return ["read_digest", obj];
+  if (method === "get_issue") {
+    const { number, id, ...rest } = obj;
+    return [
+      "read_file_section",
+      { ...rest, id: id ?? (number !== undefined ? String(number) : "") },
+    ];
+  }
+  return [method, args];
+}
+
 export async function invoke(defs: Record<string, Definition>, method: string, args: unknown) {
+  [method, args] = resolveAlias(method, args);
   const definition = Object.hasOwn(defs, method) ? defs[method] : undefined;
   if (!definition) throw new Error("Unknown or unauthorized operation");
   const parsed = definition.schema.parse(args);

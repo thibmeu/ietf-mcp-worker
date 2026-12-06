@@ -1,8 +1,8 @@
 # ietf-mcp-worker
 
-Shared IETF research MCP server for Cloudflare Workers (TypeScript + Effect +
-Durable Objects SQLite). Public readers share corpora, upstream fetches, refresh
-jobs, and embeddings.
+Shared IETF research MCP server for Cloudflare Workers (TypeScript +
+Durable Objects SQLite + QuickJS sandbox). Public readers share corpora,
+upstream fetches, refresh jobs, and embeddings.
 
 Based on [mnot/ietf-llm](https://github.com/mnot/ietf-llm) (`10465d5f`) and its
 [code-mode proposal](https://github.com/mnot/ietf-llm/pull/356); see
@@ -10,20 +10,18 @@ Based on [mnot/ietf-llm](https://github.com/mnot/ietf-llm) (`10465d5f`) and its
 
 ## Endpoints
 
-- **`/mcp`** — Hybrid MCP (default): 16 core direct tools (including
-  `meeting_agenda`, `get_group_info`, and `format_ietf_comments` — no Dynamic
-  Worker needed for routine lookups or reviews) plus `search` and `execute`
-  (sandboxed JavaScript calling `ietf.call(op, args)` for multi-step queries and
-  specialized tools such as `summarize` and `list_topics`).
-- **`/mcp/classic`** — All direct tools without Code Mode.
-- **`/admin/*`** — Operator routes protected by Cloudflare Access
-  (`ctx.access.getIdentity()`, optionally pinned via `OPERATOR_EMAIL` and
-  `CF_ACCESS_AUD`) for custom corpora, `stop_gather`, refresh schedules, and the
-  `rfcs`/`groups` mirrors.
+- **`/mcp`** — Hybrid MCP: 19 core direct tools (edge-cached, covering corpora,
+  search, grep, digests, drafts, RFCs, groups, agendas, comments, and norms) plus
+  `search` and `execute` (QuickJS WASM sandbox calling `ietf.call(op, args)` for
+  multi-step joins, loops, and specialized tools such as `summarize` and
+  `list_topics`).
+- **`/admin/*`** — Operator Worker (`ietf-mcp-admin`) protected by Cloudflare
+  Access (`ctx.access.getIdentity()`, optionally pinned via `OPERATOR_EMAIL` and
+  `CF_ACCESS_AUD`) for dashboard metrics, manual full gathers, `stop_gather`, and
+  indexing.
 
 Connect any Streamable HTTP MCP client (CORS is enabled) to
-`https://ietf-mcp.thibmeu.com/mcp` (or `/mcp/classic` for all direct tools, or
-`http://localhost:8787/mcp` locally).
+`https://ietf-mcp.thibmeu.com/mcp` (or `http://localhost:8787/mcp` locally).
 
 ## Connect
 
@@ -69,14 +67,16 @@ For operator mutations, set
 
 ## Data model
 
-- **Public gathers:** Anyone can bootstrap a missing chartered IETF/IRTF group
-  or public IETF mailing list (e.g. `ai-in-standards`, `ietf-announce`,
-  `architecture-discuss`) with `start_gather` (verified against Datatracker and
-  Mailarchive, bounded by `DAILY_GATHERS`, reusing snapshots fresher than 24 h).
-  Covered groups bootstrap from the
-  [ietf-llm seed store](https://seed-store.mnot.net/v11/index.json) via a single
-  SHA-256-verified download, stage a pre-publish IMAP mail delta, and publish
-  atomically as an immutable snapshot.
+- **Public gathers & hourly deltas:** Anyone can bootstrap a missing chartered
+  IETF/IRTF group or public IETF mailing list (e.g. `ai-in-standards`,
+  `ietf-announce`, `architecture-discuss`) with `start_gather` (verified against
+  Datatracker and Mailarchive, new corpora bounded by `DAILY_GATHERS`). Existing
+  corpora allow incremental delta refreshes at most once per hour (IMAP UID
+  cursor, GitHub `since`, Datatracker `time__gte`), while weekly full rebuilds
+  refresh people and topic clusters and prune deletions. Covered groups bootstrap
+  from the [ietf-llm seed store](https://seed-store.mnot.net/v11/index.json) via
+  a single SHA-256-verified download, stage a pre-publish IMAP mail delta, and
+  publish atomically.
 - **Cold & scheduled refreshes:** Derive `people` (Datatracker IDs + multi-word
   names) and `topics` (k-means over Workers AI embeddings), preserving the last
   good snapshot on failure.
@@ -111,10 +111,10 @@ npm run deploy
 
 ## Bounds & docs
 
-- **Quotas:** 120 req/min/IP (public), `DAILY_EXECUTIONS=100`,
-  `DAILY_GATHERS=20`, `DAILY_SUMMARIES=200`.
-- **Sandbox (`execute`):** 100 ms CPU, 10 s deadline, 40 host calls, no network,
-  16k code chars, 24k output chars.
+- **Quotas:** 120 req/min/IP (public), `DAILY_GATHERS=20` (new corpora),
+  1 refresh/hour per existing corpus, `DAILY_SUMMARIES=200`.
+- **Sandbox (`execute`):** QuickJS WASM (16 MB heap, 10 s deadline, 40 host
+  calls, no network, 16k code chars, 64k output chars).
 - **Upstream & storage:** 2 concurrent fetches/origin with conditional GET and
   `Retry-After` backoff; 8 MiB fetched body, 300 PDF pages, 1.9 MB row cap,
   100,000 pagination offset cap.

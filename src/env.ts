@@ -4,7 +4,6 @@ import type { SharedFetch } from "./fetch";
 export interface Env {
   CORPUS: DurableObjectNamespace;
   UPSTREAM: DurableObjectNamespace;
-  LOADER?: WorkerLoader;
   EVAL?: Service<EvalWorker>;
   RATE_LIMIT: RateLimit;
   AI?: Ai;
@@ -15,7 +14,6 @@ export interface Env {
   CF_API_TOKEN?: string;
   GITHUB_TOKEN?: string;
   EMBEDDINGS?: string;
-  DAILY_EXECUTIONS?: string;
   DAILY_GATHERS?: string;
   DAILY_SUMMARIES?: string;
 }
@@ -35,7 +33,6 @@ export type CorpusClient = Client<
   | "query"
   | "count"
   | "get"
-  | "getBatch"
   | "labels"
   | "threads"
   | "replies"

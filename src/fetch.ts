@@ -1,9 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
-import { Effect, Schedule, Semaphore } from "effect";
-import { Failure } from "./domain";
+import { Failure, Gate, hash } from "./domain";
 import { fetchClient, type Env } from "./env";
 import { readMailbox, type MailResult } from "./mail";
-import { hash } from "./domain";
 import { model, POOLING } from "./embeddings";
 import { Buffer } from "node:buffer";
 
@@ -52,7 +50,7 @@ type CacheRow = CachedResponse & {
 /** One object per origin: coalesces identical requests and limits origin concurrency globally. */
 export class SharedFetch extends DurableObject<Env> {
   private inflight = new Map<string, Promise<CachedResponse>>();
-  private slots = Semaphore.makeUnsafe(2);
+  private slots = new Gate(2);
   private mailInflight = new Map<string, Promise<Awaited<ReturnType<typeof readMailbox>>>>();
   private embeddingInflight = new Map<string, Promise<number[]>>();
   constructor(ctx: DurableObjectState, env: Env) {
@@ -208,194 +206,191 @@ export class SharedFetch extends DurableObject<Env> {
     if (cached && cached.expires > Date.now()) return cached;
     const existing = this.inflight.get(key);
     if (existing) return existing;
-    const work = Effect.tryPromise({
-      try: async (signal) => {
-        const backoff = this.ctx.storage.sql
-          .exec<{ until: number }>("SELECT until FROM backoff LIMIT 1")
-          .toArray()[0];
-        if (backoff && backoff.until > Date.now())
-          throw new Failure({
-            message: `Upstream cooling down until ${new Date(backoff.until).toISOString()}`,
+    const fetchOnce = async (): Promise<CachedResponse> => {
+      const signal = AbortSignal.timeout(30_000);
+      const backoff = this.ctx.storage.sql
+        .exec<{ until: number }>("SELECT until FROM backoff LIMIT 1")
+        .toArray()[0];
+      if (backoff && backoff.until > Date.now())
+        throw new Failure({
+          message: `Upstream cooling down until ${new Date(backoff.until).toISOString()}`,
+        });
+      const headers: Record<string, string> = {
+        Accept: accept,
+        "User-Agent": USER_AGENT,
+      };
+      if (cached?.etag) headers["If-None-Match"] = cached.etag;
+      if (cached?.modified) headers["If-Modified-Since"] = cached.modified;
+      let usedAuth = false;
+      if (url.hostname === "api.github.com" && this.env.GITHUB_TOKEN) {
+        headers.Authorization = `Bearer ${this.env.GITHUB_TOKEN}`;
+        usedAuth = true;
+      }
+      const fetchFollow = async () => {
+        let current = url;
+        let res: Response | undefined;
+        for (let redirects = 0; redirects < 5; redirects++) {
+          res = await fetch(current, {
+            headers,
+            signal,
+            redirect: "manual",
           });
-        const headers: Record<string, string> = {
-          Accept: accept,
-          "User-Agent": USER_AGENT,
-        };
-        if (cached?.etag) headers["If-None-Match"] = cached.etag;
-        if (cached?.modified) headers["If-Modified-Since"] = cached.modified;
-        let usedAuth = false;
-        if (url.hostname === "api.github.com" && this.env.GITHUB_TOKEN) {
-          headers.Authorization = `Bearer ${this.env.GITHUB_TOKEN}`;
-          usedAuth = true;
-        }
-        const fetchFollow = async () => {
-          let current = url;
-          let res: Response | undefined;
-          for (let redirects = 0; redirects < 5; redirects++) {
-            res = await fetch(current, {
-              headers,
-              signal,
-              redirect: "manual",
+          if (![301, 302, 303, 307, 308].includes(res.status)) break;
+          const location = res.headers.get("location");
+          await res.body?.cancel();
+          if (!location)
+            throw new Failure({
+              message: `Upstream ${current.hostname} returned redirect without location`,
             });
-            if (![301, 302, 303, 307, 308].includes(res.status)) break;
-            const location = res.headers.get("location");
-            await res.body?.cancel();
-            if (!location)
-              throw new Failure({
-                message: `Upstream ${current.hostname} returned redirect without location`,
-              });
-            const next = publicUrl(new URL(location, current).href);
-            if (next.origin !== current.origin) delete headers.Authorization;
-            current = next;
-          }
-          if (!res) throw new Error("No upstream response");
-          if ([301, 302, 303, 307, 308].includes(res.status)) {
-            await res.body?.cancel();
-            throw new Failure({ message: "Too many upstream redirects" });
-          }
-          return res;
-        };
-        let response = await fetchFollow();
-        // Fine-grained PATs can be rejected by org policies (403, not rate-limited) on public repos; retry unauthenticated once.
-        if (
-          url.hostname === "api.github.com" &&
-          usedAuth &&
-          response.status === 403 &&
-          response.headers.get("x-ratelimit-remaining") !== "0" &&
-          !response.headers.has("retry-after")
-        ) {
-          await response.body?.cancel();
-          delete headers.Authorization;
-          usedAuth = false;
-          response = await fetchFollow();
+          const next = publicUrl(new URL(location, current).href);
+          if (next.origin !== current.origin) delete headers.Authorization;
+          current = next;
         }
-        if (response.status === 304 && cached) {
-          await response.body?.cancel();
-          const now = Date.now();
-          const etag = response.headers.get("etag") ?? cached.etag;
-          const modified = response.headers.get("last-modified") ?? cached.modified;
-          this.ctx.storage.sql.exec(
-            "UPDATE cache SET fetchedAt=?, expires=?, etag=?, modified=? WHERE key=?",
-            now,
-            now + ttl * 1000,
-            etag,
-            modified,
-            key,
-          );
-          return { ...cached, fetchedAt: now };
+        if (!res) throw new Error("No upstream response");
+        if ([301, 302, 303, 307, 308].includes(res.status)) {
+          await res.body?.cancel();
+          throw new Failure({ message: "Too many upstream redirects" });
         }
-        const githubRateLimited =
-          response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0";
-        if (
-          !response.ok &&
-          (usedAuth || !this.env.GITHUB_TOKEN) &&
-          (response.status === 429 || githubRateLimited || response.headers.has("retry-after"))
-        ) {
-          let seconds = 60;
-          const retryAfter = response.headers.get("retry-after");
-          const reset = response.headers.get("x-ratelimit-reset");
-          if (retryAfter) {
-            seconds = /^\d+$/.test(retryAfter)
-              ? Number(retryAfter)
-              : Math.max(1, (Date.parse(retryAfter) - Date.now()) / 1000);
-          } else if (githubRateLimited && reset && /^\d+$/.test(reset)) {
-            seconds = Math.max(1, Number(reset) - Date.now() / 1000);
-          }
-          this.ctx.storage.sql.exec("DELETE FROM backoff");
-          this.ctx.storage.sql.exec(
-            "INSERT INTO backoff VALUES (?)",
-            Date.now() + Math.min(86400, Number.isFinite(seconds) ? seconds : 60) * 1000,
-          );
+        return res;
+      };
+      let response = await fetchFollow();
+      // Fine-grained PATs can be rejected by org policies (403, not rate-limited) on public repos; retry unauthenticated once.
+      if (
+        url.hostname === "api.github.com" &&
+        usedAuth &&
+        response.status === 403 &&
+        response.headers.get("x-ratelimit-remaining") !== "0" &&
+        !response.headers.has("retry-after")
+      ) {
+        await response.body?.cancel();
+        delete headers.Authorization;
+        usedAuth = false;
+        response = await fetchFollow();
+      }
+      if (response.status === 304 && cached) {
+        await response.body?.cancel();
+        const now = Date.now();
+        const etag = response.headers.get("etag") ?? cached.etag;
+        const modified = response.headers.get("last-modified") ?? cached.modified;
+        this.ctx.storage.sql.exec(
+          "UPDATE cache SET fetchedAt=?, expires=?, etag=?, modified=? WHERE key=?",
+          now,
+          now + ttl * 1000,
+          etag,
+          modified,
+          key,
+        );
+        return { ...cached, fetchedAt: now };
+      }
+      const githubRateLimited =
+        response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0";
+      if (
+        !response.ok &&
+        (usedAuth || !this.env.GITHUB_TOKEN) &&
+        (response.status === 429 || githubRateLimited || response.headers.has("retry-after"))
+      ) {
+        let seconds = 60;
+        const retryAfter = response.headers.get("retry-after");
+        const reset = response.headers.get("x-ratelimit-reset");
+        if (retryAfter) {
+          seconds = /^\d+$/.test(retryAfter)
+            ? Number(retryAfter)
+            : Math.max(1, (Date.parse(retryAfter) - Date.now()) / 1000);
+        } else if (githubRateLimited && reset && /^\d+$/.test(reset)) {
+          seconds = Math.max(1, Number(reset) - Date.now() / 1000);
         }
-        if (!response.ok) {
-          let detail = "";
-          if (response.body) {
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let raw = "";
-            try {
-              while (raw.length < 2048) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                raw += decoder.decode(value, { stream: true });
-              }
-              raw += decoder.decode();
-            } catch {
-              // Ignore body read errors on failed responses.
-            } finally {
-              await reader.cancel().catch(() => {});
-            }
-            try {
-              const parsed = JSON.parse(raw) as { message?: unknown };
-              if (typeof parsed.message === "string" && parsed.message)
-                detail = `: ${parsed.message.slice(0, 200)}`;
-            } catch {
-              const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 120);
-              if (snippet) detail = `: ${snippet}`;
-            }
-          }
-          const rem = response.headers.get("x-ratelimit-remaining");
-          if (response.status === 403 && rem !== null) detail += ` [ratelimit-remaining=${rem}]`;
-          throw new Failure({
-            message: `Upstream ${url.hostname} returned ${response.status}${detail}`,
-            retryable: response.status >= 500 && !response.headers.has("retry-after"),
-          });
-        }
-        // Bound decoded bodies too: compressed Content-Length is not a memory limit.
-        let body = "",
-          bytes = 0;
-        const binary = (response.headers.get("content-type") ?? "").includes("pdf");
+        this.ctx.storage.sql.exec("DELETE FROM backoff");
+        this.ctx.storage.sql.exec(
+          "INSERT INTO backoff VALUES (?)",
+          Date.now() + Math.min(86400, Number.isFinite(seconds) ? seconds : 60) * 1000,
+        );
+      }
+      if (!response.ok) {
+        let detail = "";
         if (response.body) {
           const reader = response.body.getReader();
           const decoder = new TextDecoder();
-          const parts: Uint8Array[] = [];
+          let raw = "";
           try {
-            while (true) {
-              const item = await reader.read();
-              if (item.done) break;
-              bytes += item.value.byteLength;
-              if (bytes > 8 * 1024 * 1024)
-                throw new Error("Source exceeds 8 MiB; narrow the page or date window");
-              if (binary) parts.push(item.value);
-              else body += decoder.decode(item.value, { stream: true });
+            while (raw.length < 2048) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              raw += decoder.decode(value, { stream: true });
             }
-            body += decoder.decode();
-            if (binary) body = Buffer.concat(parts).toString("base64");
+            raw += decoder.decode();
+          } catch {
+            // Ignore body read errors on failed responses.
           } finally {
-            await reader.cancel();
+            await reader.cancel().catch(() => {});
+          }
+          try {
+            const parsed = JSON.parse(raw) as { message?: unknown };
+            if (typeof parsed.message === "string" && parsed.message)
+              detail = `: ${parsed.message.slice(0, 200)}`;
+          } catch {
+            const snippet = raw.replace(/\s+/g, " ").trim().slice(0, 120);
+            if (snippet) detail = `: ${snippet}`;
           }
         }
-        const result = {
-          body,
-          status: response.status,
-          type: response.headers.get("content-type") ?? "text/plain",
-          fetchedAt: Date.now(),
-        };
-        if (!binary)
-          this.save(
-            key,
-            result,
-            ttl,
-            response.headers.get("etag") ?? "",
-            response.headers.get("last-modified") ?? "",
-          );
-        return result;
-      },
-      catch: (cause) =>
-        cause instanceof Failure ? cause : new Failure({ message: String(cause) }),
-    }).pipe(Effect.timeout("30 seconds"));
+        const rem = response.headers.get("x-ratelimit-remaining");
+        if (response.status === 403 && rem !== null) detail += ` [ratelimit-remaining=${rem}]`;
+        throw new Failure({
+          message: `Upstream ${url.hostname} returned ${response.status}${detail}`,
+          retryable: response.status >= 500 && !response.headers.has("retry-after"),
+        });
+      }
+      // Bound decoded bodies too: compressed Content-Length is not a memory limit.
+      let body = "",
+        bytes = 0;
+      const binary = (response.headers.get("content-type") ?? "").includes("pdf");
+      if (response.body) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        const parts: Uint8Array[] = [];
+        try {
+          while (true) {
+            const item = await reader.read();
+            if (item.done) break;
+            bytes += item.value.byteLength;
+            if (bytes > 8 * 1024 * 1024)
+              throw new Error("Source exceeds 8 MiB; narrow the page or date window");
+            if (binary) parts.push(item.value);
+            else body += decoder.decode(item.value, { stream: true });
+          }
+          body += decoder.decode();
+          if (binary) body = Buffer.concat(parts).toString("base64");
+        } finally {
+          await reader.cancel();
+        }
+      }
+      const result = {
+        body,
+        status: response.status,
+        type: response.headers.get("content-type") ?? "text/plain",
+        fetchedAt: Date.now(),
+      };
+      if (!binary)
+        this.save(
+          key,
+          result,
+          ttl,
+          response.headers.get("etag") ?? "",
+          response.headers.get("last-modified") ?? "",
+        );
+      return result;
+    };
     // Acquire origin slot per attempt so retry backoff never starves other requests.
-    const pending = Effect.runPromise(
-      this.slots
-        .withPermits(1)(work)
-        .pipe(
-          Effect.retry({
-            times: 2,
-            schedule: Schedule.exponential("1 second"),
-            while: (error) => error instanceof Failure && error.retryable === true,
-          }),
-        ),
-    ).finally(() => this.inflight.delete(key));
+    const pending = (async () => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.slots.run(fetchOnce);
+        } catch (err) {
+          const failure = err instanceof Failure ? err : new Failure({ message: String(err) });
+          if (!failure.retryable || attempt >= 2) throw failure;
+          await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+        }
+      }
+    })().finally(() => this.inflight.delete(key));
     this.inflight.set(key, pending);
     return pending;
   }

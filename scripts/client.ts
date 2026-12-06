@@ -47,17 +47,23 @@ if (command === "help") {
     (process.env.CF_ACCESS_CLIENT_ID && process.env.CF_ACCESS_CLIENT_SECRET),
   );
   const client = new Client({ name: "ietf-mcp-cli", version: "0.1.0" });
-  const classic = new URL(base);
-  classic.pathname = "/mcp/classic";
   await client.connect(
-    new StreamableHTTPClientTransport(command === "stdio" ? base : classic, {
+    new StreamableHTTPClientTransport(base, {
       requestInit: { headers },
     }),
   );
+  const directTools = new Set((await client.listTools()).tools.map((t) => t.name));
   async function call(name: string, input: Record<string, unknown>) {
     if (command === "export" && !hasAccess)
       await new Promise((resolve) => setTimeout(resolve, 600));
-    const response = await client.callTool({ name, arguments: input });
+    const response = directTools.has(name)
+      ? await client.callTool({ name, arguments: input })
+      : await client.callTool({
+          name: "execute",
+          arguments: {
+            code: `async () => ietf.call(${JSON.stringify(name)}, ${JSON.stringify(input)})`,
+          },
+        });
     const content = response.content as { type: string; text?: string }[];
     const text = content
       .filter((x) => x.type === "text")
@@ -117,7 +123,7 @@ if (command === "help") {
           );
       }
       do {
-        const page = await call("list_files", {
+        const page = await call("read_digest", {
           corpus: args[0],
           limit: 50,
           offset,

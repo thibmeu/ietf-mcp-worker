@@ -352,11 +352,6 @@ export async function adminReport(env: Env, daysInput = 7): Promise<AdminReport>
   const byKind = new Map(quotaRows.map((q) => [q.kind, q.used]));
   const quotas = [
     {
-      kind: "execute",
-      used: byKind.get("execute") ?? 0,
-      limit: Number(env.DAILY_EXECUTIONS ?? "100"),
-    },
-    {
       kind: "gather",
       used: byKind.get("gather") ?? 0,
       limit: Number(env.DAILY_GATHERS ?? "20"),

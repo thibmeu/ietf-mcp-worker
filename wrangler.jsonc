@@ -7,12 +7,9 @@
   "workers_dev": false,
   "routes": [{ "pattern": "ietf-mcp.thibmeu.com/*", "zone_name": "thibmeu.com" }],
   "vars": {
-    "DAILY_EXECUTIONS": "100",
     "DAILY_GATHERS": "20",
     "DAILY_SUMMARIES": "200",
     "EMBEDDINGS": "on",
-    // Protect ietf-mcp.thibmeu.com/admin/* with Cloudflare Access; optionally set
-    // CF_ACCESS_AUD or OPERATOR_EMAIL to further restrict which Access identity is accepted.
   },
   // Topic clustering, summaries and semantic search use Workers AI + Vectorize.
   "ai": { "binding": "AI", "remote": true },
@@ -25,7 +22,6 @@
     ],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Corpus", "SharedFetch"] }],
-  "worker_loaders": [{ "binding": "LOADER" }],
   "services": [{ "binding": "EVAL", "service": "ietf-mcp-eval" }],
   "ratelimits": [
     {

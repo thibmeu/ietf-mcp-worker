@@ -1,10 +1,30 @@
-import { Data, Effect } from "effect";
 import { z } from "zod";
 
-export class Failure extends Data.TaggedError("Failure")<{
-  message: string;
-  retryable?: boolean;
-}> {}
+export class Failure extends Error {
+  readonly retryable?: boolean;
+  constructor(opts: { message: string; retryable?: boolean }) {
+    super(opts.message);
+    this.name = "Failure";
+    this.retryable = opts.retryable;
+  }
+}
+
+/** Async concurrency gate (replaces Effect.Semaphore without blocking DO reads). */
+export class Gate {
+  private active = 0;
+  private queue: (() => void)[] = [];
+  constructor(private readonly max = 1) {}
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.max) await new Promise<void>((r) => this.queue.push(r));
+    this.active++;
+    try {
+      return await fn();
+    } finally {
+      this.active--;
+      this.queue.shift()?.();
+    }
+  }
+}
 
 /** User-safe error whose message may be shown to unauthenticated MCP callers. */
 export class UserError extends Error {
@@ -22,12 +42,6 @@ export function publicError(error: unknown, operator: boolean): string {
     return "Operation failed";
   return message.slice(0, 300);
 }
-
-export const attempt = <A>(work: () => Promise<A>) =>
-  Effect.tryPromise({
-    try: work,
-    catch: (cause) => new Failure({ message: String(cause) }),
-  });
 
 export const Name = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,99}$/);
 export const DateString = z
@@ -100,6 +114,8 @@ export type Job = {
   skipped?: string[];
   /** This job imports a seed snapshot; a full gather follows it. */
   seed?: boolean;
+  /** Incremental delta upsert into the currently published snapshot. */
+  delta?: boolean;
   /** Derived-record phase after sources: people, topics, final. */
   phase?: string;
   config: CorpusConfig;
@@ -159,10 +175,10 @@ Participating & authoring:
 - When relevant to the request, use meeting_agenda (omit meeting for the current/upcoming IETF) to surface the official Datatracker agendaUrl, and get_group_info to surface clickable mailing list subscribeUrl and archiveUrl links.
 
 Routing:
-- Start with list_corpora and overview(corpus) before searching. Use find_efforts/search_groups for chartered group discovery and which_corpus to route across gathered corpora.
+- Start with list_corpora and overview(corpus) before searching. Use find_efforts for chartered group discovery and which_corpus to route across gathered corpora.
 - Prefer gathered primary records over web search. Missing coverage in overview is not evidence of no discussion; inspect gather_status (including skipped sources) before claiming absence.
 - Returned url fields are for citing to the user ONLY — do NOT web-fetch or browse them with a browser tool. Read full clean text (mail threads, issues, extracted PDFs, minutes, drafts) inside MCP via read_file_section(corpus, id) (which also accepts a citation url) or get_draft(id).
 - For meetings, read_minutes(corpus, id, kind?) reads official Datatracker minutes (default), transcripts, bluesheets, polls, and fallback AI-generated Markdown/HTML auto-minutes from ietfminutes.org (which never take precedence over official registered minutes).
 - After start_gather, poll gather_status until state is "done" before querying; covered groups bootstrap from verified seed snapshots quickly.
 - Check nextOffset / next on every paginated response and never infer totals from a capped page; use count for exact totals.
-${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, get_draft, get_rfc_info, get_group_info, meeting_agenda, format_ietf_comments, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and reserve execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;
+${codeMode ? "Hybrid mode is active: call the direct tools (list_corpora, overview, find_efforts, search_corpus, grep_corpus, read_file_section, read_digest, get_draft, draft_status, get_rfc_info, search_rfcs, get_group_info, meeting_agenda, format_ietf_comments, gather_status, start_gather, norms, read_skill) for single lookups. Use search to discover specialized operations, and execute (async JavaScript calling await ietf.call(name, args)) for multi-step joins, loops, or aggregations." : "Direct tools are active on this endpoint."}`;
