@@ -620,4 +620,46 @@ describe("domain contracts (seed x live parity, draft hygiene, upstream normaliz
       expect((await c.status()).job?.state).toBe("failed");
     });
   });
+
+  it("chunks Vectorize deleteByIds to <= 100 ids per call during stale vector cleanup", async () => {
+    const corpus = "contract-del100";
+    const stub = await populateCorpus(corpus, "v-new", new Date().toISOString(), [
+      {
+        id: "groups/test",
+        kind: "groups",
+        title: "Test",
+        text: "{}",
+        url: "https://datatracker.ietf.org/group/test/about/",
+        date: "",
+      },
+    ]);
+    const batchSizes: number[] = [];
+    const fakeVectors = {
+      deleteByIds: async (ids: string[]) => {
+        if (ids.length > 100)
+          throw new Error(`VECTOR_DELETE_ERROR: max id count is 100, got ${ids.length}`);
+        batchSizes.push(ids.length);
+        return { count: ids.length };
+      },
+    } as unknown as VectorizeIndex;
+    await runInDurableObject(stub, async (_i, s) => {
+      await s.storage.put("job", {
+        id: "v-new",
+        config: { name: corpus, group: corpus },
+        state: "done",
+        started: new Date().toISOString(),
+        finished: new Date().toISOString(),
+        completed: 1,
+      });
+      await s.storage.put("router_version", "v-new");
+      s.storage.sql.exec(
+        "INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES ('drafts/old-00','oldhash',290,?,1)",
+        corpus,
+      );
+      const c = new Corpus(s, { ...env, VECTORS: fakeVectors, EMBEDDINGS: "off" });
+      await c.alarm();
+      expect(s.storage.sql.exec("SELECT * FROM vectors").toArray()).toHaveLength(0);
+    });
+    expect(batchSizes).toEqual([100, 100, 90]);
+  });
 });

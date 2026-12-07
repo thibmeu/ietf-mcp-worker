@@ -305,7 +305,8 @@ export async function indexCorpusRouter(
         hash(`${ROUTER_NAMESPACE}:${corpus}:${capped.length + k}`),
       ),
     );
-    await env.VECTORS.deleteByIds(staleIds);
+    for (let start = 0; start < staleIds.length; start += 100)
+      await env.VECTORS.deleteByIds(staleIds.slice(start, start + 100));
   }
   return capped.length;
 }

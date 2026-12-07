@@ -75,6 +75,7 @@ export class Corpus extends DurableObject<Env> {
     eligible: number;
   };
   private cachedRoles?: RoleIndex;
+  private lastAlarmError?: string;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -1160,7 +1161,8 @@ export class Corpus extends DurableObject<Env> {
   async status() {
     this.ensurePublication();
     const job = await this.ctx.storage.get<Job>("job");
-    const alarmError = await this.ctx.storage.get<string>("last_alarm_error");
+    const alarmError =
+      this.lastAlarmError ?? (await this.ctx.storage.get<string>("last_alarm_error"));
     return {
       job,
       ...(alarmError ? { alarmError } : {}),
@@ -1251,10 +1253,13 @@ export class Corpus extends DurableObject<Env> {
       this.writing = true;
       try {
         await this.tick();
+        this.lastAlarmError = undefined;
         await this.ctx.storage.delete("last_alarm_error");
       } catch (err) {
         const message = String(err);
+        this.lastAlarmError = message;
         await this.ctx.storage.put("last_alarm_error", message);
+        await this.ctx.storage.sync();
         console.error(JSON.stringify({ event: "corpus_alarm_failed", error: message }));
         throw err;
       } finally {
@@ -1303,8 +1308,8 @@ export class Corpus extends DurableObject<Env> {
         const ids = await Promise.all(
           Array.from({ length: row.chunks }, (_, i) => vectorId(row.corpus, row.id, row.hash, i)),
         );
-        for (let start = 0; start < ids.length; start += 1000)
-          await this.env.VECTORS.deleteByIds(ids.slice(start, start + 1000));
+        for (let start = 0; start < ids.length; start += 100)
+          await this.env.VECTORS.deleteByIds(ids.slice(start, start + 100));
         this.ctx.storage.sql.exec("DELETE FROM vectors WHERE id=? AND hash=?", row.id, row.hash);
         this.ctx.storage.sql.exec(
           "DELETE FROM vector_chunks WHERE id=? AND hash=?",
@@ -2142,7 +2147,8 @@ export class Corpus extends DurableObject<Env> {
         : 0;
     const routerSynced =
       Boolean(version) && (await this.ctx.storage.get<string>("router_version")) === version;
-    const alarmError = (await this.ctx.storage.get<string>("last_alarm_error")) ?? null;
+    const alarmError =
+      this.lastAlarmError ?? (await this.ctx.storage.get<string>("last_alarm_error")) ?? null;
     return {
       version: version ?? null,
       published: pub?.published ?? null,
