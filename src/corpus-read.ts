@@ -36,6 +36,7 @@ export type RoleIndex = {
   hasMetadataRole: boolean;
   supersededDrafts: Set<string>;
   latestDraftIds: string[];
+  latestDraftByStem: Map<string, string>;
 };
 
 export type ChunkHit = {
@@ -420,6 +421,8 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
   }
   const supersededDrafts = new Set<string>();
   const latestDraftIds: string[] = [];
+  const latestDraftByStem = new Map<string, string>();
+  for (const [stem, entry] of latestByStem) latestDraftByStem.set(stem, entry.id);
   for (const { id } of sql
     .exec<{ id: string }>("SELECT id FROM documents WHERE version=? AND kind='drafts'", version)
     .toArray()) {
@@ -442,6 +445,7 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
     hasMetadataRole,
     supersededDrafts,
     latestDraftIds,
+    latestDraftByStem,
   };
 }
 
@@ -1250,7 +1254,17 @@ export function resolveSearchChunks(
 ) {
   const limit = Math.max(1, Math.min(50, filters.limit ?? 20));
   const capped = hits.slice(0, 50);
-  const uniqueIds = [...new Set(capped.map((h) => h.id))];
+  const hideOldDrafts = !filters.include_old_revisions && !filters.file;
+  const idSet = new Set(capped.map((h) => h.id));
+  // If a Vectorize hit points to a superseded draft revision (before sweep completes), also fetch its latest revision.
+  if (hideOldDrafts && idx.supersededDrafts.size) {
+    for (const h of capped) {
+      if (!idx.supersededDrafts.has(h.id)) continue;
+      const latestId = idx.latestDraftByStem.get(h.id.replace(/-\d{2}$/, ""));
+      if (latestId) idSet.add(latestId);
+    }
+  }
+  const uniqueIds = [...idSet];
   type ChunkRow = Pick<
     Stored,
     "id" | "url" | "title" | "date" | "author" | "kind" | "thread" | "hash" | "text" | "metadata"
@@ -1287,12 +1301,20 @@ export function resolveSearchChunks(
     partial?: boolean;
     threadHits?: number;
   };
-  const hideOldDrafts = !filters.include_old_revisions && !filters.file;
   const semById = new Map<string, ResolvedItem>();
   for (const hit of capped) {
-    const row = byId.get(hit.id);
-    if (!row || row.hash !== hit.hash || semById.has(row.id)) continue;
-    if (hideOldDrafts && row.kind === "drafts" && idx.supersededDrafts.has(row.id)) continue;
+    const rawRow = byId.get(hit.id);
+    if (!rawRow || rawRow.hash !== hit.hash) continue;
+    let row = rawRow;
+    let promoted = false;
+    if (hideOldDrafts && rawRow.kind === "drafts" && idx.supersededDrafts.has(rawRow.id)) {
+      const latestId = idx.latestDraftByStem.get(rawRow.id.replace(/-\d{2}$/, ""));
+      const latestRow = latestId ? byId.get(latestId) : undefined;
+      if (!latestRow) continue;
+      row = latestRow;
+      promoted = true;
+    }
+    if (semById.has(row.id)) continue;
     const startLine = Math.max(1, Math.floor(hit.startLine || 1));
     const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
     const win = windowText(row.text, startLine, endLine - startLine + 1);
@@ -1311,8 +1333,7 @@ export function resolveSearchChunks(
       kind: row.kind,
       ...(row.thread ? { thread: row.thread } : {}),
       score: hit.score,
-      startLine: win.start,
-      endLine: win.end,
+      ...(promoted ? {} : { startLine: win.start, endLine: win.end }),
       text: win.text.length > 1000 ? win.text.slice(0, 1000) : win.text,
     });
   }

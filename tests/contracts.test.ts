@@ -1,0 +1,330 @@
+import { env as bindings } from "cloudflare:workers";
+import { reset, runInDurableObject } from "cloudflare:test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Corpus } from "../src/corpus";
+import { hash } from "../src/domain";
+import type { Env } from "../src/env";
+import { ietfMailList, processTask } from "../src/sources";
+import { clearToolCaches, definitions, invoke } from "../src/tools";
+import { bounded } from "../src/worker";
+
+const env = bindings as unknown as Env;
+
+type SeedDoc = {
+  id: string;
+  kind: string;
+  title: string;
+  text: string;
+  url: string;
+  date: string;
+  author?: string;
+  thread?: string;
+  metadata?: Record<string, unknown>;
+};
+
+async function populateCorpus(corpus: string, version: string, published: string, docs: SeedDoc[]) {
+  const stub = env.CORPUS.get(env.CORPUS.idFromName(corpus));
+  await runInDurableObject(stub, async (_inst, state) => {
+    state.storage.sql.exec("DELETE FROM publication");
+    state.storage.sql.exec("INSERT INTO publication VALUES (?,?)", version, published);
+    state.storage.sql.exec("DELETE FROM documents");
+    state.storage.sql.exec("DELETE FROM search_fts");
+    for (const d of docs) {
+      const h = await hash(d.text);
+      const row = state.storage.sql
+        .exec<{ rowid: number }>(
+          "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING rowid",
+          version,
+          d.id,
+          d.kind,
+          d.title,
+          d.text,
+          d.url,
+          d.date,
+          d.author ?? "",
+          d.thread ?? "",
+          "",
+          "",
+          "[]",
+          JSON.stringify(d.metadata ?? {}),
+          h,
+        )
+        .one();
+      state.storage.sql.exec(
+        "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
+        row.rowid,
+        d.title,
+        d.text,
+      );
+    }
+  });
+  return stub;
+}
+
+describe("domain contracts (seed x live parity, draft hygiene, upstream normalization)", () => {
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    clearToolCaches();
+    await reset();
+  });
+
+  for (const shape of ["live", "seed"] as const) {
+    it(`preserves #N + repo lookup, role grep, metadata compaction, and snapshot provenance (${shape} shape)`, async () => {
+      const corpus = `contract-${shape}`;
+      const issueId =
+        shape === "seed"
+          ? "issues/seed/httpwg-http-extensions/2501"
+          : "issues/httpwg/http-extensions/2501";
+      const commentId = `${issueId}/comments/1`;
+      const stalePublished = new Date(Date.now() - 10 * 86400_000).toISOString();
+
+      await populateCorpus(corpus, `v-${shape}`, stalePublished, [
+        {
+          id: issueId,
+          kind: "issues",
+          title: "Issue #2501: Adopting byte range PATCH in resumable upload",
+          text: "Discuss offset retrieval in resumable uploads",
+          url: "https://github.com/httpwg/http-extensions/issues/2501",
+          date: "2025-07-01T00:00:00Z",
+          author: "editor1",
+          thread: issueId,
+        },
+        {
+          id: commentId,
+          kind: "issues",
+          title: `Comment on ${issueId}`,
+          text: "Consensus in the room was to use a boolean parameter",
+          url: "https://github.com/httpwg/http-extensions/issues/2501#issuecomment-1",
+          date: "2025-07-02T00:00:00Z",
+          author: "chairhandle",
+          thread: issueId,
+          metadata: {
+            roles: ["Chair"],
+            author_association: "MEMBER",
+            user: { login: "chairhandle", avatar_url: "https://avatars/x" },
+            reactions: { total_count: 2 },
+            body: "Consensus in the room was to use a boolean parameter",
+          },
+        },
+      ]);
+
+      const d = definitions(env);
+      const byShorthand = (await invoke(d, "read_file_section", {
+        corpus,
+        id: "#2501",
+        repo: "httpwg/http-extensions",
+      })) as any;
+      expect(byShorthand.id).toBe(issueId);
+      expect(byShorthand.published).toBe(stalePublished);
+      expect(byShorthand.ageDays).toBeGreaterThanOrEqual(9);
+      expect(byShorthand.stale).toBe(true);
+
+      const comment = (await invoke(d, "read_file_section", { corpus, id: commentId })) as any;
+      expect(comment.roles).toEqual(["Chair"]);
+      expect(comment.metadata.user).toBeUndefined();
+      expect(comment.metadata.reactions).toBeUndefined();
+      expect(comment.metadata.body).toBeUndefined();
+      expect(comment.metadata.author_association).toBe("MEMBER");
+
+      const reGrep = (await invoke(d, "grep_corpus", {
+        corpus,
+        pattern: ".",
+        regex: true,
+        role: "Chair",
+        kind: "issues",
+      })) as any;
+      expect(reGrep.matches).toBe(1);
+      expect(reGrep.items[0].author).toBe("chairhandle");
+      expect(reGrep.items[0].roles).toEqual(["Chair"]);
+      expect(reGrep.items[0].hits).toHaveLength(1);
+      expect(reGrep.published).toBe(stalePublished);
+
+      const litGrep = (await invoke(d, "grep_corpus", {
+        corpus,
+        pattern: "boolean",
+        role: "Chair",
+        kind: "issues",
+      })) as any;
+      expect(litGrep.matches).toBe(1);
+      expect(litGrep.items[0].roles).toEqual(["Chair"]);
+
+      const byFile = (await invoke(d, "search_corpus", {
+        corpus,
+        query: "resumable boolean",
+        kind: "issues",
+        group_by: "file",
+      })) as any;
+      expect(byFile.items).toHaveLength(2);
+    });
+  }
+
+  it("promotes superseded draft Vectorize hits to latest revision instead of triggering vectorize_empty, and hides old revisions by default", async () => {
+    const corpus = "contract-drafts";
+    const published = new Date().toISOString();
+    const oldText = "Offset retrieval protocol in draft revision 00";
+    const newText = "Offset retrieval protocol updated in draft revision 15";
+    const oldHash = await hash(oldText);
+    const stub = await populateCorpus(corpus, "v-drafts", published, [
+      {
+        id: "drafts/draft-ietf-httpbis-resumable-upload-00",
+        kind: "drafts",
+        title: "Resumable Uploads 00",
+        text: oldText,
+        url: "https://datatracker.ietf.org/doc/draft-ietf-httpbis-resumable-upload/00/",
+        date: "2024-01-01",
+      },
+      {
+        id: "drafts/draft-ietf-httpbis-resumable-upload-15",
+        kind: "drafts",
+        title: "Resumable Uploads 15",
+        text: newText,
+        url: "https://datatracker.ietf.org/doc/draft-ietf-httpbis-resumable-upload/15/",
+        date: "2026-06-01",
+      },
+    ]);
+
+    // Simulate pre-sweep Vectorize returning only the older -00 hit: resolveChunks promotes to -15 with semanticCount=1.
+    const resolved = await runInDurableObject(stub, (inst) =>
+      (inst as Corpus).resolveChunks(
+        [
+          {
+            id: "drafts/draft-ietf-httpbis-resumable-upload-00",
+            hash: oldHash,
+            score: 0.88,
+            startLine: 1,
+            endLine: 1,
+          },
+        ],
+        { limit: 5 },
+        "completely unmatched lexical words",
+      ),
+    );
+    expect(resolved.semanticCount).toBe(1);
+    expect(resolved.items.map((x: { id: string }) => x.id)).toEqual([
+      "drafts/draft-ietf-httpbis-resumable-upload-15",
+    ]);
+    expect(resolved.published).toBe(published);
+
+    // Overview eligible count excludes superseded -00 revision.
+    const ov = (await invoke(definitions(env), "overview", { corpus })) as any;
+    expect(ov.indexing.eligible).toBe(1);
+    expect(ov.published).toBe(published);
+
+    // read_digest hides -00 by default and exposes both with include_old_revisions=true.
+    const latestOnly = (await invoke(definitions(env), "read_digest", {
+      corpus,
+      kind: "drafts",
+    })) as any;
+    expect(latestOnly.items.map((x: any) => x.id)).toEqual([
+      "drafts/draft-ietf-httpbis-resumable-upload-15",
+    ]);
+    const allRevs = (await invoke(definitions(env), "read_digest", {
+      corpus,
+      kind: "drafts",
+      include_old_revisions: true,
+    })) as any;
+    expect(allRevs.items).toHaveLength(2);
+  });
+
+  it("normalizes Datatracker draft_status states and RFC number, and skips non-IETF mailing lists", async () => {
+    expect(ietfMailList("web-bot-auth@ietf.org")).toBe("web-bot-auth");
+    expect(ietfMailList("cfrg@irtf.org")).toBe("cfrg");
+    expect(ietfMailList("ietf-http-wg@w3.org")).toBeUndefined();
+
+    const w3cGroup = await processTask(
+      {
+        type: "group",
+        url: "https://datatracker.ietf.org/api/v1/group/group/?acronym=httpbis",
+      },
+      async () => ({
+        body: JSON.stringify({
+          objects: [{ acronym: "httpbis", name: "HTTP", list_email: "ietf-http-wg@w3.org" }],
+        }),
+        type: "application/json",
+        status: 200,
+        fetchedAt: Date.now(),
+      }),
+    );
+    expect(w3cGroup.tasks.filter((t) => t.type === "mail")).toHaveLength(0);
+
+    const routes: Record<string, unknown> = {
+      "https://datatracker.ietf.org/api/v1/doc/document/?limit=100&name=draft-ietf-ohai-ohttp": {
+        objects: [
+          {
+            name: "draft-ietf-ohai-ohttp",
+            rev: "10",
+            title: "Oblivious HTTP",
+            rfc: null,
+            rfc_number: null,
+            states: ["/api/v1/doc/state/3/", "/api/v1/doc/state/7/", "/api/v1/doc/state/41/"],
+          },
+        ],
+      },
+      "https://datatracker.ietf.org/api/v1/doc/state/?limit=500": {
+        objects: [
+          {
+            resource_uri: "/api/v1/doc/state/3/",
+            type: "/api/v1/doc/statetype/draft/",
+            slug: "rfc",
+            name: "RFC",
+          },
+          {
+            resource_uri: "/api/v1/doc/state/7/",
+            type: "/api/v1/doc/statetype/draft-iesg/",
+            slug: "pub",
+            name: "RFC Published",
+          },
+          {
+            resource_uri: "/api/v1/doc/state/41/",
+            type: "/api/v1/doc/statetype/draft-stream-ietf/",
+            slug: "wg-lc",
+            name: "In WG Last Call",
+          },
+        ],
+      },
+      "https://datatracker.ietf.org/api/v1/doc/relateddocument/?limit=100&relationship__slug=became_rfc&source__name=draft-ietf-ohai-ohttp":
+        { objects: [{ target: "/api/v1/doc/document/rfc9458/" }] },
+      "https://queue.rfc-editor.org/api/v1/queue/index.json": { items: [] },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const u = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (u in routes) {
+          return new Response(JSON.stringify(routes[u]), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(`Not found: ${u}`, { status: 404 });
+      }),
+    );
+
+    const status = (await invoke(definitions(env), "draft_status", {
+      name: "draft-ietf-ohai-ohttp-10",
+    })) as any;
+    expect(status.items[0]).toMatchObject({
+      name: "draft-ietf-ohai-ohttp",
+      rev: "10",
+      status: "RFC Published",
+      wgState: "In WG Last Call",
+      rfc: 9458,
+    });
+  });
+
+  it("preserves top-level counts when bounded() trims oversized items[] payloads", () => {
+    const trimmed = bounded(
+      {
+        matches: 50,
+        scanned: 200,
+        items: Array.from({ length: 50 }, (_, i) => ({ id: `doc/${i}`, text: "x".repeat(600) })),
+      },
+      4000,
+    ) as any;
+    expect(trimmed.matches).toBe(50);
+    expect(trimmed.scanned).toBe(200);
+    expect(trimmed.partial).toBe(true);
+    expect(trimmed.items.length).toBeGreaterThan(0);
+    expect(trimmed.items.length).toBeLessThan(50);
+  });
+});

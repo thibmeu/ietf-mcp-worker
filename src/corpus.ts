@@ -10,7 +10,15 @@ import {
 } from "./domain";
 import { corpusClient, type Env } from "./env";
 import { publicUrl, sharedFetch, USER_AGENT } from "./fetch";
-import { api, discoverMailRepos, githubRepoTask, initialTasks, processTask, slug } from "./sources";
+import {
+  api,
+  discoverMailRepos,
+  githubRepoTask,
+  ietfMailList,
+  initialTasks,
+  processTask,
+  slug,
+} from "./sources";
 import { fetchMail } from "./mail";
 import {
   SKIP_INDEX_KINDS,
@@ -180,10 +188,27 @@ export class Corpus extends DurableObject<Env> {
         .toArray().length > 0
     );
   }
-  private active() {
+  private activePub() {
     return this.ctx.storage.sql
-      .exec<{ version: string }>("SELECT version FROM publication LIMIT 1")
-      .toArray()[0]?.version;
+      .exec<{ version: string; published: string }>(
+        "SELECT version, published FROM publication LIMIT 1",
+      )
+      .toArray()[0];
+  }
+  private active() {
+    return this.activePub()?.version;
+  }
+  private freshness(published?: string): {
+    published?: string;
+    ageDays?: number;
+    stale?: boolean;
+  } {
+    if (!published) return {};
+    const ms = Date.parse(published);
+    const ageDays = Number.isFinite(ms)
+      ? Math.max(0, Math.floor((Date.now() - ms) / 86400_000))
+      : 0;
+    return { published, ageDays, ...(ageDays >= 7 ? { stale: true } : {}) };
   }
   private ensurePublication() {
     this.ctx.storage.sql.exec(
@@ -287,20 +312,19 @@ export class Corpus extends DurableObject<Env> {
     if (config.group) {
       const grp = this.ctx.storage.sql
         .exec<{ metadata: string }>(
-          "SELECT metadata FROM documents WHERE version=? AND kind='group' LIMIT 1",
+          "SELECT metadata FROM documents WHERE version=? AND kind='groups' LIMIT 1",
           version,
         )
         .toArray()[0];
       if (grp) {
-        const email = (JSON.parse(grp.metadata) as { list_email?: string }).list_email;
-        const list = email ? String(email).split("@")[0] : "";
-        if (/^[a-z0-9][a-z0-9._-]+$/.test(list)) lists.add(list);
+        const list = ietfMailList((JSON.parse(grp.metadata) as { list_email?: string }).list_email);
+        if (list) lists.add(list);
       }
-      // Seeded corpora omit kind='group'; recover mailing list names from existing thread IDs.
-      if (!lists.size) {
+      // Seeded corpora omit kind='groups'; recover IETF mailing list names from existing thread IDs.
+      if (!lists.size && !grp) {
         for (const { list } of this.ctx.storage.sql
           .exec<{ list: string }>(
-            "SELECT DISTINCT substr(id, 9, instr(substr(id, 9), '/') - 1) list FROM documents WHERE version=? AND kind='threads' AND id GLOB 'threads/*/*'",
+            "SELECT DISTINCT substr(id, 9, instr(substr(id, 9), '/') - 1) list FROM documents WHERE version=? AND kind='threads' AND id GLOB 'threads/*/*' AND id NOT GLOB 'threads/seed/*'",
             version,
           )
           .toArray()) {
@@ -569,9 +593,8 @@ export class Corpus extends DurableObject<Env> {
         300,
       );
       const data = JSON.parse(res.body) as { objects?: { list_email?: string }[] };
-      const email = data.objects?.[0]?.list_email;
-      const list = email ? String(email).split("@")[0] : "";
-      if (!/^[a-z0-9][a-z0-9._-]+$/.test(list)) return;
+      const list = ietfMailList(data.objects?.[0]?.list_email);
+      if (!list) return;
       const latest = this.ctx.storage.sql
         .exec<{ d: string | null }>(
           "SELECT max(date) d FROM documents WHERE version=? AND kind='threads' AND date!=''",
@@ -1086,7 +1109,34 @@ export class Corpus extends DurableObject<Env> {
     this.cachedIndexing = undefined;
     this.cachedRoles = undefined;
     const now = new Date().toISOString();
+    const carryThreads =
+      Boolean(job.config.group && prevActive && prevActive !== version) &&
+      this.ctx.storage.sql
+        .exec<{ n: number }>(
+          "SELECT count(*) n FROM documents WHERE version=? AND kind='threads'",
+          version,
+        )
+        .one().n === 0 &&
+      this.ctx.storage.sql
+        .exec<{ n: number }>(
+          "SELECT count(*) n FROM documents WHERE version=? AND kind='threads'",
+          prevActive ?? "",
+        )
+        .one().n > 0;
     this.ctx.storage.transactionSync(() => {
+      if (carryThreads && prevActive) {
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO documents (version,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash)
+           SELECT ?,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash
+           FROM documents WHERE version=? AND kind='threads'`,
+          version,
+          prevActive,
+        );
+        this.ctx.storage.sql.exec(
+          "INSERT INTO search_fts(rowid,title,text) SELECT rowid,title,text FROM documents WHERE version=? AND kind='threads'",
+          version,
+        );
+      }
       this.ensurePublication();
       this.ctx.storage.sql.exec("DELETE FROM publication");
       this.ctx.storage.sql.exec("INSERT INTO publication VALUES (?,?)", version, now);
@@ -1100,7 +1150,16 @@ export class Corpus extends DurableObject<Env> {
         await this.ctx.storage.put("non_fts_versions", [...existing, prevActive]);
     }
     await this.ctx.storage.put("last_full_publish", Date.now());
-    await this.ctx.storage.put("job", { ...job, state: "done", finished: now });
+    const carriedNote = carryThreads && prevActive ? [`carried-threads:${prevActive}`] : [];
+    const finalSkipped = carriedNote.length
+      ? [...(job.skipped ?? []), ...carriedNote].slice(0, 100)
+      : job.skipped;
+    await this.ctx.storage.put("job", {
+      ...job,
+      ...(finalSkipped ? { skipped: finalSkipped } : {}),
+      state: "done",
+      finished: now,
+    });
     const hasOld =
       this.ctx.storage.sql
         .exec("SELECT 1 FROM documents WHERE version != ? LIMIT 1", version)
@@ -1130,9 +1189,11 @@ export class Corpus extends DurableObject<Env> {
     const startedAt = Date.now();
     const BUDGET_MS = 5_000;
 
+    const sup = version ? this.roleIndex(version).supersededDrafts : new Set<string>();
+    const supJson = sup.size ? JSON.stringify([...sup]) : "";
     while (Date.now() - startedAt < BUDGET_MS) {
       if ((await this.ctx.storage.get<Job>("job"))?.state === "running") return;
-      const stale = this.ctx.storage.sql
+      let stale = this.ctx.storage.sql
         .exec<{ id: string; hash: string; chunks: number; corpus: string }>(
           `SELECT id, hash, chunks, corpus FROM vectors
            WHERE NOT EXISTS (
@@ -1143,6 +1204,14 @@ export class Corpus extends DurableObject<Env> {
           this.active() ?? "",
         )
         .toArray();
+      if (!stale.length && supJson) {
+        stale = this.ctx.storage.sql
+          .exec<{ id: string; hash: string; chunks: number; corpus: string }>(
+            "SELECT id, hash, chunks, corpus FROM vectors WHERE id IN (SELECT value FROM json_each(?)) LIMIT 10",
+            supJson,
+          )
+          .toArray();
+      }
       if (!stale.length) break;
       for (const row of stale) {
         const ids = await Promise.all(
@@ -1173,7 +1242,7 @@ export class Corpus extends DurableObject<Env> {
         this.active() !== version
       )
         return;
-      const pending = this.ctx.storage.sql
+      const rawPending = this.ctx.storage.sql
         .exec<IndexableDoc & { date: string }>(
           `SELECT id, kind, text, date, hash FROM documents d
            WHERE d.version = ?
@@ -1188,7 +1257,7 @@ export class Corpus extends DurableObject<Env> {
           ...(cursor ? [cursor.date, cursor.id] : []),
         )
         .toArray();
-      if (!pending.length) {
+      if (!rawPending.length) {
         if (saved) await this.ctx.storage.delete("index_cursor");
         const routerVersion = await this.ctx.storage.get<string>("router_version");
         if (routerVersion !== version) {
@@ -1199,6 +1268,12 @@ export class Corpus extends DurableObject<Env> {
           await this.ctx.storage.put("router_slots", slots);
         }
         return;
+      }
+      const pending = sup.size ? rawPending.filter((d) => !sup.has(d.id)) : rawPending;
+      if (!pending.length) {
+        const last = rawPending.at(-1)!;
+        cursor = { date: last.date, id: last.id };
+        continue;
       }
       const groups: (IndexableDoc & { date: string })[][] = [];
       let current: (IndexableDoc & { date: string })[] = [];
@@ -1399,7 +1474,8 @@ export class Corpus extends DurableObject<Env> {
         const skippable =
           next &&
           (/returned (404|410)\b/.test(message) ||
-            (/returned 403\b/.test(message) && /\/meeting\/[^/]+\/materials\//.test(taskUrl)));
+            (/returned 403\b/.test(message) && /\/meeting\/[^/]+\/materials\//.test(taskUrl)) ||
+            (parsedTask?.type === "mail" && /Invalid mailbox name/i.test(message)));
         if (skippable) {
           this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
           job = {
@@ -1438,50 +1514,62 @@ export class Corpus extends DurableObject<Env> {
     if (await this.jobActive(job.id)) await this.ctx.storage.setAlarm(Date.now() + 50);
   }
 
-  private requireActive() {
+  private requireActivePub() {
     this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot; inspect gather_status");
-    return version;
+    const pub = this.activePub();
+    if (!pub) throw new Error("No published snapshot; inspect gather_status");
+    return pub;
+  }
+  private requireActive() {
+    return this.requireActivePub().version;
   }
   query(filters: Filters = {}, chars?: number) {
-    const version = this.requireActive();
-    return queryDocs(this.ctx.storage.sql, version, this.roleIndex(version), filters, chars);
+    const pub = this.requireActivePub();
+    return {
+      ...queryDocs(this.ctx.storage.sql, pub.version, this.roleIndex(pub.version), filters, chars),
+      ...this.freshness(pub.published),
+    };
   }
   grep(pattern: string, filters: Filters = {}) {
-    const version = this.requireActive();
-    return grepDocs(this.ctx.storage.sql, version, this.roleIndex(version), pattern, filters);
+    const pub = this.requireActivePub();
+    return {
+      ...grepDocs(this.ctx.storage.sql, pub.version, this.roleIndex(pub.version), pattern, filters),
+      ...this.freshness(pub.published),
+    };
   }
   scan(pattern: string, ignoreCase: boolean, filters: Filters = {}) {
-    const version = this.requireActive();
-    return scanDocs(
-      this.ctx.storage.sql,
-      version,
-      this.roleIndex(version),
-      pattern,
-      ignoreCase,
-      filters,
-    );
+    const pub = this.requireActivePub();
+    return {
+      ...scanDocs(
+        this.ctx.storage.sql,
+        pub.version,
+        this.roleIndex(pub.version),
+        pattern,
+        ignoreCase,
+        filters,
+      ),
+      ...this.freshness(pub.published),
+    };
   }
   count(filters: Filters = {}) {
-    this.ensurePublication();
-    const version = this.active();
-    if (!version) throw new Error("No published snapshot");
-    const clause = whereWithRole(this.roleIndex(version), filters);
+    const pub = this.requireActivePub();
+    const clause = whereWithRole(this.roleIndex(pub.version), filters);
     return {
       count: this.ctx.storage.sql
         .exec<{ n: number }>(
           `SELECT count(*) n FROM documents WHERE version=?${clause.sql}`,
-          version,
+          pub.version,
           ...clause.bindings,
         )
         .one().n,
-      version,
+      version: pub.version,
+      ...this.freshness(pub.published),
     };
   }
   get(id: string, byUrl = false) {
     this.ensurePublication();
-    const version = this.active() ?? "";
+    const pub = this.activePub();
+    const version = pub?.version ?? "";
     const row = this.ctx.storage.sql
       .exec<Stored>(
         `SELECT * FROM documents WHERE version=? AND ${byUrl ? "url" : "id"}=? LIMIT 1`,
@@ -1490,35 +1578,57 @@ export class Corpus extends DurableObject<Env> {
       )
       .toArray()[0];
     return row
-      ? attachRoles(this.roleIndex(version), { ...unpack(row), version: row.version })
+      ? attachRoles(this.roleIndex(version), {
+          ...unpack(row),
+          version: row.version,
+          ...this.freshness(pub?.published),
+        })
       : null;
   }
   labels(filters: Filters = {}) {
     return listLabels(this.ctx.storage.sql, this.requireActive(), filters);
   }
   threads(filters: Filters = {}) {
-    const version = this.requireActive();
-    return listThreads(this.ctx.storage.sql, version, this.roleIndex(version), filters);
+    const pub = this.requireActivePub();
+    return {
+      ...listThreads(this.ctx.storage.sql, pub.version, this.roleIndex(pub.version), filters),
+      ...this.freshness(pub.published),
+    };
   }
   replies(messageId: string, filters: Filters = {}) {
-    const version = this.requireActive();
-    return findReplies(this.ctx.storage.sql, version, this.roleIndex(version), messageId, filters);
+    const pub = this.requireActivePub();
+    return {
+      ...findReplies(
+        this.ctx.storage.sql,
+        pub.version,
+        this.roleIndex(pub.version),
+        messageId,
+        filters,
+      ),
+      ...this.freshness(pub.published),
+    };
   }
   people(filters: Filters = {}) {
-    const version = this.requireActive();
-    return listPeople(this.ctx.storage.sql, version, this.roleIndex(version), filters);
+    const pub = this.requireActivePub();
+    return {
+      ...listPeople(this.ctx.storage.sql, pub.version, this.roleIndex(pub.version), filters),
+      ...this.freshness(pub.published),
+    };
   }
   search(query: string, filters: Filters = {}, chars = 1200) {
-    const version = this.requireActive();
-    return searchDocs(
-      this.ctx.storage.sql,
-      version,
-      this.roleIndex(version),
-      this.hasLegacyFts(),
-      query,
-      filters,
-      chars,
-    );
+    const pub = this.requireActivePub();
+    return {
+      ...searchDocs(
+        this.ctx.storage.sql,
+        pub.version,
+        this.roleIndex(pub.version),
+        this.hasLegacyFts(),
+        query,
+        filters,
+        chars,
+      ),
+      ...this.freshness(pub.published),
+    };
   }
   private indexingStats(version: string | undefined) {
     if (!version) return { indexed: 0, eligible: 0 };
@@ -1535,6 +1645,8 @@ export class Corpus extends DurableObject<Env> {
       this.cachedIndexing.vecs === vecs
     )
       return { indexed: this.cachedIndexing.indexed, eligible: this.cachedIndexing.eligible };
+    const sup = this.roleIndex(version).supersededDrafts;
+    const supJson = sup.size ? JSON.stringify([...sup]) : "";
     const row = this.ctx.storage.sql
       .exec<{ eligible: number; done: number }>(
         `SELECT count(*) eligible,
@@ -1544,27 +1656,41 @@ export class Corpus extends DurableObject<Env> {
         version,
       )
       .one();
+    const supIndexed = supJson
+      ? this.ctx.storage.sql
+          .exec<{ n: number }>(
+            `SELECT count(*) n FROM vectors v
+             JOIN documents d ON d.version=? AND d.id=v.id AND d.hash=v.hash
+             WHERE v.complete=1 AND v.id IN (SELECT value FROM json_each(?))`,
+            version,
+            supJson,
+          )
+          .one().n
+      : 0;
+    const eligible = Math.max(0, row.eligible - sup.size);
+    const indexed = Math.min(eligible, Math.max(0, row.done - supIndexed));
     this.cachedIndexing = {
       version,
       docs,
       vecs,
-      indexed: row.done,
-      eligible: row.eligible,
+      indexed,
+      eligible,
     };
-    return { indexed: row.done, eligible: row.eligible };
+    return { indexed, eligible };
   }
   resolveChunks(hits: ChunkHit[], filters: Filters = {}, lexicalQuery?: string) {
-    const version = this.requireActive();
-    return resolveSearchChunks(
+    const pub = this.requireActivePub();
+    const res = resolveSearchChunks(
       this.ctx.storage.sql,
-      version,
-      this.roleIndex(version),
+      pub.version,
+      this.roleIndex(pub.version),
       this.hasLegacyFts(),
-      this.indexingStats(version),
+      this.indexingStats(pub.version),
       hits,
       filters,
       lexicalQuery,
     );
+    return { ...res, ...this.freshness(pub.published) };
   }
   private routerEntries(corpusName: string, version: string): RouterEntry[] {
     const entries: RouterEntry[] = [];
@@ -1621,26 +1747,40 @@ export class Corpus extends DurableObject<Env> {
     const version = this.active();
     if (!version) return false;
     const routerVersion = await this.ctx.storage.get<string>("router_version");
+    const sup = this.roleIndex(version).supersededDrafts;
+    const supJson = sup.size ? JSON.stringify([...sup]) : "";
     const remaining = this.ctx.storage.sql
       .exec<{ n: number }>(
         `SELECT count(*) n FROM documents d
          WHERE d.version=? AND d.kind NOT IN (${SKIP_KINDS_SQL})
+           ${supJson ? "AND d.id NOT IN (SELECT value FROM json_each(?))" : ""}
            AND NOT EXISTS (
              SELECT 1 FROM vectors v WHERE v.id=d.id AND v.hash=d.hash AND (v.complete=1 OR v.complete<=-3)
            )`,
         version,
+        ...(supJson ? [supJson] : []),
       )
       .one().n;
-    if (!remaining && routerVersion === version) return false;
+    const hasSupersededVecs = supJson
+      ? this.ctx.storage.sql
+          .exec(
+            "SELECT 1 FROM vectors WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1",
+            supJson,
+          )
+          .toArray().length > 0
+      : false;
+    if (!remaining && !hasSupersededVecs && routerVersion === version) return false;
     await this.ctx.storage.setAlarm(Date.now() + 250);
     return true;
   }
   overview() {
     this.ensurePublication();
-    const version = this.active();
+    const pub = this.activePub();
+    const version = pub?.version;
     const leadership = version ? this.roleIndex(version).leadership : [];
     return {
       version,
+      ...this.freshness(pub?.published),
       ...(leadership.length ? { leadership } : {}),
       coverage: this.ctx.storage.sql
         .exec(

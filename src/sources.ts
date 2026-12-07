@@ -12,6 +12,13 @@ export const api = (path: string, params: Record<string, string> = {}) => {
   return url.href;
 };
 const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export const ietfMailList = (email: unknown): string | undefined => {
+  if (typeof email !== "string") return undefined;
+  const at = email.lastIndexOf("@");
+  if (at < 0 || !/^(?:ietf|irtf|iab)\.org$/i.test(email.slice(at + 1).trim())) return undefined;
+  const list = email.slice(0, at).trim().toLowerCase();
+  return /^[a-z0-9][a-z0-9._-]+$/.test(list) ? list : undefined;
+};
 export const githubRepoTask = (repo: string): Task => ({
   type: "github",
   url: `https://api.github.com/repos/${repo}/issues?state=all&per_page=100&page=1`,
@@ -326,8 +333,8 @@ export async function processTask(
       });
       if (row.charter) tasks.push({ type: "charter", url: new URL(row.charter, DT).href });
       if (row.list_email && !task.data?.skipMail) {
-        const list = String(row.list_email).split("@")[0];
-        if (/^[a-z0-9][a-z0-9._-]+$/.test(list)) {
+        const list = ietfMailList(row.list_email);
+        if (list) {
           tasks.push({
             type: "mail",
             url: list,

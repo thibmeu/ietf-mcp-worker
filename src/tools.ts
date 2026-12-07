@@ -184,6 +184,10 @@ async function loadRfcQueue(env: Env): Promise<RfcQueueCache> {
   }
   return rfcQueue;
 }
+export function clearToolCaches() {
+  rfcQueue = undefined;
+  dtStatesCache = undefined;
+}
 
 const filters = z.object({
   replyTo: z.string().max(1000).optional(),
@@ -328,17 +332,106 @@ function compactMetadata(kind: unknown, metadata: unknown): Record<string, unkno
   return out;
 }
 
+type DtState = { type: string; slug: string; name: string };
+let dtStatesCache: { at: number; byUri: Map<string, DtState> } | undefined;
+
+async function loadDtStates(env: Env): Promise<Map<string, DtState>> {
+  if (dtStatesCache && Date.now() - dtStatesCache.at < 86_400_000) return dtStatesCache.byUri;
+  const res = await sharedFetch(env, api("doc/state", { limit: "500" }), "application/json", 86400);
+  const page = parsePage(res.body);
+  const byUri = new Map<string, DtState>();
+  for (const row of page.rows as Array<{
+    resource_uri?: string;
+    type?: string;
+    slug?: string;
+    name?: string;
+  }>) {
+    if (!row.resource_uri || !row.name) continue;
+    const typeSlug = (row.type ?? "").replace(/\/+$/, "").split("/").pop() ?? "state";
+    byUri.set(row.resource_uri, { type: typeSlug, slug: row.slug ?? "", name: row.name });
+  }
+  if (byUri.size) dtStatesCache = { at: Date.now(), byUri };
+  return byUri;
+}
+
+function normalizeDraftItem(
+  row: Record<string, unknown>,
+  statesMap: Map<string, DtState> | null,
+  rfcNumber: number | null,
+) {
+  const rawStates = Array.isArray(row.states) ? row.states : [];
+  const resolvedStates =
+    statesMap && statesMap.size
+      ? rawStates
+          .map((u) => (typeof u === "string" ? statesMap.get(u) : undefined))
+          .filter((s): s is DtState => Boolean(s))
+      : [];
+  const findState = (type: string) => resolvedStates.find((s) => s.type === type)?.name;
+  const status = findState("draft-iesg") ?? findState("draft");
+  const wgState = findState("draft-stream-ietf") ?? findState("draft-stream-irtf");
+  const rfc =
+    rfcNumber ??
+    (typeof row.rfc_number === "number"
+      ? row.rfc_number
+      : typeof row.rfc === "number"
+        ? row.rfc
+        : null);
+  const uriTail = (v: unknown) =>
+    typeof v === "string" ? v.replace(/\/+$/, "").split("/").pop() : undefined;
+  return {
+    name: row.name,
+    rev: row.rev,
+    ...(row.title ? { title: row.title } : {}),
+    ...(status ? { status } : {}),
+    ...(wgState ? { wgState } : {}),
+    ...(rfc ? { rfc } : {}),
+    ...(resolvedStates.length
+      ? { states: resolvedStates.map((s) => `${s.type}: ${s.name}`) }
+      : rawStates.length
+        ? { states: rawStates }
+        : {}),
+    ...(row.stream ? { stream: uriTail(row.stream) ?? row.stream } : {}),
+    ...(row.intended_std_level
+      ? { intended_std_level: uriTail(row.intended_std_level) ?? row.intended_std_level }
+      : {}),
+    ...(row.std_level ? { std_level: uriTail(row.std_level) ?? row.std_level } : {}),
+    ...(row.group ? { group: row.group } : {}),
+    ...(row.ad ? { ad: row.ad } : {}),
+    ...(row.shepherd ? { shepherd: row.shepherd } : {}),
+    ...(row.expires ? { expires: row.expires } : {}),
+    ...(row.time ? { time: row.time } : {}),
+    ...(typeof row.pages === "number" ? { pages: row.pages } : {}),
+    ...(typeof row.abstract === "string" && row.abstract.trim()
+      ? { abstract: row.abstract.trim() }
+      : {}),
+  };
+}
+
 function renderDocument(
-  d: { id: string; url: string; version?: string; text: string } & Record<string, unknown>,
+  d: {
+    id: string;
+    url: string;
+    version?: string;
+    published?: string;
+    ageDays?: number;
+    stale?: boolean;
+    text: string;
+  } & Record<string, unknown>,
   args: { start: number; lines: number; section?: string },
 ) {
+  const prov = {
+    ...(d.version ? { version: d.version } : {}),
+    ...(d.published ? { published: d.published } : {}),
+    ...(d.ageDays !== undefined ? { ageDays: d.ageDays } : {}),
+    ...(d.stale ? { stale: true } : {}),
+  };
   if (args.section) {
     const outline = sections(d.text);
-    if (args.section === "outline") return { id: d.id, url: d.url, version: d.version, outline };
+    if (args.section === "outline") return { id: d.id, url: d.url, ...prov, outline };
     const heading = outline.find(
       (h) => h.section === args.section || h.section === `Appendix ${args.section}`,
     );
-    if (!heading) return { id: d.id, url: d.url, error: "Section not found", outline };
+    if (!heading) return { id: d.id, url: d.url, ...prov, error: "Section not found", outline };
     const subPrefix = `${heading.section.replace(/^Appendix /, "")}.`;
     const next = outline.find(
       (h) =>
@@ -349,7 +442,7 @@ function renderDocument(
     return {
       id: d.id,
       url: d.url,
-      version: d.version,
+      ...prov,
       ...windowText(
         d.text,
         heading.line,
@@ -391,28 +484,38 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         .replace(/\/+$/, "");
       if (repo && !/^[\w.-]+(?:\/[\w.-]+)?$/.test(repo))
         throw new UserError("Invalid repository filter");
+      if (repo) {
+        const repoSlug = repo.replace("/", "-");
+        const exactHits = await Promise.all([
+          c.get(`issues/${repo}/${num}`),
+          c.get(`issues/seed/${repoSlug}/${num}`),
+          c.get(`pulls/${repo}/${num}`),
+          c.get(`pulls/seed/${repoSlug}/${num}`),
+        ]);
+        const hit = exactHits.find(Boolean);
+        if (hit) return renderDocument(hit, args);
+      }
       for (const kind of ["issues", "pulls"] as const) {
-        if (repo) {
-          const exact = await c.get(`${kind}/${repo}/${num}`);
-          if (exact) return renderDocument(exact, args);
-        }
-        const file = repo ? `${kind}/*${repo}*/${num}` : `${kind}/*/${num}`;
-        const matches = await c.query({ kind, file, limit: 10 }, 0);
-        if (matches.items.length === 1) {
-          const doc = await c.get(matches.items[0].id);
+        const candidates = repo
+          ? [...new Set([`${kind}/*${repo}*/${num}`, `${kind}/*${repo.replace("/", "-")}*/${num}`])]
+          : [`${kind}/*/${num}`];
+        const pages = await Promise.all(
+          candidates.map((file) => c.query({ kind, file, limit: 10 }, 0)),
+        );
+        const ids = [...new Set(pages.flatMap((p) => p.items.map((x) => x.id)))];
+        if (ids.length === 1) {
+          const doc = await c.get(ids[0]);
           if (doc) return renderDocument(doc, args);
         }
-        if (matches.items.length > 1) {
+        if (ids.length > 1) {
           const ownPrefixes = [`${kind}/${args.corpus}/`, `${kind}/ietf-wg-${args.corpus}/`];
-          const own = matches.items.filter((x) =>
-            ownPrefixes.some((p) => x.id.toLowerCase().startsWith(p)),
-          );
+          const own = ids.filter((id) => ownPrefixes.some((p) => id.toLowerCase().startsWith(p)));
           if (own.length === 1) {
-            const doc = await c.get(own[0].id);
+            const doc = await c.get(own[0]);
             if (doc) return renderDocument(doc, args);
           }
           throw new UserError(
-            `Multiple matching ${kind} for #${num}: ${matches.items.map((x) => x.id).join(", ")} (pass repo or full id)`,
+            `Multiple matching ${kind} for #${num}: ${ids.join(", ")} (pass repo or full id)`,
           );
         }
       }
@@ -619,6 +722,11 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       indexed: resolved.indexed,
       eligible: resolved.eligible,
     };
+    const provenance = {
+      ...(resolved.published ? { published: resolved.published } : {}),
+      ...(resolved.ageDays !== undefined ? { ageDays: resolved.ageDays } : {}),
+      ...(resolved.stale ? { stale: true } : {}),
+    };
     const fallbackFromResolved = (
       reason: "unindexed_corpus" | "vectorize_empty",
       warning: string,
@@ -629,6 +737,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
               ? resolved.items.filter((x) => x.id !== opts.excludeId)
               : resolved.items,
             version: resolved.version,
+            ...provenance,
             mode: "lexical_fallback" as const,
             reason,
             indexing,
@@ -654,6 +763,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       return {
         items: resolved.items,
         version: resolved.version,
+        ...provenance,
         mode: "semantic" as const,
         reason: "partially_indexed" as const,
         indexing,
@@ -663,6 +773,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     return {
       items: resolved.items,
       version: resolved.version,
+      ...provenance,
       mode: "semantic" as const,
       indexing,
       exhaustive: false,
@@ -863,20 +974,53 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     },
     draft_status: {
       description:
-        "Current Datatracker document metadata, revision, state URIs, and RFC Editor publication queue status (if enqueued). Trailing -NN revision suffix is stripped automatically.",
+        "Current Datatracker document status with resolved state names (status, wgState), published RFC number if published, revision, and RFC Editor publication queue status (if enqueued). Trailing -NN revision suffix is stripped automatically.",
       schema: z.object({ name: z.string().regex(/^draft-[a-z0-9-]+$/) }),
       openWorld: true,
       run: async (a) => {
         const draft = stripDraftRev(a.name);
-        const [dt, queue] = await Promise.all([
+        const [dt, queue, statesMap] = await Promise.all([
           live(api("doc/document", { name: draft })),
           loadRfcQueue(env).catch((err) => ({
             error: publicError(err, operator),
           })),
+          loadDtStates(env).catch(() => null),
         ]);
-        if ("error" in queue) return { ...dt, rfcEditorQueueError: queue.error };
+        const first = dt.items[0] as Record<string, unknown> | undefined;
+        let rfcNumber: number | null = null;
+        if (first) {
+          const rawStates = Array.isArray(first.states) ? first.states : [];
+          const looksPublished =
+            statesMap &&
+            rawStates.some((u) => {
+              const s = typeof u === "string" ? statesMap.get(u) : undefined;
+              return s?.slug === "rfc" || s?.slug === "pub";
+            });
+          if (looksPublished) {
+            try {
+              const rel = await live(
+                api("doc/relateddocument", {
+                  source__name: draft,
+                  relationship__slug: "became_rfc",
+                }),
+              );
+              const target = String(
+                (rel.items[0] as { target?: string } | undefined)?.target ?? "",
+              );
+              const m = /\/rfc(\d+)\/?$/i.exec(target);
+              if (m) rfcNumber = Number(m[1]);
+            } catch {
+              // Best-effort RFC number resolution.
+            }
+          }
+        }
+        const items = (dt.items as Record<string, unknown>[]).map((row) =>
+          normalizeDraftItem(row, statesMap, rfcNumber),
+        );
+        if ("error" in queue) return { ...dt, items, rfcEditorQueueError: queue.error };
         return {
           ...dt,
+          items,
           rfcEditorQueue: queue.byDraft.get(draft) ?? null,
           rfcEditorQueueTimestamp: queue.timestampIso,
         };
@@ -1603,7 +1747,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.search_corpus = {
     description:
-      "Semantic passage search using shared Workers AI embeddings and Vectorize (with explicit lexical fallback). Pass either corpus (single corpus) or corpora (array of up to 10 corpora for one score-merged ranking tagged with corpus). Hides superseded older draft revisions by default (set include_old_revisions=true to include them); group_by='thread' (default) collapses messages per thread/issue while group_by='file' keeps one hit per document. Use sort='date' for chronological progression.",
+      "Semantic passage search using shared Workers AI embeddings and Vectorize (with explicit lexical fallback). Pass either corpus (single corpus) or corpora (array of up to 10 corpora for one score-merged ranking tagged with corpus). Only the latest revision of each draft is vector-indexed and returned by default (include_old_revisions=true searches older revisions lexically); group_by='thread' (default) collapses messages per thread/issue while group_by='file' keeps one hit per document. Use sort='date' for chronological progression.",
     schema: selection.omit({ corpus: true, file: true, offset: true }).extend({
       corpus: Name.optional(),
       corpora: z.array(Name).min(1).max(10).optional(),
