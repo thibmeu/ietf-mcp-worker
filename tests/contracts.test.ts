@@ -1,7 +1,7 @@
 import { env as bindings } from "cloudflare:workers";
 import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Corpus } from "../src/corpus";
+import { Corpus } from "../src/corpus";
 import { hash } from "../src/domain";
 import { vectorId } from "../src/embeddings";
 import type { Env } from "../src/env";
@@ -506,5 +506,118 @@ describe("domain contracts (seed x live parity, draft hygiene, upstream normaliz
       ),
     );
     expect(hybrid.items[0].id).toBe("rfcs/rfc9421");
+  });
+
+  it("skips oversized meeting materials, pauses on rate-limit cooldown, and retries transient timeouts", async () => {
+    const corpus = "contract-resilience";
+    const stub = env.CORPUS.get(env.CORPUS.idFromName(corpus));
+    const seedJob = async (
+      s: DurableObjectState,
+      jobId: string,
+      task: { type: string; url: string; data?: Record<string, unknown> },
+    ) => {
+      s.storage.sql.exec("DELETE FROM tasks");
+      s.storage.sql.exec(
+        "INSERT INTO tasks(job,task,done) VALUES (?,?,0)",
+        jobId,
+        JSON.stringify(task),
+      );
+      await s.storage.put("job", {
+        id: jobId,
+        config: { name: corpus, group: corpus },
+        state: "running",
+        started: new Date().toISOString(),
+        completed: 0,
+      });
+    };
+
+    // 1. Oversized meeting slide (>8 MiB) is skipped rather than failing the gather.
+    await runInDurableObject(stub, async (_i, s) => {
+      await seedJob(s, "j-mat", {
+        type: "text",
+        url: "https://datatracker.ietf.org/meeting/121/materials/slides-121-test-huge",
+        data: {
+          id: "meetings/121/slides-121-test-huge",
+          kind: "slides",
+          title: "Huge",
+          url: "https://datatracker.ietf.org/meeting/121/materials/slides-121-test-huge",
+        },
+      });
+      // Seed one real doc so publishJob succeeds after skipping the oversized slide.
+      s.storage.sql.exec(
+        "INSERT INTO documents VALUES ('j-mat','groups/test','groups','Test','{}','https://datatracker.ietf.org/group/test/about/','','','','','','[]','{}','h1')",
+      );
+      const fakeUpstream = {
+        idFromName: (n: string) => env.UPSTREAM.idFromName(n),
+        get: () => ({
+          get: async () => {
+            throw new Error("Failure: Error: Source exceeds 8 MiB; narrow the page or date window");
+          },
+        }),
+      } as unknown as DurableObjectNamespace;
+      const c = new Corpus(s, { ...env, UPSTREAM: fakeUpstream });
+      await c.alarm();
+      const st = await c.status();
+      expect(st.job?.state).toBe("done");
+      expect(st.job?.skipped).toContain(
+        "https://datatracker.ietf.org/meeting/121/materials/slides-121-test-huge",
+      );
+    });
+
+    // 2. Upstream rate-limit cooldown pauses the gather without failing or dropping staged tasks.
+    await runInDurableObject(stub, async (_i, s) => {
+      await seedJob(s, "j-rl", {
+        type: "github",
+        url: "https://api.github.com/repos/org/repo/issues?state=all&per_page=100&page=1",
+        data: { repo: "org/repo" },
+      });
+      const until = new Date(Date.now() + 600_000).toISOString();
+      const fakeUpstream = {
+        idFromName: (n: string) => env.UPSTREAM.idFromName(n),
+        get: () => ({
+          get: async () => {
+            throw new Error(`Failure: Upstream cooling down until ${until}`);
+          },
+        }),
+      } as unknown as DurableObjectNamespace;
+      const c = new Corpus(s, { ...env, UPSTREAM: fakeUpstream });
+      await c.alarm();
+      const st = await c.status();
+      expect(st.job?.state).toBe("running");
+      expect(st.job?.phase).toBe("rate-limited");
+      expect(st.pending).toBe(1);
+      expect(await s.storage.getAlarm()).toBeGreaterThan(Date.now() + 30_000);
+    });
+
+    // 3. Transient timeout retries up to 3 times before failing.
+    await runInDurableObject(stub, async (_i, s) => {
+      await seedJob(s, "j-to", {
+        type: "text",
+        url: "https://www.ietf.org/archive/id/draft-test-01.txt",
+        data: {
+          id: "drafts/draft-test-01",
+          kind: "drafts",
+          title: "Test",
+          url: "https://www.ietf.org/archive/id/draft-test-01.txt",
+        },
+      });
+      const fakeUpstream = {
+        idFromName: (n: string) => env.UPSTREAM.idFromName(n),
+        get: () => ({
+          get: async () => {
+            throw new Error("Failure: TimeoutError: The operation was aborted due to timeout");
+          },
+        }),
+      } as unknown as DurableObjectNamespace;
+      const c = new Corpus(s, { ...env, UPSTREAM: fakeUpstream });
+      await c.alarm();
+      expect((await c.status()).job?.state).toBe("running");
+      await c.alarm();
+      expect((await c.status()).job?.state).toBe("running");
+      await c.alarm();
+      expect((await c.status()).job?.state).toBe("running");
+      await c.alarm();
+      expect((await c.status()).job?.state).toBe("failed");
+    });
   });
 });

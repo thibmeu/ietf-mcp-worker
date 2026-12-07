@@ -382,7 +382,7 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
 }
 
 const DEFAULT_REFRESH_HOURS = 6;
-const MAX_SCHEDULED_STARTS = 12;
+const MAX_CONCURRENT_GATHERS = 6;
 
 export default {
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
@@ -390,13 +390,17 @@ export default {
       (async () => {
         const all = await corpusClient(env, "_registry").list();
         const due: { item: (typeof all)[number]; lastMs: number }[] = [];
+        let running = 0;
         for (const item of all) {
           try {
             const c = corpusClient(env, item.name);
             const hours =
               item.config.refreshHours ?? (item.name === "rfcs" ? 24 : DEFAULT_REFRESH_HOURS);
             const status = await c.status();
-            if (status.job?.state === "running") continue;
+            if (status.job?.state === "running") {
+              running++;
+              continue;
+            }
             const last = status.job?.finished ?? status.job?.started;
             const parsed = last ? Date.parse(last) : 0;
             const lastMs = Number.isFinite(parsed) ? parsed : 0;
@@ -416,11 +420,12 @@ export default {
           }
         }
         due.sort((a, b) => a.lastMs - b.lastMs);
+        const startBudget = Math.max(0, MAX_CONCURRENT_GATHERS - running);
         for (let i = 0; i < due.length; i++) {
           const { item } = due[i];
           try {
             const c = corpusClient(env, item.name);
-            if (i < MAX_SCHEDULED_STARTS) {
+            if (i < startBudget) {
               await c.start(item.config);
             } else if (env.VECTORS && env.EMBEDDINGS === "on") {
               await c.kickIndex();

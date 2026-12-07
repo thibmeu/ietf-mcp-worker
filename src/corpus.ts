@@ -1160,8 +1160,10 @@ export class Corpus extends DurableObject<Env> {
   async status() {
     this.ensurePublication();
     const job = await this.ctx.storage.get<Job>("job");
+    const alarmError = await this.ctx.storage.get<string>("last_alarm_error");
     return {
       job,
+      ...(alarmError ? { alarmError } : {}),
       publication: this.ctx.storage.sql.exec("SELECT * FROM publication").toArray(),
       pending: this.ctx.storage.sql
         .exec<{ n: number }>("SELECT count(*) n FROM tasks WHERE done=0")
@@ -1249,6 +1251,12 @@ export class Corpus extends DurableObject<Env> {
       this.writing = true;
       try {
         await this.tick();
+        await this.ctx.storage.delete("last_alarm_error");
+      } catch (err) {
+        const message = String(err);
+        await this.ctx.storage.put("last_alarm_error", message);
+        console.error(JSON.stringify({ event: "corpus_alarm_failed", error: message }));
+        throw err;
       } finally {
         this.writing = false;
         const job = await this.ctx.storage.get<Job>("job");
@@ -1340,7 +1348,23 @@ export class Corpus extends DurableObject<Env> {
           )
           .toArray();
         if (!rawPending.length) {
-          if (saved) await this.ctx.storage.delete("index_cursor");
+          if (saved || cursor) await this.ctx.storage.delete("index_cursor");
+          if (cursor) {
+            const hasRetryable =
+              this.ctx.storage.sql
+                .exec(
+                  `SELECT 1 FROM documents d
+                   WHERE d.version = ? AND d.kind NOT IN (${SKIP_KINDS_SQL})
+                     AND EXISTS (SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash AND v.complete < 0 AND v.complete > -3)
+                   LIMIT 1`,
+                  version,
+                )
+                .toArray().length > 0;
+            if (hasRetryable) {
+              await this.ctx.storage.setAlarm(Date.now() + 30_000);
+              return;
+            }
+          }
           const routerVersion = await this.ctx.storage.get<string>("router_version");
           if (routerVersion !== version) {
             const entries = this.routerEntries(corpusName, version);
@@ -1639,8 +1663,10 @@ export class Corpus extends DurableObject<Env> {
         job = {
           ...job,
           completed: job.completed + 1,
+          ...(job.phase === "rate-limited" ? { phase: undefined } : {}),
           updated: new Date().toISOString(),
         };
+        await this.ctx.storage.delete("task_retry");
         await this.ctx.storage.put("job", job);
       } catch (error) {
         const current = await this.ctx.storage.get<Job>("job");
@@ -1649,13 +1675,19 @@ export class Corpus extends DurableObject<Env> {
         const parsedTask = next ? (JSON.parse(next.task) as Task) : undefined;
         const taskUrl = parsedTask?.url ?? "";
         const optional = Boolean(parsedTask?.data?.optional);
+        const isMaterial = /\/meeting\/[^/]+\/materials\//.test(taskUrl);
         const skippable =
           next &&
           (/returned (404|410)\b/.test(message) ||
-            (/returned 403\b/.test(message) && /\/meeting\/[^/]+\/materials\//.test(taskUrl)) ||
+            (isMaterial &&
+              (/returned 403\b/.test(message) ||
+                /exceeds (8 MiB|300 pages|SQLite row limit)|Invalid PDF|PasswordException|FormatError/i.test(
+                  message,
+                ))) ||
             (parsedTask?.type === "mail" && /Invalid mailbox name/i.test(message)));
         if (skippable) {
           this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
+          await this.ctx.storage.delete("task_retry");
           job = {
             ...job,
             completed: job.completed + 1,
@@ -1664,6 +1696,40 @@ export class Corpus extends DurableObject<Env> {
           await this.ctx.storage.put("job", job);
           continue;
         }
+        // Pause & resume on upstream rate-limit cooldowns instead of discarding staged work.
+        const cooldownMatch = /Upstream cooling down until (\S+)/.exec(message);
+        if (next && (cooldownMatch || /ratelimit-remaining=0/i.test(message))) {
+          const parsedUntil = cooldownMatch ? Date.parse(cooldownMatch[1]) : NaN;
+          const base = Number.isFinite(parsedUntil) ? parsedUntil : Date.now() + 900_000;
+          const jitterMs = 5_000 + ((job.id.charCodeAt(0) * 997) % 55_000);
+          const resumeAt = Math.min(
+            Date.now() + 3_700_000,
+            Math.max(Date.now() + 60_000, base + jitterMs),
+          );
+          await this.ctx.storage.put("job", {
+            ...job,
+            phase: "rate-limited",
+            updated: new Date().toISOString(),
+          });
+          await this.ctx.storage.setAlarm(resumeAt);
+          return;
+        }
+        // Retry transient single-task failures (timeouts, DO code-update resets, 5xx) before failing.
+        if (
+          next &&
+          /TimeoutError|aborted due to timeout|Durable Object reset|returned 5\d\d\b|network connection lost|ECONNRESET/i.test(
+            message,
+          )
+        ) {
+          const prevRetry = await this.ctx.storage.get<{ id: number; count: number }>("task_retry");
+          const count = prevRetry?.id === next.id ? prevRetry.count + 1 : 1;
+          if (count <= 3) {
+            await this.ctx.storage.put("task_retry", { id: next.id, count });
+            await this.ctx.storage.setAlarm(Date.now() + 5_000 * 2 ** (count - 1));
+            return;
+          }
+        }
+        await this.ctx.storage.delete("task_retry");
         if (job.phase === "delta") {
           if (next) this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
           await this.publishJob({
@@ -2076,6 +2142,7 @@ export class Corpus extends DurableObject<Env> {
         : 0;
     const routerSynced =
       Boolean(version) && (await this.ctx.storage.get<string>("router_version")) === version;
+    const alarmError = (await this.ctx.storage.get<string>("last_alarm_error")) ?? null;
     return {
       version: version ?? null,
       published: pub?.published ?? null,
@@ -2088,7 +2155,7 @@ export class Corpus extends DurableObject<Env> {
       jobCompleted: job?.completed ?? 0,
       jobPending,
       jobDelta: Boolean(job?.delta),
-      jobError: job?.error ?? null,
+      jobError: job?.error ?? alarmError,
       jobFinished: job?.finished ?? null,
     };
   }

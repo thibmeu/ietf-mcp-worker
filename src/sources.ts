@@ -204,6 +204,20 @@ export async function processTask(
   if (task.type === "text") {
     const { optional: _optional, ...docData } = task.data as Record<string, unknown>;
     const data = docData as unknown as Document;
+    const ctype = response.type.toLowerCase();
+    if (
+      !ctype.includes("pdf") &&
+      (ctype.startsWith("image/") ||
+        ctype.startsWith("audio/") ||
+        ctype.startsWith("video/") ||
+        ctype.includes("application/vnd.") ||
+        ctype.includes("application/octet-stream") ||
+        ctype.includes("application/zip") ||
+        ctype.includes("application/msword") ||
+        ctype.includes("application/powerpoint"))
+    ) {
+      return { docs, tasks };
+    }
     let text = response.body;
     if (response.type.includes("pdf")) {
       const { extractText, getDocumentProxy } = await import("unpdf");
@@ -632,13 +646,13 @@ export async function processTask(
         state: row.state,
         metadata: pullMeta,
       });
-      tasks.push(
-        {
-          type: "comments",
-          url: `${row.url}/reviews?per_page=100&page=1`,
-          data: { parent: task.data!.id, kind: "pulls", sub: "reviews", parentTitle },
-        },
-        {
+      tasks.push({
+        type: "comments",
+        url: `${row.url}/reviews?per_page=100&page=1`,
+        data: { parent: task.data!.id, kind: "pulls", sub: "reviews", parentTitle },
+      });
+      if (row.review_comments !== 0) {
+        tasks.push({
           type: "comments",
           url: `${row.url}/comments?per_page=100&page=1`,
           data: {
@@ -647,8 +661,8 @@ export async function processTask(
             sub: "review-comments",
             parentTitle,
           },
-        },
-      );
+        });
+      }
     } else if (task.type === "rfc") {
       const url = `https://www.rfc-editor.org/rfc/rfc${task.data!.rfc}.txt`;
       tasks.push({
