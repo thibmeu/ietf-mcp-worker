@@ -29,7 +29,13 @@ export type Stored = {
 
 export type RoleIndex = {
   version: string;
-  leadership: { name: string; role: string; email?: string; affiliation?: string }[];
+  leadership: {
+    name: string;
+    role: string;
+    email?: string;
+    affiliation?: string;
+    personId?: string;
+  }[];
   seedPeople: SeedPerson[];
   byKey: Map<string, { roles: string[]; affiliation?: string }>;
   exactAuthors: { author: string; roles: string[] }[];
@@ -250,7 +256,13 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
       byKey.set(k, { roles: [...new Set(roles)], ...(affiliation ? { affiliation } : {}) });
     }
   };
-  const leadership: { name: string; role: string; email?: string; affiliation?: string }[] = [];
+  const leadership: {
+    name: string;
+    role: string;
+    email?: string;
+    affiliation?: string;
+    personId?: string;
+  }[] = [];
   const seenLeadership = new Set<string>();
   let seedPeople: SeedPerson[] = [];
 
@@ -369,39 +381,46 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
     const lk = `${entry.role}:${name.toLowerCase()}`;
     if (!seenLeadership.has(lk)) {
       seenLeadership.add(lk);
-      leadership.push({ name, role: entry.role, ...(entry.email ? { email: entry.email } : {}) });
+      leadership.push({
+        name,
+        role: entry.role,
+        ...(entry.email ? { email: entry.email } : {}),
+        ...(entry.personId ? { personId: entry.personId } : {}),
+      });
     }
   }
 
   // Pre-resolve exact document author strings once per snapshot so role filters hit by_author index.
   const exactAuthors: { author: string; roles: string[] }[] = [];
-  for (const { author } of sql
-    .exec<{ author: string }>(
-      "SELECT DISTINCT author FROM documents WHERE version=? AND author!=''",
-      version,
-    )
-    .toArray()) {
-    const found = new Set<string>();
-    const checkAuthor = (k: string | undefined) => {
-      if (!k) return;
-      const hit = byKey.get(k.trim().toLowerCase());
-      if (hit) for (const r of hit.roles) found.add(r);
-    };
-    checkAuthor(author);
-    checkAuthor(mailAddress(author));
-    checkAuthor(
-      author
-        .replace(/<[^>]*>\s*$/, "")
-        .replace(/\s+via\s+.*$/i, "")
-        .replace(/["']/g, "")
-        .trim(),
-    );
-    if (found.size) exactAuthors.push({ author, roles: [...found] });
+  if (byKey.size > 0) {
+    for (const { author } of sql
+      .exec<{ author: string }>(
+        "SELECT DISTINCT author FROM documents WHERE version=? AND author!=''",
+        version,
+      )
+      .toArray()) {
+      const found = new Set<string>();
+      const checkAuthor = (k: string | undefined) => {
+        if (!k) return;
+        const hit = byKey.get(k.trim().toLowerCase());
+        if (hit) for (const r of hit.roles) found.add(r);
+      };
+      checkAuthor(author);
+      checkAuthor(mailAddress(author));
+      checkAuthor(
+        author
+          .replace(/<[^>]*>\s*$/, "")
+          .replace(/\s+via\s+.*$/i, "")
+          .replace(/["']/g, "")
+          .trim(),
+      );
+      if (found.size) exactAuthors.push({ author, roles: [...found] });
+    }
   }
   const hasMetadataRole =
     sql
       .exec(
-        `SELECT 1 FROM documents WHERE version=? AND (instr(metadata, '"role":')>0 OR instr(metadata, '"roles":')>0) LIMIT 1`,
+        `SELECT 1 FROM documents WHERE version=? AND kind IN ('threads','issues','pulls','people') AND (instr(metadata, '"role":')>0 OR instr(metadata, '"roles":')>0) LIMIT 1`,
         version,
       )
       .toArray().length > 0;
@@ -1322,6 +1341,7 @@ export function resolveSearchChunks(
     const { roles, affiliation } = ["threads", "issues", "pulls", "people"].includes(row.kind)
       ? lookupRoles(idx, row.author, meta)
       : { roles: [], affiliation: undefined };
+    const snippet = win.text.length > 500 ? win.text.slice(0, 500) : win.text;
     semById.set(row.id, {
       id: row.id,
       url: row.url,
@@ -1334,7 +1354,8 @@ export function resolveSearchChunks(
       ...(row.thread ? { thread: row.thread } : {}),
       score: hit.score,
       ...(promoted ? {} : { startLine: win.start, endLine: win.end }),
-      text: win.text.length > 1000 ? win.text.slice(0, 1000) : win.text,
+      text: snippet,
+      ...(win.text.length > 500 || win.partial ? { partial: true } : {}),
     });
   }
   const semList = [...semById.values()];
@@ -1348,7 +1369,7 @@ export function resolveSearchChunks(
         legacyFts,
         lexicalQuery,
         { ...filters, limit: Math.min(50, Math.max(limit * 2, 20)) },
-        1000,
+        500,
       ).items
     : [];
 

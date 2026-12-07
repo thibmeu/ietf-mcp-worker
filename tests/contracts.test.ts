@@ -284,6 +284,34 @@ describe("domain contracts (seed x live parity, draft hygiene, upstream normaliz
       },
       "https://datatracker.ietf.org/api/v1/doc/relateddocument/?limit=100&relationship__slug=became_rfc&source__name=draft-ietf-ohai-ohttp":
         { objects: [{ target: "/api/v1/doc/document/rfc9458/" }] },
+      "https://datatracker.ietf.org/api/v1/group/group/?acronym=webbotauth&limit=100": {
+        objects: [
+          {
+            acronym: "webbotauth",
+            name: "Web Bot Auth",
+            type: "/api/v1/name/grouptypename/wg/",
+            state: "/api/v1/name/groupstatename/active/",
+            charter: "/api/v1/doc/document/charter-ietf-webbotauth/",
+            list_email: "web-bot-auth@ietf.org",
+            list_archive: "https://mailarchive.ietf.org/arch/browse/web-bot-auth/",
+            list_subscribe: "https://www.ietf.org/mailman/listinfo/web-bot-auth",
+          },
+        ],
+      },
+      "https://datatracker.ietf.org/api/v1/group/role/?group__acronym=webbotauth&limit=100&name__in=chair%2Cad%2Csecr":
+        {
+          objects: [
+            {
+              name: "/api/v1/name/rolename/ad/",
+              person: "/api/v1/person/person/116439/",
+              email: "/api/v1/person/email/mbishop@evequefou.be/",
+            },
+          ],
+        },
+      "https://datatracker.ietf.org/api/v1/person/person/116439/": {
+        name: "Mike Bishop",
+        ascii: "Mike Bishop",
+      },
       "https://queue.rfc-editor.org/api/v1/queue/index.json": { items: [] },
     };
     vi.stubGlobal(
@@ -310,6 +338,35 @@ describe("domain contracts (seed x live parity, draft hygiene, upstream normaliz
       wgState: "In WG Last Call",
       rfc: 9458,
     });
+
+    const grp = (await invoke(definitions(env), "get_group_info", { group: "webbotauth" })) as any;
+    expect(grp.items[0]).toMatchObject({
+      acronym: "webbotauth",
+      type: "wg",
+      state: "active",
+      charterUrl: "https://datatracker.ietf.org/doc/charter-ietf-webbotauth/",
+      ad: { name: "Mike Bishop", email: "mbishop@evequefou.be" },
+    });
+
+    // overview resolves email-only AD leadership names via Datatracker person lookup.
+    await populateCorpus("contract-ad", "v-ad", new Date().toISOString(), [
+      {
+        id: "roles/14302",
+        kind: "roles",
+        title: "/api/v1/name/rolename/ad/",
+        text: "{}",
+        url: "https://datatracker.ietf.org/api/v1/group/role/14302/",
+        date: "",
+        metadata: {
+          name: "/api/v1/name/rolename/ad/",
+          person: "/api/v1/person/person/116439/",
+          email: "/api/v1/person/email/mbishop@evequefou.be/",
+        },
+      },
+    ]);
+    const ovAd = (await invoke(definitions(env), "overview", { corpus: "contract-ad" })) as any;
+    expect(ovAd.leadership[0]).toMatchObject({ name: "Mike Bishop", role: "Area Director" });
+    expect(ovAd.leadership[0].personId).toBeUndefined();
   });
 
   it("preserves top-level counts when bounded() trims oversized items[] payloads", () => {

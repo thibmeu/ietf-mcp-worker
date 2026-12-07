@@ -134,6 +134,9 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS seed_blob (job TEXT, part INTEGER, data BLOB, PRIMARY KEY(job,part))",
     );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS kv_stats (version TEXT PRIMARY KEY, docs INTEGER, vecs INTEGER, indexed INTEGER, eligible INTEGER)",
+    );
   }
 
   /** Atomic shared daily budget per kind (gather, summary). */
@@ -425,6 +428,15 @@ export class Corpus extends DurableObject<Env> {
       });
     }
 
+    // 5. Immutable RFCs: paginate deterministically and fetch only missing RFC numbers.
+    if (config.name === "rfcs") {
+      tasks.push({
+        type: "rfc-list",
+        url: api("doc/document", { type: "rfc", order_by: "id" }),
+        data: { onlyMissing: true },
+      });
+    }
+
     return tasks;
   }
   private async startJob(
@@ -461,7 +473,7 @@ export class Corpus extends DurableObject<Env> {
       !this.hasLegacyFts() &&
       !options?.full &&
       sameConfig &&
-      !["rfcs", "groups"].includes(config.name) &&
+      config.name !== "groups" &&
       (options?.delta === true || (lastFull > 0 && Date.now() - lastFull < FULL_REBUILD_MS));
 
     if (canDelta && activeVersion) {
@@ -1093,18 +1105,19 @@ export class Corpus extends DurableObject<Env> {
   }
   private async publishJob(job: Job) {
     if (!(await this.jobActive(job.id))) return;
+    this.ensurePublication();
+    const prevActive = this.active();
     const staged = this.ctx.storage.sql
       .exec<{ n: number }>("SELECT count(*) n FROM documents WHERE version=?", job.id)
       .one().n;
-    if (!staged)
+    const carryRfcs = Boolean(job.config.name === "rfcs" && prevActive && prevActive !== job.id);
+    if (!staged && !carryRfcs)
       throw new Error(
-        this.active()
+        prevActive
           ? "Refresh produced no documents; kept the old snapshot"
           : "Gather produced no documents",
       );
     const version = job.id;
-    this.ensurePublication();
-    const prevActive = this.active();
     const wasLegacy = this.hasLegacyFts();
     this.cachedIndexing = undefined;
     this.cachedRoles = undefined;
@@ -1135,6 +1148,26 @@ export class Corpus extends DurableObject<Env> {
         this.ctx.storage.sql.exec(
           "INSERT INTO search_fts(rowid,title,text) SELECT rowid,title,text FROM documents WHERE version=? AND kind='threads'",
           version,
+        );
+      }
+      if (carryRfcs && prevActive) {
+        const maxRowid = this.ctx.storage.sql
+          .exec<{ m: number }>(
+            "SELECT coalesce(max(rowid), 0) m FROM documents WHERE version=?",
+            version,
+          )
+          .one().m;
+        this.ctx.storage.sql.exec(
+          `INSERT OR IGNORE INTO documents (version,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash)
+           SELECT ?,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash
+           FROM documents WHERE version=? AND kind='rfcs'`,
+          version,
+          prevActive,
+        );
+        this.ctx.storage.sql.exec(
+          "INSERT INTO search_fts(rowid,title,text) SELECT rowid,title,text FROM documents WHERE version=? AND rowid > ?",
+          version,
+          maxRowid,
         );
       }
       this.ensurePublication();
@@ -1447,6 +1480,28 @@ export class Corpus extends DurableObject<Env> {
         }
         const current = await this.ctx.storage.get<Job>("job");
         if (current?.id !== job.id || current.state !== "running") return;
+        const existingActive = task.type === "rfc-list" ? this.active() : undefined;
+        let tasksToEnqueue = result.tasks;
+        if (task.type === "rfc-list" && existingActive) {
+          const rfcIds = result.tasks
+            .filter((t) => t.type === "rfc" && t.data?.rfc)
+            .map((t) => `rfcs/rfc${t.data!.rfc}`);
+          if (rfcIds.length) {
+            const have = new Set(
+              this.ctx.storage.sql
+                .exec<{ id: string }>(
+                  "SELECT id FROM documents WHERE version=? AND id IN (SELECT value FROM json_each(?))",
+                  existingActive,
+                  JSON.stringify(rfcIds),
+                )
+                .toArray()
+                .map((r) => r.id),
+            );
+            tasksToEnqueue = result.tasks.filter(
+              (t) => !(t.type === "rfc" && t.data?.rfc && have.has(`rfcs/rfc${t.data.rfc}`)),
+            );
+          }
+        }
         this.ctx.storage.transactionSync(() => {
           this.insert(targetVersion, docs);
           for (const link of identityLinks)
@@ -1455,7 +1510,7 @@ export class Corpus extends DurableObject<Env> {
               link.alias,
               link.personId,
             );
-          for (const t of result.tasks) this.enqueue(job!.id, t);
+          for (const t of tasksToEnqueue) this.enqueue(job!.id, t);
           this.ctx.storage.sql.exec("UPDATE tasks SET done=1 WHERE id=?", next.id);
         });
         job = {
@@ -1645,6 +1700,16 @@ export class Corpus extends DurableObject<Env> {
       this.cachedIndexing.vecs === vecs
     )
       return { indexed: this.cachedIndexing.indexed, eligible: this.cachedIndexing.eligible };
+    const persisted = this.ctx.storage.sql
+      .exec<{ docs: number; vecs: number; indexed: number; eligible: number }>(
+        "SELECT docs, vecs, indexed, eligible FROM kv_stats WHERE version=? LIMIT 1",
+        version,
+      )
+      .toArray()[0];
+    if (persisted && persisted.docs === docs && persisted.vecs === vecs) {
+      this.cachedIndexing = { version, ...persisted };
+      return { indexed: persisted.indexed, eligible: persisted.eligible };
+    }
     const sup = this.roleIndex(version).supersededDrafts;
     const supJson = sup.size ? JSON.stringify([...sup]) : "";
     const row = this.ctx.storage.sql
@@ -1676,6 +1741,15 @@ export class Corpus extends DurableObject<Env> {
       indexed,
       eligible,
     };
+    this.ctx.storage.sql.exec("DELETE FROM kv_stats WHERE version != ?", version);
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO kv_stats VALUES (?,?,?,?,?)",
+      version,
+      docs,
+      vecs,
+      indexed,
+      eligible,
+    );
     return { indexed, eligible };
   }
   resolveChunks(hits: ChunkHit[], filters: Filters = {}, lexicalQuery?: string) {

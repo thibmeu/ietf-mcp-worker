@@ -162,11 +162,11 @@ export function initialTasks(config: CorpusConfig): Task[] {
     });
   }
   if (config.name === "rfcs")
-    tasks.push({ type: "rfc-list", url: api("doc/document", { type: "rfc" }) });
+    tasks.push({ type: "rfc-list", url: api("doc/document", { type: "rfc", order_by: "id" }) });
   if (config.name === "groups")
     tasks.push({
       type: "group",
-      url: api("group/group", { type__in: "wg,rg,bof,ag" }),
+      url: api("group/group", { type__in: "wg,rg,bof,ag", order_by: "id" }),
       data: { skipMail: true },
     });
   return tasks;

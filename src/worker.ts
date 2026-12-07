@@ -393,7 +393,8 @@ export default {
         for (const item of all) {
           try {
             const c = corpusClient(env, item.name);
-            const hours = item.config.refreshHours ?? DEFAULT_REFRESH_HOURS;
+            const hours =
+              item.config.refreshHours ?? (item.name === "rfcs" ? 24 : DEFAULT_REFRESH_HOURS);
             const status = await c.status();
             if (status.job?.state === "running") continue;
             const last = status.job?.finished ?? status.job?.started;

@@ -198,6 +198,40 @@ const checks: Check[] = [
       return { detail: `#1 ${data.results[0].corpus} (${data.results[0].topScore})` };
     },
   },
+  {
+    name: "overview(webbotauth) resolves AD name (Mike Bishop)",
+    run: async () => {
+      const { data } = await callTool("overview", { corpus: "webbotauth" });
+      const ad = (data.leadership ?? []).find((l: any) => l.role === "Area Director");
+      if (!ad || ad.name.includes("@"))
+        throw new Error(`Expected resolved AD name, got ${JSON.stringify(ad)}`);
+      return { detail: `AD=${ad.name}`, age: ageStr(data) };
+    },
+  },
+  {
+    name: "get_group_info resolves charterUrl, state, chairs, and AD",
+    run: async () => {
+      const { data } = await callTool("get_group_info", { group: "webbotauth" });
+      const g = data.items?.[0];
+      if (!g?.charterUrl || g.state !== "active" || !g.ad?.name)
+        throw new Error(`Unresolved group info: ${JSON.stringify(g).slice(0, 200)}`);
+      return { detail: `state=${g.state} ad=${g.ad.name} chairs=${g.chairs?.length ?? 0}` };
+    },
+  },
+  {
+    name: "RFC 9421 (HTTP Message Signatures) readable via get_rfc_section",
+    run: async () => {
+      const { data } = await callTool("execute", {
+        code: `async () => await ietf.call("get_rfc_section", { rfc: 9421, section: "1" })`,
+      });
+      if (!String(data.text ?? "").includes("HTTP"))
+        throw new Error(`Missing RFC 9421 §1 text: ${JSON.stringify(data).slice(0, 150)}`);
+      return {
+        detail: `${data.live ? "live" : "snapshot"} lines ${data.start}-${data.end}`,
+        age: ageStr(data),
+      };
+    },
+  },
 ];
 
 let failed = 0;

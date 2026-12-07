@@ -187,6 +187,7 @@ async function loadRfcQueue(env: Env): Promise<RfcQueueCache> {
 export function clearToolCaches() {
   rfcQueue = undefined;
   dtStatesCache = undefined;
+  personNameCache.clear();
 }
 
 const filters = z.object({
@@ -334,6 +335,32 @@ function compactMetadata(kind: unknown, metadata: unknown): Record<string, unkno
 
 type DtState = { type: string; slug: string; name: string };
 let dtStatesCache: { at: number; byUri: Map<string, DtState> } | undefined;
+const personNameCache = new Map<string, string>();
+
+async function resolvePersonName(env: Env, personId: string): Promise<string | undefined> {
+  const id = personId.replace(/\/+$/, "").split("/").pop() ?? "";
+  if (!/^\d+$/.test(id)) return undefined;
+  const cached = personNameCache.get(id);
+  if (cached) return cached;
+  try {
+    const res = await sharedFetch(
+      env,
+      `${DT}/api/v1/person/person/${id}/`,
+      "application/json",
+      86400,
+    );
+    const data = JSON.parse(res.body) as { name?: string; ascii?: string };
+    const resolved = (data.name || data.ascii || "").trim();
+    if (resolved) {
+      if (personNameCache.size > 500) personNameCache.clear();
+      personNameCache.set(id, resolved);
+      return resolved;
+    }
+  } catch {
+    // Best-effort Datatracker person name lookup.
+  }
+  return undefined;
+}
 
 async function loadDtStates(env: Env): Promise<Map<string, DtState>> {
   if (dtStatesCache && Date.now() - dtStatesCache.at < 86_400_000) return dtStatesCache.byUri;
@@ -790,7 +817,21 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     overview: {
       description: "Published coverage by source, dates, and snapshot identity.",
       schema: corpus,
-      run: async (a) => stub(a.corpus).overview(),
+      run: async (a) => {
+        const ov = await stub(a.corpus).overview();
+        if (!ov.leadership?.length) return ov;
+        const leadership = await Promise.all(
+          ov.leadership.map(async (entry) => {
+            const { personId, ...rest } = entry;
+            if (personId && (rest.name.includes("@") || /^\d+$/.test(rest.name))) {
+              const resolved = await resolvePersonName(env, personId);
+              if (resolved) return { ...rest, name: resolved };
+            }
+            return rest;
+          }),
+        );
+        return { ...ov, leadership };
+      },
     },
     chunks: {
       description:
@@ -1373,22 +1414,68 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     },
     get_group_info: {
       description:
-        "Current chartered group or public IETF mailing list metadata from Datatracker/Mailarchive, including clickable mailing list subscribeUrl and archiveUrl. Not evidence of discussion or consensus.",
+        "Current chartered group or public IETF mailing list metadata from Datatracker/Mailarchive, with resolved state, type, charter URL, leadership (chairs, AD), and clickable mailing list subscribeUrl/archiveUrl. Not evidence of discussion or consensus.",
       schema: z.object({ group: Name }),
       openWorld: true,
       run: async (a) => {
-        const page = await live(api("group/group", { acronym: a.group }));
-        if (page.items.length)
+        const [page, rolesPage] = await Promise.all([
+          live(api("group/group", { acronym: a.group })),
+          live(api("group/role", { group__acronym: a.group, name__in: "chair,ad,secr" })).catch(
+            () => null,
+          ),
+        ]);
+        if (page.items.length) {
+          const roleRows = (rolesPage?.items ?? []) as Array<{
+            name?: string;
+            person?: string;
+            email?: string;
+          }>;
+          const resolvedRoles = await Promise.all(
+            roleRows.map(async (r) => {
+              const roleSlug = String(r.name ?? "")
+                .replace(/\/+$/, "")
+                .split("/")
+                .pop();
+              const email = String(r.email ?? "")
+                .replace(/\/+$/, "")
+                .split("/")
+                .pop();
+              const name = (r.person ? await resolvePersonName(env, r.person) : undefined) ?? email;
+              return { roleSlug, name, ...(email ? { email } : {}) };
+            }),
+          );
+          const pickRole = (slug: string) =>
+            resolvedRoles
+              .filter((r) => r.roleSlug === slug && r.name)
+              .map(({ name, email }) => ({ name, ...(email ? { email } : {}) }));
+          const chairs = pickRole("chair");
+          const ads = pickRole("ad");
+          const secretaries = pickRole("secr");
+          const uriTail = (v: unknown) =>
+            typeof v === "string" ? v.replace(/\/+$/, "").split("/").pop() : undefined;
           return {
             ...page,
-            items: page.items.map((g) => ({
-              ...g,
-              aboutUrl: `${DT}/group/${g.acronym ?? a.group}/about/`,
-              listEmail: g.list_email ?? null,
-              subscribeUrl: subscribeUrlFor(g.list_subscribe, g.list_email),
-              archiveUrl: g.list_archive ?? null,
-            })),
+            items: page.items.map((g) => {
+              const charterSlug = uriTail(g.charter);
+              return {
+                acronym: g.acronym ?? a.group,
+                name: g.name,
+                type: uriTail(g.type) ?? g.type,
+                state: uriTail(g.state) ?? g.state,
+                ...(g.description ? { description: g.description } : {}),
+                ...(chairs.length ? { chairs } : {}),
+                ...(ads.length ? { ad: ads.length === 1 ? ads[0] : ads } : {}),
+                ...(secretaries.length ? { secretaries } : {}),
+                ...(charterSlug ? { charterUrl: `${DT}/doc/${charterSlug}/` } : {}),
+                aboutUrl: `${DT}/group/${g.acronym ?? a.group}/about/`,
+                listEmail: g.list_email ?? null,
+                subscribeUrl: subscribeUrlFor(g.list_subscribe, g.list_email),
+                archiveUrl: g.list_archive ?? null,
+                ...(g.time ? { updated: g.time } : {}),
+              };
+            }),
           };
+        }
         // Standalone public IETF mailing list (not a chartered group, e.g. ai-in-standards).
         try {
           const res = await sharedFetch(
@@ -1689,15 +1776,33 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       }),
       run: async (a) => {
         const id = `rfcs/rfc${a.rfc}`;
-        const doc = await stub("rfcs").get(id);
-        if (!doc) throw new UserError("Document not in the published snapshot");
-        const body = renderDocument(doc, { ...a, start: 1 });
-        const meta = doc.metadata as { obsoleted_by?: string[]; updated_by?: string[] } | undefined;
-        const statusNotes: string[] = [];
-        if (meta?.obsoleted_by?.length)
-          statusNotes.push(`Obsoleted by: ${meta.obsoleted_by.join(", ")}`);
-        if (meta?.updated_by?.length) statusNotes.push(`Updated by: ${meta.updated_by.join(", ")}`);
-        return statusNotes.length ? { ...body, statusNotes } : body;
+        const doc = await stub("rfcs")
+          .get(id)
+          .catch(() => null);
+        if (doc) {
+          const body = renderDocument(doc, { ...a, start: 1 });
+          const meta = doc.metadata as
+            | { obsoleted_by?: string[]; updated_by?: string[] }
+            | undefined;
+          const statusNotes: string[] = [];
+          if (meta?.obsoleted_by?.length)
+            statusNotes.push(`Obsoleted by: ${meta.obsoleted_by.join(", ")}`);
+          if (meta?.updated_by?.length)
+            statusNotes.push(`Updated by: ${meta.updated_by.join(", ")}`);
+          return statusNotes.length ? { ...body, statusNotes } : body;
+        }
+        // Live fallback to rfc-editor.org if not yet in the rfcs snapshot.
+        const url = `https://www.rfc-editor.org/rfc/rfc${a.rfc}.txt`;
+        try {
+          const res = await sharedFetch(env, url, "text/plain", 86400);
+          return {
+            ...renderDocument({ id, url, text: res.body }, { ...a, start: 1 }),
+            live: true,
+            fetchedAt: new Date(res.fetchedAt).toISOString(),
+          };
+        } catch {
+          throw new UserError("Document not in the published snapshot");
+        }
       },
     },
     read_ietf_interpretation_norms: {
