@@ -25,6 +25,9 @@ const MEMORY_LIMIT = 16 * 1024 * 1024;
 const STACK_LIMIT = 512 * 1024;
 const TIMEOUT_MS = 10_000;
 const MAX_LOGS = 200;
+const MAX_LOG_LINE = 2_000;
+const MAX_LOG_CHARS = 32_000;
+const MAX_CALLS = 40;
 
 let modPromise: Promise<QuickJSWASMModule> | undefined;
 const getQuickJS = () =>
@@ -58,6 +61,8 @@ export async function executeQuickJS(
 
   const vm = runtime.newContext();
   const logs: string[] = [];
+  let logChars = 0;
+  let callCount = 0;
   const deferreds = new Set<QuickJSDeferredPromise>();
   const inflight = new Set<Promise<void>>();
   const owned: QuickJSHandle[] = [];
@@ -75,14 +80,21 @@ export async function executeQuickJS(
     for (const level of ["log", "warn", "error"] as const) {
       const fn = track(
         vm.newFunction(level, (...args) => {
-          if (logs.length >= MAX_LOGS) return;
-          const line = args
+          if (logs.length >= MAX_LOGS || logChars >= MAX_LOG_CHARS) return;
+          const raw = args
             .map((h) => {
-              const v = vm.dump(h);
-              return typeof v === "string" ? v : JSON.stringify(v);
+              try {
+                const v = vm.dump(h);
+                return typeof v === "string" ? v : JSON.stringify(v);
+              } catch {
+                return "[unserializable]";
+              }
             })
             .join(" ");
-          logs.push(level === "log" ? line : `[${level}] ${line}`);
+          const prefixed = level === "log" ? raw : `[${level}] ${raw}`;
+          const line = prefixed.slice(0, Math.min(MAX_LOG_LINE, MAX_LOG_CHARS - logChars));
+          logChars += line.length;
+          logs.push(line);
         }),
       );
       vm.setProp(consoleObj, level, fn);
@@ -92,24 +104,37 @@ export async function executeQuickJS(
     const ietfObj = track(vm.newObject());
     const callFn = track(
       vm.newFunction("call", (nameHandle, argsHandle) => {
-        const name = nameHandle ? vm.dump(nameHandle) : undefined;
-        const args = argsHandle ? vm.dump(argsHandle) : {};
         const deferred = vm.newPromise();
         deferreds.add(deferred);
+        if (++callCount > MAX_CALLS) {
+          const errHandle = vm.newError("Host call budget exhausted");
+          deferred.reject(errHandle);
+          errHandle.dispose();
+          return deferred.handle;
+        }
+        const name = nameHandle ? vm.dump(nameHandle) : undefined;
+        const args = argsHandle ? vm.dump(argsHandle) : {};
         const task = Promise.resolve()
           .then(() => callHost(name, args))
           .then(
             (value) => {
               if (disposed || !deferred.alive) return;
-              const str = vm.newString(JSON.stringify(value ?? null));
-              const parsed = vm.callFunction(jsonParse, vm.undefined, str);
-              str.dispose();
-              if (parsed.error) {
-                deferred.reject(parsed.error);
-                parsed.error.dispose();
-              } else {
-                deferred.resolve(parsed.value);
-                parsed.value.dispose();
+              try {
+                const str = vm.newString(JSON.stringify(value ?? null));
+                const parsed = vm.callFunction(jsonParse, vm.undefined, str);
+                str.dispose();
+                if (parsed.error) {
+                  deferred.reject(parsed.error);
+                  parsed.error.dispose();
+                } else {
+                  deferred.resolve(parsed.value);
+                  parsed.value.dispose();
+                }
+              } catch (err) {
+                if (disposed || !deferred.alive) return;
+                const errHandle = vm.newError(err instanceof Error ? err.message : String(err));
+                deferred.reject(errHandle);
+                errHandle.dispose();
               }
             },
             (err) => {

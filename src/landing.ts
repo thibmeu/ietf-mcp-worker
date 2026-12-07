@@ -190,7 +190,7 @@ export const LANDING_HTML = `<!DOCTYPE html>
       <span class="subtitle">A fast and minimal MCP server for IETF content</span>
     </td>
     <th>Version</th>
-    <td class="width-min">v0.1.0</td>
+    <td class="width-min">v0.1.1</td>
   </tr>
   <tr>
     <th>Updated</th>
@@ -232,7 +232,7 @@ A fast and minimal MCP server for IETF content.
 Access all IETF public data (mailing lists, Internet-Drafts, RFCs, GitHub, meetings).
 
 - Endpoint: https://ietf-mcp.thibmeu.com/mcp (Streamable HTTP, public read, no auth)
-- Source: https://github.com/thibmeu/ietf-mcp-worker (v0.1.0, MIT)
+- Source: https://github.com/thibmeu/ietf-mcp-worker (v0.1.1, MIT)
 
 ## Configure
 

@@ -1,6 +1,6 @@
 {
   "name": "ietf-mcp-worker",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Shared IETF research MCP on Cloudflare Workers with TypeScript, Durable Objects SQLite, and QuickJS code mode",
   "keywords": [
     "cloudflare-workers",

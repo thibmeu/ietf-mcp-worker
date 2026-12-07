@@ -3198,6 +3198,22 @@ describe("audit hardening", () => {
     expect(overCap.isError).toBe(true);
     expect(overCap.data.error).toContain("Host call budget exhausted");
 
+    // which_corpus counts as 10 host calls to cap DO fan-out amplification.
+    const fanOut = await callExec(
+      `async () => { for (let i = 0; i < 5; i++) await ietf.call("which_corpus", { query: "q" + i }); }`,
+    );
+    expect(fanOut.isError).toBe(true);
+    expect(fanOut.data.error).toContain("Host call budget exhausted");
+
+    // Giant and circular console.log values stay bounded and never crash the eval Worker.
+    const logCap = await callExec(
+      `async () => { const a = {}; a.self = a; console.log(a); const s = "A".repeat(10000); for (let i = 0; i < 20; i++) console.log(s); return "ok"; }`,
+    );
+    expect(logCap.isError).toBe(false);
+    expect(logCap.data.result).toBe("ok");
+    const totalLogChars = (logCap.data.logs as string[]).reduce((n, l) => n + l.length, 0);
+    expect(totalLogChars).toBeLessThanOrEqual(32_000);
+
     // execute allows up to 64k characters (above the 24k cap for single direct tools).
     const big = await callExec(`async () => "x".repeat(30000)`);
     expect(big.isError).toBe(false);
@@ -4096,5 +4112,21 @@ describe("audit hardening", () => {
       "issues/org/spec/2",
     ]);
     expect((await deltaClient.count({ kind: "issues" })).count).toBe(2);
+
+    // Full rebuild on an existing corpus (>7d since last full publish) still requires DAILY_GATHERS.
+    await corpusClient(env, "_registry").register({ name: "delta-wg", repos: ["org/spec"] });
+    await runInDurableObject(deltaStub, async (_i, s) => {
+      const job = (await s.storage.get<Record<string, unknown>>("job"))!;
+      await s.storage.put("job", { ...job, finished: pastIso });
+      await s.storage.put("last_full_publish", Date.now() - 8 * 86400_000);
+    });
+    await expect(
+      invoke(definitions({ ...env, DAILY_GATHERS: "0" }), "start_gather", { name: "delta-wg" }),
+    ).rejects.toThrow(/Daily shared gather budget reached/);
+
+    // read_file_section rejects GLOB wildcard characters in repo filter.
+    await expect(
+      invoke(definitions(env), "read_file_section", { corpus: "delta-wg", id: "#1", repo: "*/*" }),
+    ).rejects.toThrow(/Invalid repository filter/);
   });
 });

@@ -43,6 +43,7 @@ const SEED_CHUNK = 1_000_000;
 const SKIP_KINDS_SQL = [...SKIP_INDEX_KINDS].map((k) => `'${k}'`).join(",");
 const FULL_REBUILD_MS = 7 * 86400_000;
 const PUBLIC_REFRESH_COOLDOWN_MS = 3600_000;
+const FAILED_REFRESH_COOLDOWN_MS = 300_000;
 
 export class Corpus extends DurableObject<Env> {
   private writer = new Gate(1);
@@ -287,6 +288,17 @@ export class Corpus extends DurableObject<Env> {
         const list = email ? String(email).split("@")[0] : "";
         if (/^[a-z0-9][a-z0-9._-]+$/.test(list)) lists.add(list);
       }
+      // Seeded corpora omit kind='group'; recover mailing list names from existing thread IDs.
+      if (!lists.size) {
+        for (const { list } of this.ctx.storage.sql
+          .exec<{ list: string }>(
+            "SELECT DISTINCT substr(id, 9, instr(substr(id, 9), '/') - 1) list FROM documents WHERE version=? AND kind='threads' AND id GLOB 'threads/*/*'",
+            version,
+          )
+          .toArray()) {
+          if (/^[a-z0-9][a-z0-9._-]+$/.test(list)) lists.add(list);
+        }
+      }
     }
     for (const list of lists) {
       const row = this.ctx.storage.sql
@@ -380,22 +392,12 @@ export class Corpus extends DurableObject<Env> {
     if (running?.state === "running") return { ...running, joined: true };
     this.ensurePublication();
     const activeVersion = this.active();
-    if (options?.publicBudget !== undefined) {
+    if (options?.publicBudget !== undefined && activeVersion) {
       const finished = Date.parse(running?.finished ?? "");
-      if (activeVersion) {
-        // Existing corpora allow 1 refresh/hour without consuming the new-corpus daily creation cap.
-        if (running?.state === "done" && Date.now() - finished < PUBLIC_REFRESH_COOLDOWN_MS)
-          return { reused: true, ...(await this.status()) };
-      } else if (
-        !Number.isSafeInteger(options.publicBudget) ||
-        options.publicBudget < 1 ||
-        !(await corpusClient(this.env, "_registry").reserveExecution(
-          options.publicBudget,
-          "gather",
-        ))
-      ) {
-        throw new Error("Daily shared gather budget reached; existing corpora remain readable.");
-      }
+      if (running?.state === "done" && Date.now() - finished < PUBLIC_REFRESH_COOLDOWN_MS)
+        return { reused: true, ...(await this.status()) };
+      if (running?.state === "failed" && Date.now() - finished < FAILED_REFRESH_COOLDOWN_MS)
+        return { reused: true, ...(await this.status()) };
     }
 
     const lastFull = (await this.ctx.storage.get<number>("last_full_publish")) ?? 0;
@@ -436,6 +438,19 @@ export class Corpus extends DurableObject<Env> {
         await this.ctx.storage.setAlarm(Date.now() + 1);
         return job;
       }
+    }
+
+    // Full rebuilds (new corpora, legacy FTS migrations, >7d rebuilds) always consume DAILY_GATHERS.
+    if (
+      options?.publicBudget !== undefined &&
+      (!Number.isSafeInteger(options.publicBudget) ||
+        options.publicBudget < 1 ||
+        !(await corpusClient(this.env, "_registry").reserveExecution(
+          options.publicBudget,
+          "gather",
+        )))
+    ) {
+      throw new Error("Daily shared gather budget reached; existing corpora remain readable.");
     }
 
     const bareGroup =
@@ -1366,8 +1381,13 @@ export class Corpus extends DurableObject<Env> {
           return;
         }
         this.ensurePublication();
-        if (job.delta) this.ctx.storage.sql.exec("DELETE FROM tasks");
-        else if (await this.cleanStaging()) await this.ctx.storage.setAlarm(Date.now() + 50);
+        if (job.delta) {
+          this.ctx.storage.sql.exec("DELETE FROM tasks");
+          if (/Mailbox epoch changed/.test(message))
+            await this.ctx.storage.delete("last_full_publish");
+        } else if (await this.cleanStaging()) {
+          await this.ctx.storage.setAlarm(Date.now() + 50);
+        }
         await this.ctx.storage.put("job", {
           ...job,
           state: "failed",

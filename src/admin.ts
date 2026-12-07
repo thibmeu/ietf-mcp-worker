@@ -82,6 +82,7 @@ async function runGraphql(token: string, query: string, variables: Record<string
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ query, variables }),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`Cloudflare GraphQL returned ${res.status}`);
   return (await res.json()) as {
@@ -431,7 +432,8 @@ const esc = (s: unknown) =>
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 
 function fmtBytes(n: number | null | undefined): string {
   if (n === null || n === undefined) return "—";

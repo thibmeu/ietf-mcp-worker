@@ -270,7 +270,8 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
       async ({ code }) => {
         let calls = 0;
         const callHost = async (name: unknown, args: unknown) => {
-          if (++calls > 40) throw new UserError("Host call budget exhausted");
+          const cost = name === "which_corpus" ? 10 : 1;
+          if ((calls += cost) > 40) throw new UserError("Host call budget exhausted");
           if (typeof name !== "string") throw new UserError("Operation name must be a string");
           if (name === "search") {
             const parsed = z

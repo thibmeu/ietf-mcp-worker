@@ -341,6 +341,8 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         ?.trim()
         .replace(/^https?:\/\/(?:www\.)?github\.com\//i, "")
         .replace(/\/+$/, "");
+      if (repo && !/^[\w.-]+(?:\/[\w.-]+)?$/.test(repo))
+        throw new UserError("Invalid repository filter");
       for (const kind of ["issues", "pulls"] as const) {
         if (repo) {
           const exact = await c.get(`${kind}/${repo}/${num}`);
@@ -1833,7 +1835,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   defs.start_gather = {
     description: operator
       ? "Operator shared gather. Duplicate requests join the active job."
-      : "Gather a chartered IETF/IRTF group or public IETF mailing list that is missing or more than a day old, e.g. {name:'httpbis'}, {name:'ai-in-standards'}, or {name:'ietf-announce'}. Shared by everyone and limited by a daily budget; a corpus gathered in the last 24 hours is returned as is. Covered groups bootstrap from verified prebuilt snapshots within minutes. Poll gather_status.",
+      : "Gather a chartered IETF/IRTF group or public IETF mailing list that is missing or more than an hour old, e.g. {name:'httpbis'}, {name:'ai-in-standards'}, or {name:'ietf-announce'}. New corpora and weekly full rebuilds share a daily budget; existing corpora refresh incrementally at most once per hour. Covered groups bootstrap from verified prebuilt snapshots within minutes. Poll gather_status.",
     schema: operator ? CorpusConfig : z.object({ name: Name }),
     readOnly: false,
     openWorld: true,
