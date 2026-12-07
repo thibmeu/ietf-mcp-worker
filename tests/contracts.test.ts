@@ -445,4 +445,66 @@ describe("domain contracts (seed x live parity, draft hygiene, upstream normaliz
       endLine: 2,
     });
   });
+
+  it("ranks exact title matches #1 in search_rfcs(mode='index') and hybrid search even on long RFCs", async () => {
+    const longFiller = "Detailed specification text covering encoding and parsing rules.\n".repeat(
+      400,
+    );
+    await populateCorpus("rfcs", "v-rfc-title", new Date().toISOString(), [
+      {
+        id: "rfcs/rfc5752",
+        kind: "rfcs",
+        title: "Multiple Signatures in Cryptographic Message Syntax (CMS)",
+        text: "HTTP message signatures and CMS multiple signatures for HTTP message signatures.",
+        url: "https://www.rfc-editor.org/rfc/rfc5752.txt",
+        date: "",
+        metadata: { doc_id: "RFC5752", status: "PROPOSED STANDARD", pub_date: "January 2010" },
+      },
+      {
+        id: "rfcs/rfc6376",
+        kind: "rfcs",
+        title: "DomainKeys Identified Mail (DKIM) Signatures",
+        text: "HTTP message signatures and DKIM message signatures over HTTP.",
+        url: "https://www.rfc-editor.org/rfc/rfc6376.txt",
+        date: "",
+        metadata: { doc_id: "RFC6376", status: "INTERNET STANDARD", pub_date: "September 2011" },
+      },
+      {
+        id: "rfcs/rfc9421",
+        kind: "rfcs",
+        title: "HTTP Message Signatures",
+        text: `Abstract\nThis document describes HTTP message signatures.\n${longFiller}`,
+        url: "https://www.rfc-editor.org/rfc/rfc9421.txt",
+        date: "",
+        metadata: { doc_id: "RFC9421", status: "PROPOSED STANDARD", pub_date: "February 2024" },
+      },
+    ]);
+
+    const defs = definitions(env);
+    const idx = (await invoke(defs, "search_rfcs", {
+      query: "HTTP message signatures",
+      mode: "index",
+      limit: 5,
+    })) as any;
+    expect(idx.items[0].rfc).toBe("RFC9421");
+    expect(idx.items[0].score).toBeGreaterThan(idx.items[1].score);
+
+    const scoped = (await invoke(defs, "search_rfcs", {
+      query: "signatures",
+      mode: "index",
+      rfc: 6376,
+    })) as any;
+    expect(scoped.items.map((x: any) => x.rfc)).toEqual(["RFC6376"]);
+
+    // Even when semantic hits favor shorter RFCs, exact title match wins hybrid RRF.
+    const h6376 = await hash("HTTP message signatures and DKIM message signatures over HTTP.");
+    const hybrid = await runInDurableObject(env.CORPUS.get(env.CORPUS.idFromName("rfcs")), (inst) =>
+      (inst as Corpus).resolveChunks(
+        [{ id: "rfcs/rfc6376", hash: h6376, score: 0.9, startLine: 1, endLine: 1 }],
+        { limit: 5 },
+        "HTTP message signatures",
+      ),
+    );
+    expect(hybrid.items[0].id).toBe("rfcs/rfc9421");
+  });
 });

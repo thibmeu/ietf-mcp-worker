@@ -232,6 +232,24 @@ const checks: Check[] = [
       };
     },
   },
+  {
+    name: "search_rfcs ranks RFC 9421 #1 for exact title query (index + text)",
+    run: async () => {
+      const [idx, txt] = await Promise.all([
+        callTool("search_rfcs", { query: "HTTP message signatures", mode: "index", limit: 5 }),
+        callTool("search_rfcs", { query: "HTTP message signatures", mode: "text", limit: 5 }),
+      ]);
+      if (idx.data.items?.[0]?.rfc !== "RFC9421")
+        throw new Error(`mode=index #1 was ${idx.data.items?.[0]?.rfc}`);
+      if (txt.data.items?.[0]?.id !== "rfcs/rfc9421")
+        throw new Error(`mode=text #1 was ${txt.data.items?.[0]?.id}`);
+      const ind = txt.data.indexing;
+      return {
+        detail: `index=#1 RFC9421, text=#1 (${txt.data.mode}${ind ? ` ${ind.indexed}/${ind.eligible}` : ""})`,
+        age: ageStr(idx.data),
+      };
+    },
+  },
 ];
 
 let failed = 0;

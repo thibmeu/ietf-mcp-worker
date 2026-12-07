@@ -152,19 +152,24 @@ export class SharedFetch extends DurableObject<Env> {
           text: missing.map((m) => m.text),
           pooling: POOLING,
         });
-        if (!("data" in result) || !result.data || result.data.length !== missing.length)
+        const data = "data" in result ? result.data : undefined;
+        if (!data || data.length !== missing.length)
           throw new Error("Embedding response has the wrong shape");
         for (let i = 0; i < missing.length; i++) {
-          const values = result.data[i];
+          const values = data[i];
           if (values.length !== 384 || values.some((v) => !Number.isFinite(v)))
             throw new Error("Invalid embedding vector");
-          this.ctx.storage.sql.exec(
-            "INSERT OR REPLACE INTO embeddings VALUES (?,?)",
-            missing[i].key,
-            new Float32Array(values).buffer,
-          );
-          missing[i].resolve(values);
         }
+        this.ctx.storage.transactionSync(() => {
+          for (let i = 0; i < missing.length; i++) {
+            this.ctx.storage.sql.exec(
+              "INSERT OR REPLACE INTO embeddings VALUES (?,?)",
+              missing[i].key,
+              new Float32Array(data[i]).buffer,
+            );
+          }
+        });
+        for (let i = 0; i < missing.length; i++) missing[i].resolve(data[i]);
       } catch (error) {
         for (const m of missing) m.reject(error);
       } finally {

@@ -1159,6 +1159,13 @@ export function listPeople(
   };
 }
 
+function normTitle(s: string) {
+  return s
+    .toLowerCase()
+    .replace(/[\p{P}\p{S}\s]+/gu, " ")
+    .trim();
+}
+
 export function searchDocs(
   sql: SqlStorage,
   version: string,
@@ -1198,9 +1205,26 @@ export function searchDocs(
         maxRows,
       )
       .toArray();
+  const normQuery = normTitle(query);
+  const titleMatchById = new Map<string, "exact" | "phrase" | "all">();
+  const titleRows = runFts(tokens.map((t) => `title:"${t}"`).join(" AND "), Math.min(pool, 50))
+    .map((r) => {
+      const nt = normTitle(r.title);
+      const tier = normQuery && nt === normQuery ? 0 : normQuery && nt.includes(normQuery) ? 1 : 2;
+      titleMatchById.set(r.id, tier === 0 ? "exact" : tier === 1 ? "phrase" : "all");
+      return { row: r, tier, len: nt.length };
+    })
+    .sort((a, b) => a.tier - b.tier || a.len - b.len || a.row.score - b.row.score)
+    .map((x) => x.row);
   const andRows = runFts(tokens.map((t) => `"${t}"`).join(" AND "), pool);
-  const andIds = new Set(andRows.map((r) => r.id));
-  const rows = [...andRows];
+  const andIds = new Set([...titleRows.map((r) => r.id), ...andRows.map((r) => r.id)]);
+  const seenIds = new Set(titleRows.map((r) => r.id));
+  const rows = [...titleRows];
+  for (const r of andRows) {
+    if (seenIds.has(r.id)) continue;
+    seenIds.add(r.id);
+    rows.push(r);
+  }
   if (tokens.length > 1 && rows.length < pool) {
     const lowerTokens = [...new Set(tokens.map((t) => t.toLowerCase()))];
     const orRows = runFts(tokens.map((t) => `"${t}"`).join(" OR "), Math.min(200, pool * 2))
@@ -1224,6 +1248,12 @@ export function searchDocs(
     partial: boolean;
     threadHits?: number;
     allTerms?: boolean;
+    titleMatch?: "exact" | "phrase" | "all";
+  };
+  const scoreWithTitle = (row: Stored & { score: number }) => {
+    const tm = titleMatchById.get(row.id);
+    const bonus = tm === "exact" ? 50 : tm === "phrase" ? 25 : tm === "all" ? 10 : 0;
+    return -row.score + bonus;
   };
   const hideOldDrafts = !filters.include_old_revisions && !filters.file;
   const byGroup = new Map<string, { item: SearchItem; count: number }>();
@@ -1232,16 +1262,20 @@ export function searchDocs(
     if (hideOldDrafts && row.kind === "drafts" && idx.supersededDrafts.has(row.id)) continue;
     const key = searchGroupKey(row, filters);
     const existing = byGroup.get(key);
+    const tm = titleMatchById.get(row.id);
+    const rowScore = scoreWithTitle(row);
     if (existing) {
       if (row.kind === "drafts") {
         // When collapsing revisions of the same draft, surface the newer revision id.
         if (row.id > existing.item.id) {
           const idxPos = items.indexOf(existing.item);
+          const bestTm = tm ?? existing.item.titleMatch;
           const newer: SearchItem = attachRoles(idx, {
             ...unpack(row),
-            score: Math.max(existing.item.score, -row.score),
+            score: Math.max(existing.item.score, rowScore),
             partial: Boolean(row.partial),
             ...(andIds.has(row.id) || existing.item.allTerms ? { allTerms: true } : {}),
+            ...(bestTm ? { titleMatch: bestTm } : {}),
           });
           existing.item = newer;
           if (idxPos >= 0) items[idxPos] = newer;
@@ -1255,9 +1289,10 @@ export function searchDocs(
     if (items.length >= limit) continue;
     const item: SearchItem = attachRoles(idx, {
       ...unpack(row),
-      score: -row.score,
+      score: rowScore,
       partial: Boolean(row.partial),
       ...(andIds.has(row.id) ? { allTerms: true } : {}),
+      ...(tm ? { titleMatch: tm } : {}),
     });
     byGroup.set(key, { item, count: 1 });
     items.push(item);
@@ -1434,7 +1469,14 @@ export function resolveSearchChunks(
       text: raw.text,
       ...(raw.partial ? { partial: true } : {}),
     };
-    const weight = raw.allTerms ? 2 : 0.75;
+    const weight =
+      raw.titleMatch === "exact"
+        ? 3.5
+        : raw.titleMatch === "phrase"
+          ? 2.5
+          : raw.allTerms
+            ? 2
+            : 0.75;
     mergeHit("lex", item, idxPos + 1, weight, false, Math.max(0, (raw.threadHits ?? 1) - 1));
   });
 

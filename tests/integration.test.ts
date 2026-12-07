@@ -1499,7 +1499,7 @@ describe("semantic search", () => {
       text: "1. Introduction\nHTTP cache rules apply here.",
     });
     expect(rpcLog).toEqual(["resolveChunks"]);
-    expect(vec.queryCalls.at(-1)?.topK).toBe(90);
+    expect(vec.queryCalls.at(-1)?.topK).toBe(100);
     expect(vec.queryCalls.at(-1)?.returnMetadata).toBe("none");
     expect(vec.queryCalls.at(-1)?.filter).toEqual({
       document: { $eq: "rfcs/rfc9111" },
@@ -3451,7 +3451,7 @@ describe("audit hardening", () => {
     // 4. Mid-batch Vectorize failure still leaves a pending vectors row so cleanup sweeps batch 1 cleanly.
     const vecStub = env.CORPUS.get(env.CORPUS.idFromName("partial-vec-wg"));
     const hugeBody = Array.from(
-      { length: 40 },
+      { length: 70 },
       (_, i) => `${i + 1}. Heading ${i}\n${"word ".repeat(300)}`,
     ).join("\n");
     await runInDurableObject(vecStub, async (_i, s) => {

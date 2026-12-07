@@ -350,27 +350,48 @@ export async function indexDocuments(
   }));
   // Persist intended chunk counts & vid mappings BEFORE the first Vectorize upsert so mid-batch failures sweep cleanly.
   onPrepared?.(counts, chunkRows);
-  for (let start = 0; start < entries.length; start += 32) {
-    const batch = entries.slice(start, start + 32);
-    const values = await embed(
-      env,
-      batch.map((e) => e.chunk.text),
+  const EMBED_BATCH = 64;
+  const UPSERT_BATCH = 128;
+  const pendingUpserts: VectorizeVector[] = [];
+  const flushUpserts = async () => {
+    while (pendingUpserts.length) {
+      await env.VECTORS!.upsert(pendingUpserts.splice(0, UPSERT_BATCH));
+    }
+  };
+  for (let start = 0; start < entries.length; start += EMBED_BATCH * 2) {
+    const slice1 = entries.slice(start, start + EMBED_BATCH);
+    const slice2 = entries.slice(start + EMBED_BATCH, start + EMBED_BATCH * 2);
+    const slices = slice2.length ? [slice1, slice2] : [slice1];
+    const embedded = await Promise.all(
+      slices.map((batch) =>
+        embed(
+          env,
+          batch.map((e) => e.chunk.text),
+        ),
+      ),
     );
-    await env.VECTORS.upsert(
-      batch.map((e, i) => ({
-        id: e.vid,
-        namespace: corpus,
-        values: values[i],
-        metadata: {
-          document: e.doc.id,
-          hash: e.doc.hash,
-          kind: e.doc.kind,
-          startLine: e.chunk.startLine,
-          endLine: e.chunk.endLine,
-          ...(e.numDate !== undefined ? { date: e.numDate } : {}),
-        },
-      })),
-    );
+    for (let s = 0; s < slices.length; s++) {
+      const batch = slices[s];
+      const values = embedded[s];
+      for (let i = 0; i < batch.length; i++) {
+        const e = batch[i];
+        pendingUpserts.push({
+          id: e.vid,
+          namespace: corpus,
+          values: values[i],
+          metadata: {
+            document: e.doc.id,
+            hash: e.doc.hash,
+            kind: e.doc.kind,
+            startLine: e.chunk.startLine,
+            endLine: e.chunk.endLine,
+            ...(e.numDate !== undefined ? { date: e.numDate } : {}),
+          },
+        });
+      }
+    }
+    if (pendingUpserts.length >= UPSERT_BATCH) await flushUpserts();
   }
+  await flushUpserts();
   return counts;
 }

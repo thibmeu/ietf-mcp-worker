@@ -1265,7 +1265,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     const startedAt = Date.now();
-    const BUDGET_MS = 5_000;
+    const BUDGET_MS = 10_000;
 
     const sup = version ? this.roleIndex(version).supersededDrafts : new Set<string>();
     const supJson = sup.size ? JSON.stringify([...sup]) : "";
@@ -1305,9 +1305,163 @@ export class Corpus extends DurableObject<Env> {
         );
         this.cachedIndexing = undefined;
         if (Date.now() - startedAt >= BUDGET_MS) {
-          await this.ctx.storage.setAlarm(Date.now() + 250);
+          await this.ctx.storage.setAlarm(Date.now() + 50);
           return;
         }
+      }
+    }
+
+    const corpusName = initial?.config?.name;
+    if (version && corpusName && this.env.EMBEDDINGS === "on" && this.env.AI) {
+      const saved = await this.ctx.storage.get<{ version: string; date: string; id: string }>(
+        "index_cursor",
+      );
+      let cursor = saved?.version === version ? { date: saved.date, id: saved.id } : undefined;
+
+      while (Date.now() - startedAt < BUDGET_MS) {
+        if (
+          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+          this.active() !== version
+        )
+          return;
+        const rawPending = this.ctx.storage.sql
+          .exec<IndexableDoc & { date: string }>(
+            `SELECT id, kind, text, date, hash FROM documents d
+             WHERE d.version = ?
+               AND d.kind NOT IN (${SKIP_KINDS_SQL})
+               ${cursor ? "AND (d.date, d.id) < (?, ?)" : ""}
+               AND NOT EXISTS (
+                 SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash AND (v.complete = 1 OR v.complete <= -3)
+               )
+             ORDER BY d.date DESC, d.id DESC
+             LIMIT 32`,
+            version,
+            ...(cursor ? [cursor.date, cursor.id] : []),
+          )
+          .toArray();
+        if (!rawPending.length) {
+          if (saved) await this.ctx.storage.delete("index_cursor");
+          const routerVersion = await this.ctx.storage.get<string>("router_version");
+          if (routerVersion !== version) {
+            const entries = this.routerEntries(corpusName, version);
+            const prevSlots = (await this.ctx.storage.get<number>("router_slots")) ?? 0;
+            const slots = await indexCorpusRouter(this.env, corpusName, entries, prevSlots);
+            await this.ctx.storage.put("router_version", version);
+            await this.ctx.storage.put("router_slots", slots);
+          }
+          break;
+        }
+        const pending = sup.size ? rawPending.filter((d) => !sup.has(d.id)) : rawPending;
+        if (!pending.length) {
+          const last = rawPending.at(-1)!;
+          cursor = { date: last.date, id: last.id };
+          continue;
+        }
+        const groups: (IndexableDoc & { date: string })[][] = [];
+        let current: (IndexableDoc & { date: string })[] = [];
+        let chars = 0;
+        for (const doc of pending) {
+          if (current.length && chars + doc.text.length > 64_000) {
+            groups.push(current);
+            current = [];
+            chars = 0;
+          }
+          current.push(doc);
+          chars += doc.text.length;
+        }
+        if (current.length) groups.push(current);
+
+        const indexBatch = async (docs: (IndexableDoc & { date: string })[]) => {
+          const counts = await indexDocuments(this.env, corpusName, docs, (prepared, chunkRows) => {
+            this.ctx.storage.transactionSync(() => {
+              for (const doc of docs) {
+                this.ctx.storage.sql.exec(
+                  "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
+                  doc.id,
+                  doc.hash,
+                  prepared.get(doc.id) ?? 0,
+                  corpusName,
+                );
+              }
+              for (const c of chunkRows) {
+                this.ctx.storage.sql.exec(
+                  "INSERT OR REPLACE INTO vector_chunks (vid, id, hash, startLine, endLine) VALUES (?,?,?,?,?)",
+                  c.vid,
+                  c.id,
+                  c.hash,
+                  c.startLine,
+                  c.endLine,
+                );
+              }
+            });
+            this.cachedIndexing = undefined;
+          });
+          for (const doc of docs) {
+            this.ctx.storage.sql.exec(
+              "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
+              doc.id,
+              doc.hash,
+              counts.get(doc.id) ?? 0,
+              corpusName,
+            );
+          }
+          this.cachedIndexing = undefined;
+        };
+
+        for (const group of groups) {
+          if (
+            (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+            this.active() !== version
+          )
+            return;
+          try {
+            await indexBatch(group);
+          } catch {
+            const markFailed = (doc: IndexableDoc) => {
+              this.ctx.storage.sql.exec(
+                `INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,0,?,-1)
+                 ON CONFLICT(id, hash) DO UPDATE SET complete = CASE WHEN complete < 0 THEN complete - 1 ELSE -1 END`,
+                doc.id,
+                doc.hash,
+                corpusName,
+              );
+              this.cachedIndexing = undefined;
+            };
+            if (group.length === 1) {
+              markFailed(group[0]);
+            } else {
+              for (const doc of group) {
+                if (
+                  (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+                  this.active() !== version
+                )
+                  return;
+                try {
+                  await indexBatch([doc]);
+                } catch {
+                  markFailed(doc);
+                }
+              }
+            }
+          }
+          const last = group.at(-1)!;
+          cursor = { date: last.date, id: last.id };
+          if (
+            (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+            this.active() !== version
+          )
+            return;
+          if (Date.now() - startedAt >= BUDGET_MS) {
+            await this.ctx.storage.put("index_cursor", { version, ...cursor });
+            await this.ctx.storage.setAlarm(Date.now() + 50);
+            return;
+          }
+        }
+      }
+      if (Date.now() - startedAt >= BUDGET_MS) {
+        if (cursor) await this.ctx.storage.put("index_cursor", { version, ...cursor });
+        await this.ctx.storage.setAlarm(Date.now() + 50);
+        return;
       }
     }
 
@@ -1326,7 +1480,7 @@ export class Corpus extends DurableObject<Env> {
              JOIN documents d ON d.version=? AND d.id=v.id AND d.hash=v.hash
              WHERE v.complete=1 AND v.chunks>0
                AND NOT EXISTS (SELECT 1 FROM vector_chunks vc WHERE vc.id=v.id AND vc.hash=v.hash)
-             LIMIT 64`,
+             LIMIT 16`,
             version,
           )
           .toArray();
@@ -1368,157 +1522,6 @@ export class Corpus extends DurableObject<Env> {
         }
       }
     }
-
-    const corpusName = initial?.config?.name;
-    if (!version || !corpusName || this.env.EMBEDDINGS !== "on" || !this.env.AI) return;
-
-    const saved = await this.ctx.storage.get<{ version: string; date: string; id: string }>(
-      "index_cursor",
-    );
-    let cursor = saved?.version === version ? { date: saved.date, id: saved.id } : undefined;
-
-    while (Date.now() - startedAt < BUDGET_MS) {
-      if (
-        (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
-        this.active() !== version
-      )
-        return;
-      const rawPending = this.ctx.storage.sql
-        .exec<IndexableDoc & { date: string }>(
-          `SELECT id, kind, text, date, hash FROM documents d
-           WHERE d.version = ?
-             AND d.kind NOT IN (${SKIP_KINDS_SQL})
-             ${cursor ? "AND (d.date, d.id) < (?, ?)" : ""}
-             AND NOT EXISTS (
-               SELECT 1 FROM vectors v WHERE v.id = d.id AND v.hash = d.hash AND (v.complete = 1 OR v.complete <= -3)
-             )
-           ORDER BY d.date DESC, d.id DESC
-           LIMIT 32`,
-          version,
-          ...(cursor ? [cursor.date, cursor.id] : []),
-        )
-        .toArray();
-      if (!rawPending.length) {
-        if (saved) await this.ctx.storage.delete("index_cursor");
-        const routerVersion = await this.ctx.storage.get<string>("router_version");
-        if (routerVersion !== version) {
-          const entries = this.routerEntries(corpusName, version);
-          const prevSlots = (await this.ctx.storage.get<number>("router_slots")) ?? 0;
-          const slots = await indexCorpusRouter(this.env, corpusName, entries, prevSlots);
-          await this.ctx.storage.put("router_version", version);
-          await this.ctx.storage.put("router_slots", slots);
-        }
-        return;
-      }
-      const pending = sup.size ? rawPending.filter((d) => !sup.has(d.id)) : rawPending;
-      if (!pending.length) {
-        const last = rawPending.at(-1)!;
-        cursor = { date: last.date, id: last.id };
-        continue;
-      }
-      const groups: (IndexableDoc & { date: string })[][] = [];
-      let current: (IndexableDoc & { date: string })[] = [];
-      let chars = 0;
-      for (const doc of pending) {
-        if (current.length && chars + doc.text.length > 32_000) {
-          groups.push(current);
-          current = [];
-          chars = 0;
-        }
-        current.push(doc);
-        chars += doc.text.length;
-      }
-      if (current.length) groups.push(current);
-
-      const indexBatch = async (docs: (IndexableDoc & { date: string })[]) => {
-        const counts = await indexDocuments(this.env, corpusName, docs, (prepared, chunkRows) => {
-          this.ctx.storage.transactionSync(() => {
-            for (const doc of docs) {
-              this.ctx.storage.sql.exec(
-                "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
-                doc.id,
-                doc.hash,
-                prepared.get(doc.id) ?? 0,
-                corpusName,
-              );
-            }
-            for (const c of chunkRows) {
-              this.ctx.storage.sql.exec(
-                "INSERT OR REPLACE INTO vector_chunks (vid, id, hash, startLine, endLine) VALUES (?,?,?,?,?)",
-                c.vid,
-                c.id,
-                c.hash,
-                c.startLine,
-                c.endLine,
-              );
-            }
-          });
-          this.cachedIndexing = undefined;
-        });
-        for (const doc of docs) {
-          this.ctx.storage.sql.exec(
-            "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
-            doc.id,
-            doc.hash,
-            counts.get(doc.id) ?? 0,
-            corpusName,
-          );
-        }
-        this.cachedIndexing = undefined;
-      };
-
-      for (const group of groups) {
-        if (
-          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
-          this.active() !== version
-        )
-          return;
-        try {
-          await indexBatch(group);
-        } catch {
-          const markFailed = (doc: IndexableDoc) => {
-            this.ctx.storage.sql.exec(
-              `INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,0,?,-1)
-               ON CONFLICT(id, hash) DO UPDATE SET complete = CASE WHEN complete < 0 THEN complete - 1 ELSE -1 END`,
-              doc.id,
-              doc.hash,
-              corpusName,
-            );
-            this.cachedIndexing = undefined;
-          };
-          if (group.length === 1) {
-            markFailed(group[0]);
-          } else {
-            for (const doc of group) {
-              if (
-                (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
-                this.active() !== version
-              )
-                return;
-              try {
-                await indexBatch([doc]);
-              } catch {
-                markFailed(doc);
-              }
-            }
-          }
-        }
-        const last = group.at(-1)!;
-        cursor = { date: last.date, id: last.id };
-        if (
-          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
-          this.active() !== version
-        )
-          return;
-        if (Date.now() - startedAt >= BUDGET_MS) {
-          await this.ctx.storage.put("index_cursor", { version, ...cursor });
-          await this.ctx.storage.setAlarm(Date.now() + 250);
-          return;
-        }
-      }
-    }
-    if (cursor) await this.ctx.storage.put("index_cursor", { version, ...cursor });
-    await this.ctx.storage.setAlarm(Date.now() + 250);
   }
   private async tick() {
     const initial = await this.ctx.storage.get<Job>("job");

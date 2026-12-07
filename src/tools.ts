@@ -704,7 +704,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     );
     const fastTopK = hasPostFilter
       ? MAX_TOPK_FAST
-      : Math.min(MAX_TOPK_FAST, Math.max(a.limit * 3, 20));
+      : Math.min(MAX_TOPK_FAST, Math.max(a.limit * 4, 40));
     let matches: VectorizeMatches;
     try {
       matches = await withTimeout(
@@ -1770,7 +1770,11 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       }),
       run: async (a) => {
         if (a.mode === "index") {
-          const res = await stub("rfcs").search(a.query, { limit: a.limit }, 0);
+          const res = await stub("rfcs").search(
+            a.query,
+            { limit: a.limit, ...(a.rfc ? { file: `rfcs/rfc${a.rfc}` } : {}) },
+            0,
+          );
           return {
             ...res,
             items: res.items.map((d) => {
