@@ -357,25 +357,49 @@ export async function mcp(request: Request, env: Env, operator: boolean, request
   }
 }
 
+const DEFAULT_REFRESH_HOURS = 6;
+const MAX_SCHEDULED_STARTS = 12;
+
 export default {
   async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(
       (async () => {
         const all = await corpusClient(env, "_registry").list();
+        const due: { item: (typeof all)[number]; lastMs: number }[] = [];
         for (const item of all) {
           try {
             const c = corpusClient(env, item.name);
-            const hours = item.config.refreshHours;
-            if (hours) {
-              const status = await c.status();
-              if (status.job?.state === "running") continue;
-              const last = status.job?.finished ?? status.job?.started;
-              if (!last || Date.now() - Date.parse(last) > hours * 3600_000) {
-                await c.start(item.config);
-                continue;
-              }
+            const hours = item.config.refreshHours ?? DEFAULT_REFRESH_HOURS;
+            const status = await c.status();
+            if (status.job?.state === "running") continue;
+            const last = status.job?.finished ?? status.job?.started;
+            const parsed = last ? Date.parse(last) : 0;
+            const lastMs = Number.isFinite(parsed) ? parsed : 0;
+            if (!lastMs || Date.now() - lastMs > hours * 3600_000) {
+              due.push({ item, lastMs });
+            } else if (env.VECTORS && env.EMBEDDINGS === "on") {
+              await c.kickIndex();
             }
-            if (env.VECTORS && env.EMBEDDINGS === "on") await c.kickIndex();
+          } catch (error) {
+            console.error(
+              JSON.stringify({
+                event: "scheduled_refresh_failed",
+                corpus: item.name,
+                error: String(error),
+              }),
+            );
+          }
+        }
+        due.sort((a, b) => a.lastMs - b.lastMs);
+        for (let i = 0; i < due.length; i++) {
+          const { item } = due[i];
+          try {
+            const c = corpusClient(env, item.name);
+            if (i < MAX_SCHEDULED_STARTS) {
+              await c.start(item.config);
+            } else if (env.VECTORS && env.EMBEDDINGS === "on") {
+              await c.kickIndex();
+            }
           } catch (error) {
             console.error(
               JSON.stringify({

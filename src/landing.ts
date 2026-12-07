@@ -64,6 +64,7 @@ body {
   line-height: var(--line-height);
   overflow-x: hidden;
 }
+body.wide { max-width: calc(min(116ch, round(down, 100%, 1ch))); }
 
 @media screen and (max-width: 480px) {
   :root { font-size: 14px; }
@@ -134,6 +135,38 @@ th { font-weight: 700; }
 .subtitle { display: block; margin-top: 0; color: var(--text-color-alt); }
 .nowrap { white-space: pre; }
 .muted { color: var(--text-color-alt); }
+.notice {
+  padding: calc(var(--line-height) / 2) 1ch;
+  border: var(--border-thickness) solid var(--text-color);
+  background: var(--background-color-alt);
+}
+.admin-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1ch 2ch;
+  align-items: center;
+  margin: 0 0 var(--line-height);
+}
+.admin-bar > *, .inline-form, .inline-form > * { margin-top: 0; }
+.inline-form {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 1ch;
+  align-items: center;
+  margin: 0;
+}
+input[type="text"], button {
+  font: inherit;
+  color: var(--text-color);
+  background: var(--background-color);
+  border: var(--border-thickness) solid var(--text-color);
+  padding: 0.15rem 0.75ch;
+  line-height: var(--line-height);
+}
+input[type="text"] { min-width: 24ch; }
+button { cursor: pointer; font-weight: var(--font-weight-medium); }
+button:hover { background: var(--background-color-alt); }
+.btn-sm { padding: 0 0.6ch; font-size: 0.9em; }
 
 .icon {
   display: inline-block;

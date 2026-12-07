@@ -374,6 +374,18 @@ export class Corpus extends DurableObject<Env> {
           }),
         },
       );
+      for (const list of lists) {
+        if (list !== config.group) {
+          tasks.push({
+            type: "documents",
+            url: api("doc/document", {
+              name__contains: `-${list}`,
+              type: "draft",
+              time__gte: sinceIso,
+            }),
+          });
+        }
+      }
     }
 
     // 4. Recent draft submissions.
@@ -1656,13 +1668,27 @@ export class Corpus extends DurableObject<Env> {
       : 0;
     const indexing = this.indexingStats(version);
     const job = await this.ctx.storage.get<Job>("job");
+    const jobPending =
+      job?.state === "running"
+        ? this.ctx.storage.sql
+            .exec<{ n: number }>("SELECT count(*) n FROM tasks WHERE job=? AND done=0", job.id)
+            .one().n
+        : 0;
+    const routerSynced =
+      Boolean(version) && (await this.ctx.storage.get<string>("router_version")) === version;
     return {
       version: version ?? null,
       published: pub?.published ?? null,
       dbBytes: this.ctx.storage.sql.databaseSize,
       documents,
       indexing,
+      routerSynced,
       jobState: job?.state ?? null,
+      jobPhase: job?.phase ?? null,
+      jobCompleted: job?.completed ?? 0,
+      jobPending,
+      jobDelta: Boolean(job?.delta),
+      jobError: job?.error ?? null,
       jobFinished: job?.finished ?? null,
     };
   }

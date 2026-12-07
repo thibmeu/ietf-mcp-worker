@@ -45,9 +45,15 @@ export type CorpusAdminRow = {
   documents: number;
   indexed: number;
   eligible: number;
+  routerSynced: boolean;
   dbBytes: number;
   published: string | null;
   jobState: string | null;
+  jobPhase: string | null;
+  jobCompleted: number;
+  jobPending: number;
+  jobDelta: boolean;
+  jobError: string | null;
   requests: number | null;
   errors: number | null;
   cpuTimeUs: number | null;
@@ -378,9 +384,15 @@ export async function adminReport(env: Env, daysInput = 7): Promise<AdminReport>
           documents: s.documents,
           indexed: s.indexing.indexed,
           eligible: s.indexing.eligible,
+          routerSynced: s.routerSynced,
           dbBytes: s.dbBytes,
           published: s.published,
           jobState: s.jobState,
+          jobPhase: s.jobPhase,
+          jobCompleted: s.jobCompleted,
+          jobPending: s.jobPending,
+          jobDelta: s.jobDelta,
+          jobError: s.jobError,
           requests: hasPerObject ? (doMetric?.requests ?? 0) : null,
           errors: hasPerObject ? (doMetric?.errors ?? 0) : null,
           cpuTimeUs: hasPerObject ? (doMetric?.cpuTimeUs ?? 0) : null,
@@ -392,9 +404,15 @@ export async function adminReport(env: Env, daysInput = 7): Promise<AdminReport>
           documents: 0,
           indexed: 0,
           eligible: 0,
+          routerSynced: false,
           dbBytes: 0,
           published: null,
           jobState: null,
+          jobPhase: null,
+          jobCompleted: 0,
+          jobPending: 0,
+          jobDelta: false,
+          jobError: null,
           requests: hasPerObject ? (doMetric?.requests ?? 0) : null,
           errors: hasPerObject ? (doMetric?.errors ?? 0) : null,
           cpuTimeUs: hasPerObject ? (doMetric?.cpuTimeUs ?? 0) : null,
@@ -403,7 +421,12 @@ export async function adminReport(env: Env, daysInput = 7): Promise<AdminReport>
       }
     }),
   );
-  corpora.sort((a, b) => (b.requests ?? 0) - (a.requests ?? 0) || b.dbBytes - a.dbBytes);
+  corpora.sort(
+    (a, b) =>
+      (b.jobState === "running" ? 1 : 0) - (a.jobState === "running" ? 1 : 0) ||
+      (b.requests ?? 0) - (a.requests ?? 0) ||
+      b.dbBytes - a.dbBytes,
+  );
 
   const totals = corpora.reduce(
     (acc, c) => ({
@@ -451,8 +474,23 @@ function fmtMs(us: number | null | undefined): string {
 const fmtNum = (n: number | null | undefined) =>
   n === null || n === undefined ? "—" : n.toLocaleString("en-US");
 
-export function renderAdminHtml(r: AdminReport): string {
+function fmtState(c: CorpusAdminRow): string {
+  if (c.error) return "err";
+  if (c.jobState === "running") {
+    const total = c.jobCompleted + c.jobPending;
+    const prefix = c.jobDelta ? "Δ " : "";
+    const phase = c.jobPhase ? ` · ${c.jobPhase}` : "";
+    return total > 0
+      ? `${prefix}running ${c.jobCompleted}/${total}${phase}`
+      : `${prefix}running${phase}`;
+  }
+  return c.jobState ?? "—";
+}
+
+export function renderAdminHtml(r: AdminReport, opts: { notice?: string } = {}): string {
   const cf = r.cloudflare;
+  const runningCount = r.corpora.filter((c) => c.jobState === "running").length;
+  const routerCount = r.corpora.filter((c) => c.routerSynced).length;
   const windowLinks = [1, 7, 30]
     .map((d) =>
       d === r.windowDays ? `<strong>${d}d</strong>` : `<a href="/admin?days=${d}">${d}d</a>`,
@@ -497,18 +535,24 @@ ${
 }`;
 
   const corpusRows = r.corpora
-    .map(
-      (c) => `<tr>
+    .map((c) => {
+      const isRunning = c.jobState === "running";
+      const stateTitle = c.jobError ? ` title="${esc(c.jobError)}"` : "";
+      const action = isRunning
+        ? `<form method="POST" action="/admin/stop" class="inline-form"><input type="hidden" name="corpus" value="${esc(c.name)}"><input type="hidden" name="days" value="${r.windowDays}"><button type="submit" class="btn-sm">Stop</button></form>`
+        : `<form method="POST" action="/admin/gather" class="inline-form"><input type="hidden" name="corpus" value="${esc(c.name)}"><input type="hidden" name="days" value="${r.windowDays}"><button type="submit" class="btn-sm">Gather</button></form>`;
+      return `<tr>
       <td><code>${esc(c.name)}</code></td>
       <td>${fmtNum(c.documents)}</td>
-      <td>${fmtNum(c.indexed)}/${fmtNum(c.eligible)}</td>
-      <td>${fmtBytes(c.dbBytes)}</td>
+      <td class="nowrap">${fmtNum(c.indexed)}/${fmtNum(c.eligible)}${c.routerSynced ? " ✓" : ""}</td>
+      <td class="nowrap">${fmtBytes(c.dbBytes)}</td>
       <td>${fmtNum(c.requests)}</td>
-      <td>${fmtMs(c.cpuTimeUs)}</td>
-      <td>${esc(c.error ? "err" : (c.jobState ?? "—"))}</td>
-      <td class="nowrap">${esc(c.published ? c.published.slice(0, 10) : "—")}</td>
-    </tr>`,
-    )
+      <td class="nowrap">${fmtMs(c.cpuTimeUs)}</td>
+      <td class="nowrap"${stateTitle}>${esc(fmtState(c))}</td>
+      <td class="nowrap">${esc(c.published ? c.published.slice(0, 16).replace("T", " ") : "—")}</td>
+      <td class="nowrap">${action}</td>
+    </tr>`;
+    })
     .join("");
 
   const quotaRows = r.quotas
@@ -523,11 +567,12 @@ ${
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  ${runningCount > 0 ? '<meta http-equiv="refresh" content="5">' : ""}
   <title>IETF MCP — Admin</title>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,500;0,600;0,700;0,800;1,500&amp;display=swap">
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
+<body class="wide">
 <table class="header">
   <tr>
     <td colspan="2" rowspan="2" class="width-auto">
@@ -543,22 +588,37 @@ ${
   </tr>
   <tr>
     <th class="width-min">Links</th>
-    <td class="width-auto"><a href="/">Home</a> &middot; <a href="/admin/analytics?days=${r.windowDays}">JSON</a></td>
+    <td class="width-auto"><a href="/">Home</a> &middot; <a href="/admin/analytics?days=${r.windowDays}">JSON</a> &middot; <a href="/admin?days=${r.windowDays}">Refresh</a></td>
     <th class="width-min">Vectorize</th>
     <td class="nowrap">${r.vectorize?.vectorsCount != null ? `${fmtNum(r.vectorize.vectorsCount)} vec (${r.vectorize.dimensions ?? 384}d)` : "—"}</td>
   </tr>
 </table>
 
+${opts.notice ? `<p class="notice">${esc(opts.notice)}</p>` : ""}
+${runningCount > 0 ? `<p class="muted">${runningCount} gather${runningCount === 1 ? "" : "s"} running &middot; auto-refreshing every 5s.</p>` : ""}
+
 <h2>Cloudflare Analytics (${r.windowDays}d)</h2>
 ${cfSection}
 
-<h2>Corpora (${r.totals.corpora} &middot; ${fmtNum(r.totals.documents)} docs &middot; ${fmtBytes(r.totals.dbBytes)})</h2>
+<h2>Corpora (${r.totals.corpora} &middot; ${fmtNum(r.totals.documents)} docs &middot; ${fmtBytes(r.totals.dbBytes)} &middot; _router ${routerCount}/${r.totals.corpora})</h2>
+<div class="admin-bar">
+  <form method="POST" action="/admin/gather" class="inline-form">
+    <input type="hidden" name="days" value="${r.windowDays}">
+    <input type="text" name="corpus" placeholder="group acronym (e.g. webbotauth, jmap)" required pattern="[a-z0-9][a-z0-9._-]{0,99}">
+    <label><input type="checkbox" name="full" value="1"> full</label>
+    <button type="submit">Start gather</button>
+  </form>
+  <form method="POST" action="/admin/index" class="inline-form">
+    <input type="hidden" name="days" value="${r.windowDays}">
+    <button type="submit">Sync _router &amp; index all</button>
+  </form>
+</div>
 <table>
   <thead>
-    <tr><th>Corpus</th><th>Docs</th><th>Indexed</th><th>SQLite</th><th>DO Req</th><th>DO CPU</th><th>State</th><th>Published</th></tr>
+    <tr><th>Corpus</th><th>Docs</th><th title="Indexed / eligible docs; ✓ = _router synced">Indexed</th><th>SQLite</th><th>DO Req</th><th>DO CPU</th><th>State / Progress</th><th>Published (UTC)</th><th>Action</th></tr>
   </thead>
   <tbody>
-    ${corpusRows || '<tr><td colspan="8" class="muted">No corpora registered yet.</td></tr>'}
+    ${corpusRows || '<tr><td colspan="9" class="muted">No corpora registered yet.</td></tr>'}
   </tbody>
 </table>
 

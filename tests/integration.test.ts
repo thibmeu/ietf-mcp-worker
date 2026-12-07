@@ -2078,7 +2078,7 @@ describe("audit hardening", () => {
 
     // Observatory security headers and HTTP -> HTTPS 301 redirect (preserving localhost).
     expect(landing.headers.get("content-security-policy")).toBe(
-      "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'",
+      "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'",
     );
     expect(health.headers.get("content-security-policy")).toBe(
       "default-src 'none'; frame-ancestors 'none'",
@@ -3992,6 +3992,70 @@ describe("audit hardening", () => {
     );
     expect(idxRes.status).toBe(200);
     expect(await idxRes.json()).toMatchObject({ corpus: "ux-wg" });
+
+    // Form POST requires same-origin Origin or Sec-Fetch-Site and supports gather/progress/stop flow.
+    const noOriginForm = await adminWorker.fetch(
+      new Request("https://test/admin/gather", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: "corpus=ux-wg",
+      }),
+      adminEnv,
+      okCtx,
+    );
+    expect(noOriginForm.status).toBe(403);
+
+    await corpusClient(env, "_registry").register({ name: "ux-wg", group: "ux-wg" });
+    const uxStub = env.CORPUS.get(env.CORPUS.idFromName("ux-wg"));
+    await runInDurableObject(uxStub, async (_i, s) => {
+      await s.storage.put("job", {
+        id: "live-job",
+        config: { name: "ux-wg", group: "ux-wg" },
+        state: "running",
+        started: new Date().toISOString(),
+        completed: 12,
+        phase: "topics",
+      });
+      s.storage.sql.exec("INSERT INTO tasks (job, task, done) VALUES ('live-job', '{}', 0)");
+    });
+    const runningHtml = await (
+      await adminWorker.fetch(new Request("https://test/admin?msg=Started"), adminEnv, okCtx)
+    ).text();
+    expect(runningHtml).toContain('<meta http-equiv="refresh" content="5">');
+    expect(runningHtml).toContain("running 12/13 · topics");
+    expect(runningHtml).toContain('action="/admin/stop"');
+    expect(runningHtml).toContain("Started");
+
+    const stopForm = await adminWorker.fetch(
+      new Request("https://test/admin/stop", {
+        method: "POST",
+        headers: {
+          origin: "https://test",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "corpus=ux-wg&days=30",
+      }),
+      adminEnv,
+      okCtx,
+    );
+    expect(stopForm.status).toBe(303);
+    expect(stopForm.headers.get("location")).toBe("/admin?days=30&msg=Stopped%20ux-wg.");
+
+    const gatherForm = await adminWorker.fetch(
+      new Request("https://test/admin/gather", {
+        method: "POST",
+        headers: {
+          origin: "https://test",
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "corpus=new-form-wg&days=7",
+      }),
+      adminEnv,
+      okCtx,
+    );
+    expect(gatherForm.status).toBe(303);
+    expect(gatherForm.headers.get("location")).toContain("new-form-wg");
+    await corpusClient(env, "new-form-wg").stop();
   });
 
   it("supports external-content FTS5 batched purge, legacy search migration, and hourly delta refreshes", async () => {
@@ -4174,5 +4238,39 @@ describe("audit hardening", () => {
     expect(routed.results[0].corpus).toBe("legacy-fts-wg");
     expect(routerVec.queryCalls).toHaveLength(1);
     expect(routerVec.queryCalls[0].namespace).toBe("_router");
+
+    // scheduled() defaults missing refreshHours to 6h: refreshes stale corpus, skips fresh one.
+    await corpusClient(env, "_registry").register({ name: "stale-6h", rfcs: [9110] });
+    await corpusClient(env, "_registry").register({ name: "fresh-6h", rfcs: [9110] });
+    const oldIso = new Date(Date.now() - 7 * 3600_000).toISOString();
+    const freshIso = new Date(Date.now() - 3600_000).toISOString();
+    await runInDurableObject(env.CORPUS.get(env.CORPUS.idFromName("stale-6h")), async (_i, s) => {
+      await s.storage.put("job", {
+        id: "old-j",
+        config: { name: "stale-6h", rfcs: [9110] },
+        state: "done",
+        started: oldIso,
+        finished: oldIso,
+        completed: 1,
+      });
+    });
+    await runInDurableObject(env.CORPUS.get(env.CORPUS.idFromName("fresh-6h")), async (_i, s) => {
+      await s.storage.put("job", {
+        id: "fresh-j",
+        config: { name: "fresh-6h", rfcs: [9110] },
+        state: "done",
+        started: freshIso,
+        finished: freshIso,
+        completed: 1,
+      });
+    });
+    const waits: Promise<unknown>[] = [];
+    await worker.scheduled({} as ScheduledController, env, {
+      waitUntil: (p: Promise<unknown>) => waits.push(p),
+    } as unknown as ExecutionContext);
+    await Promise.all(waits);
+    expect((await corpusClient(env, "stale-6h").status()).job?.state).toBe("running");
+    expect((await corpusClient(env, "fresh-6h").status()).job?.state).toBe("done");
+    await corpusClient(env, "stale-6h").stop();
   });
 });

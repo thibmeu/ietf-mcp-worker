@@ -6,6 +6,16 @@ import { finalize, HTML_CSP, isOperator, problemResponse, readBoundedBody } from
 
 const CorpusArg = z.object({ corpus: Name }).strict();
 
+function adminRedirect(daysRaw: string | null, msg: string): Response {
+  const days = daysRaw === "1" || daysRaw === "30" ? daysRaw : "7";
+  return finalize(
+    new Response(null, {
+      status: 303,
+      headers: { Location: `/admin?days=${days}&msg=${encodeURIComponent(msg.slice(0, 200))}` },
+    }),
+  );
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
@@ -70,6 +80,20 @@ export default {
         });
     }
 
+    const isForm =
+      Boolean(op) &&
+      (request.headers.get("content-type") ?? "")
+        .toLowerCase()
+        .startsWith("application/x-www-form-urlencoded");
+    if (
+      isForm &&
+      origin !== url.origin &&
+      request.headers.get("sec-fetch-site") !== "same-origin"
+    ) {
+      return finalize(problemResponse(403, "Origin not allowed.", url.pathname, { head: isHead }));
+    }
+
+    let formDays: string | null = null;
     try {
       if (isDashboard) {
         const days = Number(url.searchParams.get("days") ?? "7");
@@ -86,7 +110,8 @@ export default {
             }),
           );
         }
-        const bytes = new TextEncoder().encode(renderAdminHtml(report));
+        const notice = url.searchParams.get("msg")?.trim().slice(0, 200) || undefined;
+        const bytes = new TextEncoder().encode(renderAdminHtml(report, { notice }));
         return finalize(
           new Response(isHead ? null : bytes, {
             status: 200,
@@ -101,9 +126,62 @@ export default {
 
       const raw = await readBoundedBody(request, url.pathname);
       if (raw instanceof Response) return raw;
+      const bodyText = new TextDecoder().decode(raw);
+
+      if (isForm) {
+        const form = new URLSearchParams(bodyText);
+        formDays = form.get("days");
+        if (op === "gather") {
+          const name = Name.parse((form.get("corpus") ?? "").trim().toLowerCase());
+          const full = form.get("full") === "1" || form.get("full") === "on";
+          const existing = (await corpusClient(env, "_registry").list()).find(
+            (c) => c.name === name,
+          );
+          const config = existing
+            ? CorpusConfig.parse(existing.config)
+            : CorpusConfig.parse(
+                ["rfcs", "groups"].includes(name) ? { name } : { name, group: name },
+              );
+          const job = await corpusClient(env, config.name).start(
+            config,
+            full ? { full: true } : undefined,
+          );
+          if (!existing && !("reused" in job) && !("joined" in job))
+            await corpusClient(env, "_registry").register(config);
+          const msg =
+            "joined" in job
+              ? `Gather already running for ${name}.`
+              : "reused" in job
+                ? `Reused recent snapshot for ${name}.`
+                : `Started ${job.delta ? "delta" : "full"} gather for ${name}.`;
+          return adminRedirect(formDays, msg);
+        }
+        if (op === "stop") {
+          const corpus = Name.parse((form.get("corpus") ?? "").trim().toLowerCase());
+          await corpusClient(env, corpus).stop();
+          return adminRedirect(formDays, `Stopped ${corpus}.`);
+        }
+        const corpusRaw = (form.get("corpus") ?? "").trim().toLowerCase();
+        if (corpusRaw) {
+          const corpus = Name.parse(corpusRaw);
+          const queued = await corpusClient(env, corpus).kickIndex();
+          return adminRedirect(
+            formDays,
+            queued ? `Queued indexing for ${corpus}.` : `${corpus} already indexed.`,
+          );
+        }
+        const listed = await corpusClient(env, "_registry").list();
+        const results = await Promise.all(listed.map((c) => corpusClient(env, c.name).kickIndex()));
+        const queued = results.filter(Boolean).length;
+        return adminRedirect(
+          formDays,
+          `Queued _router/vector indexing for ${queued}/${listed.length} corpora.`,
+        );
+      }
+
       let parsed: unknown;
       try {
-        parsed = JSON.parse(new TextDecoder().decode(raw));
+        parsed = JSON.parse(bodyText);
       } catch {
         return finalize(problemResponse(400, "Invalid JSON body.", url.pathname));
       }
@@ -133,6 +211,9 @@ export default {
       );
       return finalize(Response.json({ results }));
     } catch (error) {
+      if (isForm && (error instanceof UserError || error instanceof z.ZodError)) {
+        return adminRedirect(formDays, `Error: ${publicError(error, true)}`);
+      }
       const status = error instanceof UserError || error instanceof z.ZodError ? 400 : 500;
       return finalize(
         problemResponse(status, publicError(error, true), url.pathname, { head: isHead }),
