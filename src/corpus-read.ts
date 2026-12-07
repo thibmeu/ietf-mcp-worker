@@ -35,6 +35,7 @@ export type RoleIndex = {
   exactAuthors: { author: string; roles: string[] }[];
   hasMetadataRole: boolean;
   supersededDrafts: Set<string>;
+  latestDraftIds: string[];
 };
 
 export type ChunkHit = {
@@ -418,9 +419,18 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
     if (!cur || rev > cur.rev) latestByStem.set(stem, { rev, id });
   }
   const supersededDrafts = new Set<string>();
-  for (const d of draftRevs) {
-    const latest = latestByStem.get(d.stem);
-    if (latest && d.rev < latest.rev) supersededDrafts.add(d.id);
+  const latestDraftIds: string[] = [];
+  for (const { id } of sql
+    .exec<{ id: string }>("SELECT id FROM documents WHERE version=? AND kind='drafts'", version)
+    .toArray()) {
+    const m = /^(.*)-(\d{2})$/.exec(id);
+    if (!m) {
+      latestDraftIds.push(id);
+      continue;
+    }
+    const latest = latestByStem.get(m[1]);
+    if (latest && Number(m[2]) < latest.rev) supersededDrafts.add(id);
+    else latestDraftIds.push(id);
   }
 
   return {
@@ -431,6 +441,7 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
     exactAuthors,
     hasMetadataRole,
     supersededDrafts,
+    latestDraftIds,
   };
 }
 
@@ -527,12 +538,18 @@ export function queryDocs(
 ) {
   const clause = whereWithRole(idx, filters);
   const hideSuperseded =
-    filters.include_old_revisions === false &&
-    !filters.file &&
-    idx.supersededDrafts.size > 0 &&
-    idx.supersededDrafts.size <= 500;
-  const supIds = hideSuperseded ? [...idx.supersededDrafts] : [];
-  const supSql = supIds.length ? ` AND id NOT IN (${supIds.map(() => "?").join(",")})` : "";
+    filters.include_old_revisions === false && !filters.file && idx.supersededDrafts.size > 0;
+  let supSql = "";
+  let supIds: string[] = [];
+  if (hideSuperseded) {
+    if (filters.kind === "drafts" && idx.latestDraftIds.length <= 500) {
+      supIds = idx.latestDraftIds;
+      supSql = supIds.length ? ` AND id IN (${supIds.map(() => "?").join(",")})` : " AND 0";
+    } else if (idx.supersededDrafts.size <= 500) {
+      supIds = [...idx.supersededDrafts];
+      supSql = ` AND id NOT IN (${supIds.map(() => "?").join(",")})`;
+    }
+  }
   const extraBindings = [...clause.bindings, ...supIds];
   const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
   const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
