@@ -35,8 +35,13 @@ export class UserError extends Error {
 }
 
 export function publicError(error: unknown, operator: boolean): string {
+  if (error instanceof z.ZodError) {
+    return error.issues
+      .map((i) => `${i.path.length ? i.path.join(".") : "arguments"}: ${i.message}`)
+      .join("; ");
+  }
   const message = error instanceof Error ? error.message : String(error);
-  if (operator || error instanceof UserError || error instanceof z.ZodError) return message;
+  if (operator || error instanceof UserError) return message;
   // Pass through concise domain errors from DO RPC, hide internal/runtime faults.
   if (/SQLITE_|TypeError|RangeError|ReferenceError|SyntaxError|\bat\s+\S+:\d+/i.test(message))
     return "Operation failed";

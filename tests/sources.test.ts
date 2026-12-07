@@ -75,6 +75,7 @@ it("includes mail, transcripts, polls, resources and governance in group gathers
   expect(tasks.find((t) => t.type === "milestones")?.url).toContain(
     "/api/v1/group/groupmilestone/",
   );
+  expect(tasks.some((t) => t.url.includes("name__contains=-httpbis"))).toBe(true);
   expect(tasks.some((t) => t.url.includes("/api/v1/doc/docextresource/"))).toBe(true);
   const defaultGroup = initialTasks({
     name: "webbotauth",

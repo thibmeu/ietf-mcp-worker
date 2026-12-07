@@ -1096,7 +1096,20 @@ export function searchDocs(
     const key = searchGroupKey(row, filters);
     const existing = byGroup.get(key);
     if (existing) {
-      if (row.kind !== "drafts") {
+      if (row.kind === "drafts") {
+        // When collapsing revisions of the same draft, surface the newer revision id.
+        if (row.id > existing.item.id) {
+          const idxPos = items.indexOf(existing.item);
+          const newer: SearchItem = attachRoles(idx, {
+            ...unpack(row),
+            score: Math.max(existing.item.score, -row.score),
+            partial: Boolean(row.partial),
+            ...(andIds.has(row.id) || existing.item.allTerms ? { allTerms: true } : {}),
+          });
+          existing.item = newer;
+          if (idxPos >= 0) items[idxPos] = newer;
+        }
+      } else {
         existing.count++;
         existing.item.threadHits = existing.count;
       }
@@ -1240,7 +1253,9 @@ export function resolveSearchChunks(
     if (source === "lex" && cur.lexRrf === 0) cur.lexRrf = add;
     cur.docIds.add(item.id);
     cur.extraHits = Math.max(cur.extraHits, extraThreadHits);
-    if (preferContent && cur.item.startLine === undefined && item.startLine !== undefined) {
+    if (cur.item.kind === "drafts" && item.id > cur.item.id) {
+      cur.item = { ...item };
+    } else if (preferContent && cur.item.startLine === undefined && item.startLine !== undefined) {
       cur.item = { ...item };
     }
   };

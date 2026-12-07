@@ -70,6 +70,13 @@ export function initialTasks(config: CorpusConfig): Task[] {
         }),
       },
       {
+        type: "documents",
+        url: api("doc/document", {
+          name__contains: `-${config.group}`,
+          type: "draft",
+        }),
+      },
+      {
         type: "sessions",
         url: api("meeting/session", {
           group__acronym: config.group,
@@ -320,7 +327,7 @@ export async function processTask(
       if (row.charter) tasks.push({ type: "charter", url: new URL(row.charter, DT).href });
       if (row.list_email && !task.data?.skipMail) {
         const list = String(row.list_email).split("@")[0];
-        if (/^[a-z0-9][a-z0-9._-]+$/.test(list))
+        if (/^[a-z0-9][a-z0-9._-]+$/.test(list)) {
           tasks.push({
             type: "mail",
             url: list,
@@ -329,6 +336,13 @@ export async function processTask(
               group: row.acronym,
             },
           });
+          if (list !== row.acronym && list.length >= 4) {
+            tasks.push({
+              type: "documents",
+              url: api("doc/document", { name__contains: `-${list}`, type: "draft" }),
+            });
+          }
+        }
       }
     } else if (task.type === "charter") {
       const rev = String(row.rev).split("-")[0];

@@ -261,6 +261,54 @@ export type IndexableDoc = {
   hash: string;
 };
 
+export const ROUTER_NAMESPACE = "_router";
+
+export type RouterEntry = {
+  kind: string;
+  label: string;
+  text: string;
+};
+
+/** Upsert compact per-corpus routing vectors into the shared `_router` namespace for semantic which_corpus. */
+export async function indexCorpusRouter(
+  env: Env,
+  corpus: string,
+  entries: RouterEntry[],
+  prevSlots = 0,
+): Promise<number> {
+  if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on") return 0;
+  const capped = entries.slice(0, 12);
+  if (capped.length) {
+    const values = await embed(
+      env,
+      capped.map((e) => e.text.slice(0, 1200)),
+    );
+    await env.VECTORS.upsert(
+      await Promise.all(
+        capped.map(async (e, i) => ({
+          id: await hash(`${ROUTER_NAMESPACE}:${corpus}:${i}`),
+          namespace: ROUTER_NAMESPACE,
+          values: values[i],
+          metadata: {
+            corpus,
+            kind: e.kind,
+            label: e.label.slice(0, 200),
+          },
+        })),
+      ),
+    );
+  }
+  if (prevSlots > capped.length) {
+    const staleIds = await Promise.all(
+      Array.from({ length: prevSlots - capped.length }, (_, k) =>
+        hash(`${ROUTER_NAMESPACE}:${corpus}:${capped.length + k}`),
+      ),
+    );
+    await env.VECTORS.deleteByIds(staleIds);
+  }
+  return capped.length;
+}
+
 export async function indexDocuments(
   env: Env,
   corpus: string,

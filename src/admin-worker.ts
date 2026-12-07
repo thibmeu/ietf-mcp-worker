@@ -115,10 +115,23 @@ export default {
           await corpusClient(env, "_registry").register(config);
         return finalize(Response.json(job));
       }
-      const { corpus } = CorpusArg.parse(parsed);
-      if (op === "stop") return finalize(Response.json(await corpusClient(env, corpus).stop()));
-      const queued = await corpusClient(env, corpus).kickIndex();
-      return finalize(Response.json({ corpus, queued }));
+      if (op === "stop") {
+        const { corpus } = CorpusArg.parse(parsed);
+        return finalize(Response.json(await corpusClient(env, corpus).stop()));
+      }
+      const { corpus } = z.object({ corpus: Name.optional() }).strict().parse(parsed);
+      if (corpus) {
+        const queued = await corpusClient(env, corpus).kickIndex();
+        return finalize(Response.json({ corpus, queued }));
+      }
+      const listed = await corpusClient(env, "_registry").list();
+      const results = await Promise.all(
+        listed.map(async (c) => ({
+          corpus: c.name,
+          queued: await corpusClient(env, c.name).kickIndex(),
+        })),
+      );
+      return finalize(Response.json({ results }));
     } catch (error) {
       const status = error instanceof UserError || error instanceof z.ZodError ? 400 : 500;
       return finalize(

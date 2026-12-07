@@ -12,7 +12,15 @@ import { corpusClient, type Env } from "./env";
 import { publicUrl, sharedFetch, USER_AGENT } from "./fetch";
 import { api, discoverMailRepos, githubRepoTask, initialTasks, processTask, slug } from "./sources";
 import { fetchMail } from "./mail";
-import { SKIP_INDEX_KINDS, embed, indexDocuments, vectorId, type IndexableDoc } from "./embeddings";
+import {
+  SKIP_INDEX_KINDS,
+  embed,
+  indexCorpusRouter,
+  indexDocuments,
+  vectorId,
+  type IndexableDoc,
+  type RouterEntry,
+} from "./embeddings";
 import { SEED, SEED_SCHEMA, seedDocuments, seedWanted, tarFiles } from "./seed";
 import { consolidate, mailAddress, peopleDocuments, roleLabel } from "./people";
 import { clusterCount, kmeans, topicDocuments, type Unit } from "./topics";
@@ -346,16 +354,26 @@ export class Corpus extends DurableObject<Env> {
       });
     }
 
-    // 3. Datatracker drafts updated since watermark.
+    // 3. Datatracker drafts (WG + individual) updated since watermark.
     if (config.group) {
-      tasks.push({
-        type: "documents",
-        url: api("doc/document", {
-          group__acronym: config.group,
-          type: "draft",
-          time__gte: sinceIso,
-        }),
-      });
+      tasks.push(
+        {
+          type: "documents",
+          url: api("doc/document", {
+            group__acronym: config.group,
+            type: "draft",
+            time__gte: sinceIso,
+          }),
+        },
+        {
+          type: "documents",
+          url: api("doc/document", {
+            name__contains: `-${config.group}`,
+            type: "draft",
+            time__gte: sinceIso,
+          }),
+        },
+      );
     }
 
     // 4. Recent draft submissions.
@@ -1160,6 +1178,14 @@ export class Corpus extends DurableObject<Env> {
         .toArray();
       if (!pending.length) {
         if (saved) await this.ctx.storage.delete("index_cursor");
+        const routerVersion = await this.ctx.storage.get<string>("router_version");
+        if (routerVersion !== version) {
+          const entries = this.routerEntries(corpusName, version);
+          const prevSlots = (await this.ctx.storage.get<number>("router_slots")) ?? 0;
+          const slots = await indexCorpusRouter(this.env, corpusName, entries, prevSlots);
+          await this.ctx.storage.put("router_version", version);
+          await this.ctx.storage.put("router_slots", slots);
+        }
         return;
       }
       const groups: (IndexableDoc & { date: string })[][] = [];
@@ -1528,6 +1554,53 @@ export class Corpus extends DurableObject<Env> {
       lexicalQuery,
     );
   }
+  private routerEntries(corpusName: string, version: string): RouterEntry[] {
+    const entries: RouterEntry[] = [];
+    const seen = new Set<string>();
+    const push = (kind: string, label: string, text: string) => {
+      const clean = text.trim();
+      if (!clean || entries.length >= 12) return;
+      const key = `${kind}:${label}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      entries.push({ kind, label: label || corpusName, text: `${corpusName}: ${clean}` });
+    };
+    for (const row of this.ctx.storage.sql
+      .exec<{ kind: string; title: string; text: string }>(
+        "SELECT kind, title, substr(text,1,1000) text FROM documents WHERE version=? AND kind IN ('charters','groups') LIMIT 2",
+        version,
+      )
+      .toArray()) {
+      push(row.kind, row.title, `${row.title}\n${row.text}`);
+    }
+    for (const row of this.ctx.storage.sql
+      .exec<{ title: string; text: string }>(
+        "SELECT title, substr(text,1,600) text FROM documents WHERE version=? AND kind='topics' ORDER BY date DESC, id ASC LIMIT 6",
+        version,
+      )
+      .toArray()) {
+      push("topics", row.title, `${row.title}\n${row.text}`);
+    }
+    const draftTitles = this.ctx.storage.sql
+      .exec<{ title: string }>(
+        "SELECT DISTINCT title FROM documents WHERE version=? AND kind='drafts' AND title!='' ORDER BY date DESC LIMIT 12",
+        version,
+      )
+      .toArray()
+      .map((r) => r.title);
+    if (draftTitles.length) push("drafts", `${corpusName} drafts`, draftTitles.join("; "));
+    if (entries.length < 4) {
+      const recent = this.ctx.storage.sql
+        .exec<{ kind: string; title: string; text: string }>(
+          "SELECT kind, title, substr(text,1,400) text FROM documents WHERE version=? AND kind IN ('threads','issues','rfcs') AND title!='' ORDER BY date DESC LIMIT ?",
+          version,
+          4 - entries.length,
+        )
+        .toArray();
+      for (const r of recent) push(r.kind, r.title, `${r.title}\n${r.text}`);
+    }
+    return entries;
+  }
   async kickIndex() {
     if (!this.env.VECTORS) return false;
     const job = await this.ctx.storage.get<Job>("job");
@@ -1535,6 +1608,7 @@ export class Corpus extends DurableObject<Env> {
     this.ensurePublication();
     const version = this.active();
     if (!version) return false;
+    const routerVersion = await this.ctx.storage.get<string>("router_version");
     const remaining = this.ctx.storage.sql
       .exec<{ n: number }>(
         `SELECT count(*) n FROM documents d
@@ -1545,7 +1619,7 @@ export class Corpus extends DurableObject<Env> {
         version,
       )
       .one().n;
-    if (!remaining) return false;
+    if (!remaining && routerVersion === version) return false;
     await this.ctx.storage.setAlarm(Date.now() + 250);
     return true;
   }

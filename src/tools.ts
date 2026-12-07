@@ -22,12 +22,13 @@ import {
   embedPassageQuery,
   embedQuery,
   MAX_TOPK,
+  ROUTER_NAMESPACE,
   SKIP_INDEX_KINDS,
   withTimeout,
 } from "./embeddings";
 import type { ChunkHit } from "./corpus";
 
-export const SUMMARY_MODEL = "@cf/zai-org/glm-4.7-flash";
+export const SUMMARY_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const SUMMARY_PROMPT = `You summarise a record from an IETF working group for a researcher.
 Write at most 250 words of plain prose. State what was proposed, the distinct positions and who
 held them, and any chair statement or outcome that is explicitly written in the text, citing
@@ -523,9 +524,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     const hasPostFilter = Boolean(
       a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
     );
-    const topK = hasPostFilter
-      ? Math.min(MAX_TOPK, Math.max(a.limit * 3, 25))
-      : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+    const topK = hasPostFilter ? MAX_TOPK : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
     let matches: VectorizeMatches;
     try {
       matches = await withTimeout(
@@ -1543,20 +1542,84 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.search_corpus = {
     description:
-      "Semantic passage search using shared Workers AI embeddings and Vectorize. Explicit lexical fallback when AI is not configured. Use sort='date' for chronological topic progression. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text instead of web-fetching url.",
-    schema: selection
-      .omit({ file: true, offset: true })
-      .extend({ query: text, sort: z.enum(["relevance", "date"]).optional() }),
+      "Semantic passage search using shared Workers AI embeddings and Vectorize (with explicit lexical fallback). Pass either corpus (single corpus) or corpora (array of up to 10 corpora for one score-merged ranking tagged with corpus). Use sort='date' for chronological topic progression. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text.",
+    schema: selection.omit({ corpus: true, file: true, offset: true }).extend({
+      corpus: Name.optional(),
+      corpora: z.array(Name).min(1).max(10).optional(),
+      query: text,
+      sort: z.enum(["relevance", "date"]).optional(),
+    }),
     run: async (a) => {
-      const { sort, ...rest } = a;
-      const result = await semantic({ ...rest, offset: 0 });
-      if (sort === "date") {
-        return {
-          ...result,
-          items: [...result.items].sort((x, y) => x.date.localeCompare(y.date)),
-        };
+      const { sort, corpora, corpus: singleCorpus, ...rest } = a;
+      if (Boolean(singleCorpus) === Boolean(corpora))
+        throw new UserError("Provide either corpus or corpora (not both)");
+      if (singleCorpus) {
+        const result = await semantic({ ...rest, corpus: singleCorpus, offset: 0 });
+        if (sort === "date") {
+          return {
+            ...result,
+            items: [...result.items].sort((x, y) => x.date.localeCompare(y.date)),
+          };
+        }
+        return result;
       }
-      return result;
+      const list = corpora as string[];
+      let vector: number[] | undefined;
+      let embedFailed = false;
+      let embedTimedOut = false;
+      if (env.AI && env.VECTORS && env.EMBEDDINGS === "on") {
+        try {
+          vector = await embedQuery(env, a.query);
+        } catch (err) {
+          if (err instanceof EmbedTimeoutError) embedTimedOut = true;
+          else embedFailed = true;
+        }
+      }
+      const perCorpus = await Promise.all(
+        list.map(async (name) => {
+          try {
+            const res = await semantic(
+              { ...rest, corpus: name, offset: 0 },
+              { vector, embedFailed, embedTimedOut },
+            );
+            return { corpus: name, ok: true as const, res };
+          } catch (error) {
+            return { corpus: name, ok: false as const, error: publicError(error, operator) };
+          }
+        }),
+      );
+      const merged: Array<
+        Record<string, unknown> & { corpus: string; score: number; date: string }
+      > = [];
+      const byCorpus = perCorpus.map((entry) => {
+        if (!entry.ok) return { corpus: entry.corpus, error: entry.error };
+        for (const item of entry.res.items) {
+          merged.push({
+            corpus: entry.corpus,
+            ...(item as Record<string, unknown>),
+            score: Number(item.score ?? 0),
+            date: String(item.date ?? ""),
+          });
+        }
+        return {
+          corpus: entry.corpus,
+          mode: entry.res.mode,
+          hits: entry.res.items.length,
+          ...("reason" in entry.res && entry.res.reason ? { reason: entry.res.reason } : {}),
+        };
+      });
+      merged.sort((x, y) => (sort === "date" ? x.date.localeCompare(y.date) : y.score - x.score));
+      const failed = perCorpus.filter((e) => !e.ok).length;
+      const modes = new Set(perCorpus.filter((e) => e.ok).map((e) => e.res.mode));
+      return {
+        items: merged.slice(0, rest.limit),
+        mode:
+          modes.size === 1 ? [...modes][0] : modes.has("semantic") ? "mixed" : "lexical_fallback",
+        byCorpus,
+        ...(failed ? { partial: true, failed } : {}),
+        exhaustive: false,
+        warning: CONSENSUS_NOTE,
+      };
     },
   };
   defs.find_related = {
@@ -1585,10 +1648,15 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.tally_positions = {
     description:
-      "Return participant messages enriched with structural roles (Chair, Area Director, Editor, Author) and a top-level chairStatements section for human position analysis. Never equate attendance or keyword counts with consensus.",
-    schema: selection,
+      "Return participant messages enriched with structural roles (Chair, Area Director, Editor, Author) and a top-level chairStatements section for human position analysis. Optionally filter by semantic/lexical query, thread, or kind. Never equate attendance or keyword counts with consensus.",
+    schema: selection.extend({ query: text.optional() }),
     run: async (a) => {
-      const page = (await defs.chunks.run({ ...a, chars: 4000 })) as {
+      const { query, ...rest } = a;
+      const page = (
+        query
+          ? await semantic({ ...rest, query, offset: 0 })
+          : await defs.chunks.run({ ...rest, chars: 4000 })
+      ) as {
         items?: Array<{
           roles?: string[];
           id: string;
@@ -1611,10 +1679,62 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.which_corpus = {
     description:
-      "Search configured corpora (up to 100) to route a query to the most relevant corpora; reports any omitted corpora.",
+      "Route a query to the most relevant gathered corpora using semantic routing embeddings (fast single lookup across all corpora), falling back to lexical search when routing vectors are not yet populated.",
     schema: z.object({ query: text }),
     run: async (a) => {
       const all = await registry.list();
+      const known = new Set(all.map((c) => c.name));
+      let fallbackReason: string | undefined;
+      if (env.AI && env.VECTORS && env.EMBEDDINGS === "on") {
+        try {
+          const vector = await embedQuery(env, a.query);
+          const matches = await withTimeout(
+            env.VECTORS.query(vector, {
+              namespace: ROUTER_NAMESPACE,
+              topK: 30,
+              returnMetadata: "all",
+            }),
+            Math.max(EMBED_TIMEOUT_MS, 4000),
+          );
+          const grouped = new Map<
+            string,
+            {
+              corpus: string;
+              topScore: number;
+              hits: Array<{ kind: string; title: string; score: number }>;
+            }
+          >();
+          for (const m of matches.matches) {
+            const name = typeof m.metadata?.corpus === "string" ? m.metadata.corpus : "";
+            if (!name || !known.has(name)) continue;
+            const hit = {
+              kind: String(m.metadata?.kind ?? "topic"),
+              title: String(m.metadata?.label ?? name),
+              score: Number(m.score.toFixed(4)),
+            };
+            const cur = grouped.get(name);
+            if (!cur) grouped.set(name, { corpus: name, topScore: hit.score, hits: [hit] });
+            else if (cur.hits.length < 3) cur.hits.push(hit);
+          }
+          if (grouped.size > 0) {
+            const results = [...grouped.values()]
+              .sort((x, y) => y.topScore - x.topScore)
+              .slice(0, 15);
+            return {
+              results,
+              mode: "semantic" as const,
+              searched: all.length,
+              omitted: 0,
+            };
+          }
+          fallbackReason = "router_unindexed";
+        } catch (err) {
+          fallbackReason =
+            err instanceof EmbedTimeoutError ? "embedding_timeout" : "vectorize_failed";
+        }
+      } else {
+        fallbackReason = "disabled";
+      }
       const targets = all.slice(0, 100);
       const results: Array<
         | {
@@ -1655,6 +1775,8 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       const nonEmpty = results.filter((r) => "error" in r || r.hits.length > 0);
       return {
         results: nonEmpty.length ? nonEmpty.slice(0, 20) : results.slice(0, 20),
+        mode: "lexical_fallback" as const,
+        reason: fallbackReason,
         searched: targets.length,
         omitted: Math.max(0, all.length - targets.length),
         ...(failed ? { partial: true, failed } : {}),
@@ -1813,7 +1935,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
             { role: "system", content: SUMMARY_PROMPT },
             { role: "user", content: transcript },
           ],
-          max_tokens: 800,
+          max_tokens: 500,
         } as never,
       )) as {
         response?: string;
@@ -1983,7 +2105,9 @@ export async function invoke(defs: Record<string, Definition>, method: string, a
   [method, args] = resolveAlias(method, args);
   const definition = Object.hasOwn(defs, method) ? defs[method] : undefined;
   if (!definition) throw new Error("Unknown or unauthorized operation");
-  const parsed = definition.schema.parse(args);
+  const parsedRes = definition.schema.safeParse(args);
+  if (!parsedRes.success) throw new UserError(publicError(parsedRes.error, false));
+  const parsed = parsedRes.data;
   const scope = (defs as Record<symbol, unknown>)[OPERATOR_SCOPE] ? "op" : "pub";
   const edge =
     EDGE_CACHE_TOOLS.has(method) && typeof caches !== "undefined"

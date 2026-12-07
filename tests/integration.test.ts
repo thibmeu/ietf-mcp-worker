@@ -1290,7 +1290,9 @@ describe("semantic search", () => {
       const before = corpus.overview().indexing;
       await corpus.alarm();
       const after = corpus.overview().indexing;
-      const v1Ids = [...vec.store.keys()];
+      const v1Ids = [...vec.store.entries()]
+        .filter(([, v]) => v.namespace === "sem-life")
+        .map(([k]) => k);
 
       await seedPublished(state, "sem-life", "v2", [
         {
@@ -1313,7 +1315,9 @@ describe("semantic search", () => {
         after,
         v1Ids,
         rowsDuringFail,
-        v2Ids: [...vec.store.keys()],
+        v2Ids: [...vec.store.entries()]
+          .filter(([, v]) => v.namespace === "sem-life")
+          .map(([k]) => k),
         rows: state.storage.sql
           .exec<{ id: string; chunks: number }>("SELECT id, chunks FROM vectors")
           .toArray(),
@@ -1830,8 +1834,8 @@ describe("audit hardening", () => {
       await corpus.alarm();
       expect(corpus.overview().indexing).toEqual({ indexed: 4, eligible: 4 });
     });
-    // All 4 eligible docs fit in one batched embed() call instead of 4 separate calls.
-    expect(embedBatches).toEqual([4]);
+    // All 4 eligible docs fit in one batched embed() call (followed by compact _router sync).
+    expect(embedBatches[0]).toBe(4);
 
     const semDefs = definitions({
       ...env,
@@ -3440,10 +3444,10 @@ describe("audit hardening", () => {
     const upsertedIds: string[] = [];
     const deletedIds: string[] = [];
     const flakyVectors = {
-      upsert: async (rows: { id: string }[]) => {
+      upsert: async (rows: { id: string; namespace?: string }[]) => {
         upsertCalls++;
         if (upsertCalls === 2) throw new Error("Simulated batch 2 failure");
-        upsertedIds.push(...rows.map((r) => r.id));
+        upsertedIds.push(...rows.filter((r) => r.namespace !== "_router").map((r) => r.id));
         return { count: rows.length };
       },
       deleteByIds: async (ids: string[]) => {
@@ -4128,5 +4132,47 @@ describe("audit hardening", () => {
     await expect(
       invoke(definitions(env), "read_file_section", { corpus: "delta-wg", id: "#1", repo: "*/*" }),
     ).rejects.toThrow(/Invalid repository filter/);
+
+    // Field-level ZodError formatting names the invalid parameter instead of dumping raw JSON.
+    const badArg = await rpc("tools/call", {
+      name: "execute",
+      arguments: {
+        code: `async () => ietf.call("search_corpus", { corpus: "BAD CORPUS!", query: "test" })`,
+      },
+    });
+    expect(badArg.body.result.isError).toBe(true);
+    expect(JSON.parse(badArg.body.result.content[0].text).error).toMatch(/^corpus:/);
+
+    // Cross-corpus search_corpus({ corpora }) returns one merged ranking with corpus tags.
+    const merged = (await invoke(definitions(env), "search_corpus", {
+      corpora: ["delta-wg", "legacy-fts-wg"],
+      query: "deltaupserted freshword",
+      limit: 5,
+    })) as any;
+    expect(merged.items.map((x: any) => x.corpus).sort()).toEqual(["delta-wg", "legacy-fts-wg"]);
+
+    // Semantic which_corpus routes via `_router` namespace in 1 Vectorize query.
+    const routerVec = mockVectorize();
+    const routerAi = {
+      run: async (_m: string, a: { text: string[] }) => ({ data: a.text.map(fakeVec) }),
+    } as unknown as Ai;
+    await corpusClient(env, "_registry").register({ name: "legacy-fts-wg", rfcs: [9111] });
+    await routerVec.index.upsert([
+      {
+        id: "r".repeat(64),
+        namespace: "_router",
+        values: fakeVec("HTTP caching"),
+        metadata: { corpus: "legacy-fts-wg", kind: "drafts", label: "HTTP caching rules" },
+      },
+    ]);
+    const routed = (await invoke(
+      definitions({ ...env, AI: routerAi, VECTORS: routerVec.index, EMBEDDINGS: "on" }),
+      "which_corpus",
+      { query: "HTTP caching" },
+    )) as any;
+    expect(routed.mode).toBe("semantic");
+    expect(routed.results[0].corpus).toBe("legacy-fts-wg");
+    expect(routerVec.queryCalls).toHaveLength(1);
+    expect(routerVec.queryCalls[0].namespace).toBe("_router");
   });
 });
