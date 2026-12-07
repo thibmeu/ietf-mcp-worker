@@ -1146,7 +1146,9 @@ function mockVectorize() {
       if (failQuery) throw new Error("Vectorize query failed");
       queryCalls.push(options ?? {});
       const topK = options?.topK ?? 5;
-      if (options?.returnMetadata && topK > 50) throw new Error(`topK ${topK} exceeds 50`);
+      if ((options?.returnMetadata === "all" || options?.returnValues) && topK > 50)
+        throw new Error(`topK ${topK} exceeds 50`);
+      if (topK > 100) throw new Error(`topK ${topK} exceeds 100`);
       const matches = [...store.entries()]
         .filter(
           ([, e]) =>
@@ -1423,6 +1425,19 @@ describe("semantic search", () => {
         2,
         "rfcs",
       );
+      s.storage.sql.exec(
+        "INSERT INTO vector_chunks (vid, id, hash, startLine, endLine) VALUES (?,?,?,?,?), (?,?,?,?,?)",
+        "a".repeat(64),
+        "rfcs/rfc9111",
+        rfcHash,
+        3,
+        4,
+        "b".repeat(64),
+        "rfcs/rfc9111",
+        rfcHash,
+        5,
+        6,
+      );
     });
     await vec.index.upsert([
       ...Array.from({ length: 60 }, (_, i) => ({
@@ -1484,7 +1499,8 @@ describe("semantic search", () => {
       text: "1. Introduction\nHTTP cache rules apply here.",
     });
     expect(rpcLog).toEqual(["resolveChunks"]);
-    expect(vec.queryCalls.at(-1)?.topK).toBe(50);
+    expect(vec.queryCalls.at(-1)?.topK).toBe(90);
+    expect(vec.queryCalls.at(-1)?.returnMetadata).toBe("none");
     expect(vec.queryCalls.at(-1)?.filter).toEqual({
       document: { $eq: "rfcs/rfc9111" },
     });

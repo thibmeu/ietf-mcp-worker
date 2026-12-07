@@ -22,11 +22,12 @@ import {
   embedPassageQuery,
   embedQuery,
   MAX_TOPK,
+  MAX_TOPK_FAST,
   ROUTER_NAMESPACE,
   SKIP_INDEX_KINDS,
   withTimeout,
 } from "./embeddings";
-import type { ChunkHit } from "./corpus";
+import type { ChunkHit, VectorIdHit } from "./corpus";
 
 export const SUMMARY_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 const SUMMARY_PROMPT = `You summarise a record from an IETF working group for a researcher.
@@ -701,19 +702,16 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     const hasPostFilter = Boolean(
       a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
     );
-    const topK =
-      filter && hasPostFilter
-        ? 30
-        : hasPostFilter
-          ? MAX_TOPK
-          : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+    const fastTopK = hasPostFilter
+      ? MAX_TOPK_FAST
+      : Math.min(MAX_TOPK_FAST, Math.max(a.limit * 3, 20));
     let matches: VectorizeMatches;
     try {
       matches = await withTimeout(
         env.VECTORS.query(vector, {
           namespace: a.corpus,
-          topK,
-          returnMetadata: "all",
+          topK: fastTopK,
+          returnMetadata: "none",
           ...(filter ? { filter } : {}),
         }),
         Math.max(EMBED_TIMEOUT_MS, 7000),
@@ -726,25 +724,62 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
         { excludeId: opts?.excludeId },
       );
     }
-    const hits: ChunkHit[] = [];
-    for (const match of matches.matches) {
-      const id = match.metadata?.document;
-      const docHash = match.metadata?.hash;
-      if (typeof id !== "string" || typeof docHash !== "string") continue;
-      if (opts?.excludeId && id === opts.excludeId) continue;
-      const startLine = Number(match.metadata?.startLine ?? 1);
-      const endLine = Number(match.metadata?.endLine ?? startLine);
-      hits.push({
-        id,
-        hash: docHash,
-        score: match.score,
-        startLine: Number.isFinite(startLine) && startLine >= 1 ? startLine : 1,
-        endLine: Number.isFinite(endLine) && endLine >= 1 ? endLine : 1,
-      });
-    }
-    // Single DO RPC: resolves Vectorize hits and fuses with pre-filtered SQLite FTS5 via RRF.
+    const vidHits: VectorIdHit[] = matches.matches.map((m) => ({
+      vid: m.id,
+      score: m.score,
+    }));
+    // Single DO RPC: resolves vector IDs via local vector_chunks and fuses with pre-filtered SQLite FTS5 via RRF.
     const lexQuery = opts?.passage ? undefined : a.query;
-    const resolved = await stub(a.corpus).resolveChunks(hits, a, lexQuery);
+    let resolved = await stub(a.corpus).resolveChunks(vidHits, a, lexQuery, opts?.excludeId);
+    let hitsCount = vidHits.length;
+    if (resolved.needsMetadataFallback) {
+      // Corpus not yet backfilled into vector_chunks: kick local backfill and fall back once to returnMetadata="all".
+      stub(a.corpus)
+        .kickIndex()
+        .catch(() => {});
+      const slowTopK =
+        filter && hasPostFilter
+          ? 30
+          : hasPostFilter
+            ? MAX_TOPK
+            : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+      try {
+        matches = await withTimeout(
+          env.VECTORS.query(vector, {
+            namespace: a.corpus,
+            topK: slowTopK,
+            returnMetadata: "all",
+            ...(filter ? { filter } : {}),
+          }),
+          Math.max(EMBED_TIMEOUT_MS, 7000),
+        );
+        const metaHits: ChunkHit[] = [];
+        for (const match of matches.matches) {
+          const id = match.metadata?.document;
+          const docHash = match.metadata?.hash;
+          if (typeof id !== "string" || typeof docHash !== "string") continue;
+          if (opts?.excludeId && id === opts.excludeId) continue;
+          const startLine = Number(match.metadata?.startLine ?? 1);
+          const endLine = Number(match.metadata?.endLine ?? startLine);
+          metaHits.push({
+            id,
+            hash: docHash,
+            score: match.score,
+            startLine: Number.isFinite(startLine) && startLine >= 1 ? startLine : 1,
+            endLine: Number.isFinite(endLine) && endLine >= 1 ? endLine : 1,
+          });
+        }
+        hitsCount = metaHits.length;
+        resolved = await stub(a.corpus).resolveChunks(metaHits, a, lexQuery, opts?.excludeId);
+      } catch {
+        return lexicalFallback(
+          a,
+          "vectorize_failed",
+          "Vector search failed; this result uses lexical ranking.",
+          { excludeId: opts?.excludeId },
+        );
+      }
+    }
     const indexing = {
       indexed: resolved.indexed,
       eligible: resolved.eligible,
@@ -780,7 +815,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     if (
       resolved.semanticCount === 0 &&
       resolved.eligible > 0 &&
-      (matches.matches.length === 0 || (hits.length > 0 && !hasPostFilter && !opts?.excludeId))
+      (matches.matches.length === 0 || (hitsCount > 0 && !hasPostFilter && !opts?.excludeId))
     )
       return fallbackFromResolved(
         "vectorize_empty",

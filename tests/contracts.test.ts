@@ -1,8 +1,9 @@
 import { env as bindings } from "cloudflare:workers";
-import { reset, runInDurableObject } from "cloudflare:test";
+import { reset, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Corpus } from "../src/corpus";
 import { hash } from "../src/domain";
+import { vectorId } from "../src/embeddings";
 import type { Env } from "../src/env";
 import { ietfMailList, processTask } from "../src/sources";
 import { clearToolCaches, definitions, invoke } from "../src/tools";
@@ -383,5 +384,65 @@ describe("domain contracts (seed x live parity, draft hygiene, upstream normaliz
     expect(trimmed.partial).toBe(true);
     expect(trimmed.items.length).toBeGreaterThan(0);
     expect(trimmed.items.length).toBeLessThan(50);
+  });
+
+  it("backfills vector_chunks locally and resolves Vectorize returnMetadata=none hits in 1 DO RPC", async () => {
+    const corpus = "contract-vchunks";
+    const text = "Line 1 intro\nLine 2 HTTP message signatures details";
+    const h = await hash(text);
+    const stub = await populateCorpus(corpus, "v-vc", new Date().toISOString(), [
+      {
+        id: "drafts/draft-test-vc-01",
+        kind: "drafts",
+        title: "VC Draft",
+        text,
+        url: "https://datatracker.ietf.org/doc/draft-test-vc/01/",
+        date: "2026-06-01",
+      },
+    ]);
+    await runInDurableObject(stub, async (_i, s) => {
+      await s.storage.put("job", {
+        id: "v-vc",
+        config: { name: corpus, group: corpus },
+        state: "done",
+        started: new Date().toISOString(),
+        finished: new Date().toISOString(),
+        completed: 1,
+      });
+      await s.storage.put("router_version", "v-vc");
+      s.storage.sql.exec(
+        "INSERT INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,1)",
+        "drafts/draft-test-vc-01",
+        h,
+        1,
+        corpus,
+      );
+    });
+    const vid = await vectorId(corpus, "drafts/draft-test-vc-01", h, 0);
+
+    // Before backfill: resolveChunks signals needsMetadataFallback=true so semantic() falls back cleanly.
+    const before = await runInDurableObject(stub, (inst) =>
+      (inst as Corpus).resolveChunks([{ vid, score: 0.91 }], { limit: 5 }),
+    );
+    expect(before.needsMetadataFallback).toBe(true);
+
+    // Run local backfill alarm (no AI / Vectorize upsert needed) and resolve via vector_chunks.
+    await runInDurableObject(stub, async (inst) => {
+      // Provide dummy VECTORS/AI check bypass via env only if bound; directly invoke alarm after kickIndex.
+      const queued = await (inst as Corpus).kickIndex();
+      expect(queued).toBe(true);
+    });
+    await runDurableObjectAlarm(stub);
+
+    const after = await runInDurableObject(stub, (inst) =>
+      (inst as Corpus).resolveChunks([{ vid, score: 0.91 }], { limit: 5 }),
+    );
+    expect(after.needsMetadataFallback).toBeUndefined();
+    expect(after.semanticCount).toBe(1);
+    expect(after.items[0]).toMatchObject({
+      id: "drafts/draft-test-vc-01",
+      startLine: 1,
+      endLine: 2,
+    });
   });
 });

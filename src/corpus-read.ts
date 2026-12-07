@@ -52,6 +52,10 @@ export type ChunkHit = {
   startLine: number;
   endLine: number;
 };
+export type VectorIdHit = {
+  vid: string;
+  score: number;
+};
 
 export const MAX_OFFSET = 100_000;
 
@@ -1272,7 +1276,7 @@ export function resolveSearchChunks(
   lexicalQuery?: string,
 ) {
   const limit = Math.max(1, Math.min(50, filters.limit ?? 20));
-  const capped = hits.slice(0, 50);
+  const capped = hits.slice(0, 100);
   const hideOldDrafts = !filters.include_old_revisions && !filters.file;
   const idSet = new Set(capped.map((h) => h.id));
   // If a Vectorize hit points to a superseded draft revision (before sweep completes), also fetch its latest revision.

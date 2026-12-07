@@ -22,6 +22,7 @@ import {
 import { fetchMail } from "./mail";
 import {
   SKIP_INDEX_KINDS,
+  chunkDocument,
   embed,
   indexCorpusRouter,
   indexDocuments,
@@ -50,9 +51,10 @@ import {
   type ChunkHit,
   type RoleIndex,
   type Stored,
+  type VectorIdHit,
 } from "./corpus-read";
 
-export { where, type ChunkHit };
+export { where, type ChunkHit, type VectorIdHit };
 
 const MAX_SEED_BYTES = 256 * 1024 * 1024;
 const SEED_CHUNK = 1_000_000;
@@ -137,6 +139,10 @@ export class Corpus extends DurableObject<Env> {
     ctx.storage.sql.exec(
       "CREATE TABLE IF NOT EXISTS kv_stats (version TEXT PRIMARY KEY, docs INTEGER, vecs INTEGER, indexed INTEGER, eligible INTEGER)",
     );
+    ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS vector_chunks (vid TEXT PRIMARY KEY, id TEXT NOT NULL, hash TEXT NOT NULL, startLine INTEGER NOT NULL, endLine INTEGER NOT NULL)",
+    );
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS vc_by_doc ON vector_chunks(id, hash)");
   }
 
   /** Atomic shared daily budget per kind (gather, summary). */
@@ -851,6 +857,54 @@ export class Corpus extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => this.insert(version, hashed));
     return true;
   }
+  private carryForwardBatch(fromVersion: string, toVersion: string, kind: string, limit = 150) {
+    const rows = this.ctx.storage.sql
+      .exec<Stored>(
+        `SELECT version,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash
+         FROM documents
+         WHERE version=? AND kind=?
+           AND NOT EXISTS (SELECT 1 FROM documents d2 WHERE d2.version=? AND d2.id=documents.id)
+         LIMIT ?`,
+        fromVersion,
+        kind,
+        toVersion,
+        limit,
+      )
+      .toArray();
+    if (!rows.length) return false;
+    this.ctx.storage.transactionSync(() => {
+      for (const r of rows) {
+        const ins = this.ctx.storage.sql
+          .exec<{ rowid: number }>(
+            "INSERT OR IGNORE INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING rowid",
+            toVersion,
+            r.id,
+            r.kind,
+            r.title,
+            r.text,
+            r.url,
+            r.date,
+            r.author,
+            r.thread,
+            r.replyTo,
+            r.state,
+            r.labels,
+            r.metadata,
+            r.hash,
+          )
+          .toArray()[0];
+        if (ins) {
+          this.ctx.storage.sql.exec(
+            "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
+            ins.rowid,
+            r.title,
+            r.text,
+          );
+        }
+      }
+    });
+    return rows.length === limit;
+  }
   private async advancePhase(job: Job) {
     if (job.seed) {
       if (job.config.group && job.phase !== "delta") {
@@ -861,6 +915,50 @@ export class Corpus extends DurableObject<Env> {
       return false;
     }
     let phase = job.phase;
+    const prevActive = this.active();
+    if ((!phase || phase === "carry") && prevActive && prevActive !== job.id) {
+      const carryKind =
+        job.config.name === "rfcs"
+          ? "rfcs"
+          : job.config.group &&
+              (phase === "carry" ||
+                this.ctx.storage.sql
+                  .exec<{ n: number }>(
+                    "SELECT count(*) n FROM documents WHERE version=? AND kind='threads'",
+                    job.id,
+                  )
+                  .one().n === 0)
+            ? "threads"
+            : undefined;
+      if (carryKind) {
+        const startedAt = Date.now();
+        let more = false;
+        let copiedAny = false;
+        for (let i = 0; i < 4; i++) {
+          more = this.carryForwardBatch(prevActive, job.id, carryKind, 150);
+          if (more) copiedAny = true;
+          if (!more || Date.now() - startedAt > 1_500) break;
+        }
+        if (copiedAny || phase === "carry") {
+          const note = `carried-${carryKind}:${prevActive}`;
+          const skipped = job.skipped?.includes(note)
+            ? job.skipped
+            : [...(job.skipped ?? []), note].slice(0, 100);
+          if (more) {
+            await this.ctx.storage.put("job", {
+              ...job,
+              phase: "carry",
+              skipped,
+              updated: new Date().toISOString(),
+            });
+            await this.ctx.storage.setAlarm(Date.now() + 50);
+            return true;
+          }
+          job = { ...job, skipped };
+        }
+      }
+      phase = undefined;
+    }
     if (!phase) {
       phase = "people";
       if (await this.enterPhase(job, phase, this.peopleTasks(job.id))) return true;
@@ -1110,8 +1208,7 @@ export class Corpus extends DurableObject<Env> {
     const staged = this.ctx.storage.sql
       .exec<{ n: number }>("SELECT count(*) n FROM documents WHERE version=?", job.id)
       .one().n;
-    const carryRfcs = Boolean(job.config.name === "rfcs" && prevActive && prevActive !== job.id);
-    if (!staged && !carryRfcs)
+    if (!staged)
       throw new Error(
         prevActive
           ? "Refresh produced no documents; kept the old snapshot"
@@ -1122,54 +1219,7 @@ export class Corpus extends DurableObject<Env> {
     this.cachedIndexing = undefined;
     this.cachedRoles = undefined;
     const now = new Date().toISOString();
-    const carryThreads =
-      Boolean(job.config.group && prevActive && prevActive !== version) &&
-      this.ctx.storage.sql
-        .exec<{ n: number }>(
-          "SELECT count(*) n FROM documents WHERE version=? AND kind='threads'",
-          version,
-        )
-        .one().n === 0 &&
-      this.ctx.storage.sql
-        .exec<{ n: number }>(
-          "SELECT count(*) n FROM documents WHERE version=? AND kind='threads'",
-          prevActive ?? "",
-        )
-        .one().n > 0;
     this.ctx.storage.transactionSync(() => {
-      if (carryThreads && prevActive) {
-        this.ctx.storage.sql.exec(
-          `INSERT OR IGNORE INTO documents (version,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash)
-           SELECT ?,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash
-           FROM documents WHERE version=? AND kind='threads'`,
-          version,
-          prevActive,
-        );
-        this.ctx.storage.sql.exec(
-          "INSERT INTO search_fts(rowid,title,text) SELECT rowid,title,text FROM documents WHERE version=? AND kind='threads'",
-          version,
-        );
-      }
-      if (carryRfcs && prevActive) {
-        const maxRowid = this.ctx.storage.sql
-          .exec<{ m: number }>(
-            "SELECT coalesce(max(rowid), 0) m FROM documents WHERE version=?",
-            version,
-          )
-          .one().m;
-        this.ctx.storage.sql.exec(
-          `INSERT OR IGNORE INTO documents (version,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash)
-           SELECT ?,id,kind,title,text,url,date,author,thread,replyTo,state,labels,metadata,hash
-           FROM documents WHERE version=? AND kind='rfcs'`,
-          version,
-          prevActive,
-        );
-        this.ctx.storage.sql.exec(
-          "INSERT INTO search_fts(rowid,title,text) SELECT rowid,title,text FROM documents WHERE version=? AND rowid > ?",
-          version,
-          maxRowid,
-        );
-      }
       this.ensurePublication();
       this.ctx.storage.sql.exec("DELETE FROM publication");
       this.ctx.storage.sql.exec("INSERT INTO publication VALUES (?,?)", version, now);
@@ -1183,13 +1233,8 @@ export class Corpus extends DurableObject<Env> {
         await this.ctx.storage.put("non_fts_versions", [...existing, prevActive]);
     }
     await this.ctx.storage.put("last_full_publish", Date.now());
-    const carriedNote = carryThreads && prevActive ? [`carried-threads:${prevActive}`] : [];
-    const finalSkipped = carriedNote.length
-      ? [...(job.skipped ?? []), ...carriedNote].slice(0, 100)
-      : job.skipped;
     await this.ctx.storage.put("job", {
       ...job,
-      ...(finalSkipped ? { skipped: finalSkipped } : {}),
       state: "done",
       finished: now,
     });
@@ -1253,9 +1298,72 @@ export class Corpus extends DurableObject<Env> {
         for (let start = 0; start < ids.length; start += 1000)
           await this.env.VECTORS.deleteByIds(ids.slice(start, start + 1000));
         this.ctx.storage.sql.exec("DELETE FROM vectors WHERE id=? AND hash=?", row.id, row.hash);
+        this.ctx.storage.sql.exec(
+          "DELETE FROM vector_chunks WHERE id=? AND hash=?",
+          row.id,
+          row.hash,
+        );
         this.cachedIndexing = undefined;
         if (Date.now() - startedAt >= BUDGET_MS) {
           await this.ctx.storage.setAlarm(Date.now() + 250);
+          return;
+        }
+      }
+    }
+
+    // Locally backfill vector_chunks for previously indexed docs (zero AI / Vectorize calls).
+    if (version) {
+      while (Date.now() - startedAt < BUDGET_MS) {
+        if (
+          (await this.ctx.storage.get<Job>("job"))?.state === "running" ||
+          this.active() !== version
+        )
+          return;
+        const missing = this.ctx.storage.sql
+          .exec<{ id: string; kind: string; text: string; hash: string; corpus: string }>(
+            `SELECT d.id, d.kind, d.text, d.hash, v.corpus
+             FROM vectors v
+             JOIN documents d ON d.version=? AND d.id=v.id AND d.hash=v.hash
+             WHERE v.complete=1 AND v.chunks>0
+               AND NOT EXISTS (SELECT 1 FROM vector_chunks vc WHERE vc.id=v.id AND vc.hash=v.hash)
+             LIMIT 64`,
+            version,
+          )
+          .toArray();
+        if (!missing.length) break;
+        const built = await Promise.all(
+          missing.map(async (doc) => {
+            const chunks = chunkDocument(doc.kind, doc.text);
+            const vids = await Promise.all(
+              chunks.map((_, i) => vectorId(doc.corpus, doc.id, doc.hash, i)),
+            );
+            return { doc, chunks, vids };
+          }),
+        );
+        this.ctx.storage.transactionSync(() => {
+          for (const { doc, chunks, vids } of built) {
+            if (!chunks.length) {
+              this.ctx.storage.sql.exec(
+                "UPDATE vectors SET chunks=0 WHERE id=? AND hash=?",
+                doc.id,
+                doc.hash,
+              );
+              continue;
+            }
+            for (let i = 0; i < chunks.length; i++) {
+              this.ctx.storage.sql.exec(
+                "INSERT OR REPLACE INTO vector_chunks (vid, id, hash, startLine, endLine) VALUES (?,?,?,?,?)",
+                vids[i],
+                doc.id,
+                doc.hash,
+                chunks[i].startLine,
+                chunks[i].endLine,
+              );
+            }
+          }
+        });
+        if (Date.now() - startedAt >= BUDGET_MS) {
+          await this.ctx.storage.setAlarm(Date.now() + 50);
           return;
         }
       }
@@ -1323,16 +1431,28 @@ export class Corpus extends DurableObject<Env> {
       if (current.length) groups.push(current);
 
       const indexBatch = async (docs: (IndexableDoc & { date: string })[]) => {
-        const counts = await indexDocuments(this.env, corpusName, docs, (prepared) => {
-          for (const doc of docs) {
-            this.ctx.storage.sql.exec(
-              "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
-              doc.id,
-              doc.hash,
-              prepared.get(doc.id) ?? 0,
-              corpusName,
-            );
-          }
+        const counts = await indexDocuments(this.env, corpusName, docs, (prepared, chunkRows) => {
+          this.ctx.storage.transactionSync(() => {
+            for (const doc of docs) {
+              this.ctx.storage.sql.exec(
+                "INSERT OR REPLACE INTO vectors (id, hash, chunks, corpus, complete) VALUES (?,?,?,?,0)",
+                doc.id,
+                doc.hash,
+                prepared.get(doc.id) ?? 0,
+                corpusName,
+              );
+            }
+            for (const c of chunkRows) {
+              this.ctx.storage.sql.exec(
+                "INSERT OR REPLACE INTO vector_chunks (vid, id, hash, startLine, endLine) VALUES (?,?,?,?,?)",
+                c.vid,
+                c.id,
+                c.hash,
+                c.startLine,
+                c.endLine,
+              );
+            }
+          });
           this.cachedIndexing = undefined;
         });
         for (const doc of docs) {
@@ -1752,19 +1872,70 @@ export class Corpus extends DurableObject<Env> {
     );
     return { indexed, eligible };
   }
-  resolveChunks(hits: ChunkHit[], filters: Filters = {}, lexicalQuery?: string) {
+  resolveChunks(
+    hits: (ChunkHit | VectorIdHit)[],
+    filters: Filters = {},
+    lexicalQuery?: string,
+    excludeId?: string,
+  ) {
     const pub = this.requireActivePub();
+    let resolvedHits: ChunkHit[];
+    let needsMetadataFallback = false;
+    if (hits.length && "vid" in hits[0]) {
+      const vidHits = (hits as VectorIdHit[]).slice(0, 100);
+      const rows = this.ctx.storage.sql
+        .exec<{ vid: string; id: string; hash: string; startLine: number; endLine: number }>(
+          "SELECT vid, id, hash, startLine, endLine FROM vector_chunks WHERE vid IN (SELECT value FROM json_each(?))",
+          JSON.stringify(vidHits.map((h) => h.vid)),
+        )
+        .toArray();
+      const byVid = new Map(rows.map((r) => [r.vid, r]));
+      resolvedHits = [];
+      for (const h of vidHits) {
+        const r = byVid.get(h.vid);
+        if (r && (!excludeId || r.id !== excludeId))
+          resolvedHits.push({
+            id: r.id,
+            hash: r.hash,
+            score: h.score,
+            startLine: r.startLine,
+            endLine: r.endLine,
+          });
+      }
+      if (!resolvedHits.length) {
+        const hasPendingChunks =
+          this.ctx.storage.sql
+            .exec(
+              `SELECT 1 FROM vectors v
+               JOIN documents d ON d.version=? AND d.id=v.id AND d.hash=v.hash
+               WHERE v.complete=1 AND v.chunks>0
+                 AND NOT EXISTS (SELECT 1 FROM vector_chunks vc WHERE vc.id=v.id AND vc.hash=v.hash)
+               LIMIT 1`,
+              pub.version,
+            )
+            .toArray().length > 0;
+        if (hasPendingChunks) needsMetadataFallback = true;
+      }
+    } else {
+      resolvedHits = excludeId
+        ? (hits as ChunkHit[]).filter((h) => h.id !== excludeId)
+        : (hits as ChunkHit[]);
+    }
     const res = resolveSearchChunks(
       this.ctx.storage.sql,
       pub.version,
       this.roleIndex(pub.version),
       this.hasLegacyFts(),
       this.indexingStats(pub.version),
-      hits,
+      resolvedHits,
       filters,
       lexicalQuery,
     );
-    return { ...res, ...this.freshness(pub.published) };
+    return {
+      ...res,
+      ...this.freshness(pub.published),
+      ...(needsMetadataFallback ? { needsMetadataFallback: true } : {}),
+    };
   }
   private routerEntries(corpusName: string, version: string): RouterEntry[] {
     const entries: RouterEntry[] = [];
@@ -1843,7 +2014,19 @@ export class Corpus extends DurableObject<Env> {
           )
           .toArray().length > 0
       : false;
-    if (!remaining && !hasSupersededVecs && routerVersion === version) return false;
+    const hasPendingChunks =
+      this.ctx.storage.sql
+        .exec(
+          `SELECT 1 FROM vectors v
+           JOIN documents d ON d.version=? AND d.id=v.id AND d.hash=v.hash
+           WHERE v.complete=1 AND v.chunks>0
+             AND NOT EXISTS (SELECT 1 FROM vector_chunks vc WHERE vc.id=v.id AND vc.hash=v.hash)
+           LIMIT 1`,
+          version,
+        )
+        .toArray().length > 0;
+    if (!remaining && !hasSupersededVecs && !hasPendingChunks && routerVersion === version)
+      return false;
     await this.ctx.storage.setAlarm(Date.now() + 250);
     return true;
   }

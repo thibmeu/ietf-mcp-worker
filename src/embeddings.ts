@@ -6,6 +6,7 @@ export const POOLING = "cls" as const;
 export const QUERY_PREFIX = "Represent this sentence for searching relevant passages: ";
 export const MAX_CHUNK_CHARS = 1200;
 export const MAX_TOPK = 50;
+export const MAX_TOPK_FAST = 100;
 export const EMBED_TIMEOUT_MS = 2500;
 export const SKIP_INDEX_KINDS = new Set([
   "people",
@@ -309,15 +310,24 @@ export async function indexCorpusRouter(
   return capped.length;
 }
 
+export type VectorChunkRow = {
+  vid: string;
+  id: string;
+  hash: string;
+  startLine: number;
+  endLine: number;
+};
+
 export async function indexDocuments(
   env: Env,
   corpus: string,
   docs: IndexableDoc[],
-  onPrepared?: (counts: Map<string, number>) => void,
+  onPrepared?: (counts: Map<string, number>, chunkRows: VectorChunkRow[]) => void,
 ): Promise<Map<string, number>> {
   const counts = new Map<string, number>();
   if (!env.VECTORS || !env.AI || env.EMBEDDINGS !== "on" || !docs.length) return counts;
   const entries: {
+    vid: string;
     doc: IndexableDoc;
     chunk: Chunk;
     index: number;
@@ -327,11 +337,19 @@ export async function indexDocuments(
     const chunks = chunkDocument(doc.kind, doc.text);
     counts.set(doc.id, chunks.length);
     const numDate = dateToNumber(doc.date);
+    const vids = await Promise.all(chunks.map((_, i) => vectorId(corpus, doc.id, doc.hash, i)));
     for (let i = 0; i < chunks.length; i++)
-      entries.push({ doc, chunk: chunks[i], index: i, numDate });
+      entries.push({ vid: vids[i], doc, chunk: chunks[i], index: i, numDate });
   }
-  // Persist intended chunk counts BEFORE the first Vectorize upsert so a mid-batch failure can still be swept.
-  onPrepared?.(counts);
+  const chunkRows: VectorChunkRow[] = entries.map((e) => ({
+    vid: e.vid,
+    id: e.doc.id,
+    hash: e.doc.hash,
+    startLine: e.chunk.startLine,
+    endLine: e.chunk.endLine,
+  }));
+  // Persist intended chunk counts & vid mappings BEFORE the first Vectorize upsert so mid-batch failures sweep cleanly.
+  onPrepared?.(counts, chunkRows);
   for (let start = 0; start < entries.length; start += 32) {
     const batch = entries.slice(start, start + 32);
     const values = await embed(
@@ -339,21 +357,19 @@ export async function indexDocuments(
       batch.map((e) => e.chunk.text),
     );
     await env.VECTORS.upsert(
-      await Promise.all(
-        batch.map(async (e, i) => ({
-          id: await vectorId(corpus, e.doc.id, e.doc.hash, e.index),
-          namespace: corpus,
-          values: values[i],
-          metadata: {
-            document: e.doc.id,
-            hash: e.doc.hash,
-            kind: e.doc.kind,
-            startLine: e.chunk.startLine,
-            endLine: e.chunk.endLine,
-            ...(e.numDate !== undefined ? { date: e.numDate } : {}),
-          },
-        })),
-      ),
+      batch.map((e, i) => ({
+        id: e.vid,
+        namespace: corpus,
+        values: values[i],
+        metadata: {
+          document: e.doc.id,
+          hash: e.doc.hash,
+          kind: e.doc.kind,
+          startLine: e.chunk.startLine,
+          endLine: e.chunk.endLine,
+          ...(e.numDate !== undefined ? { date: e.numDate } : {}),
+        },
+      })),
     );
   }
   return counts;
