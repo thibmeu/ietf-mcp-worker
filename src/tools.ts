@@ -1894,7 +1894,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       let fallbackReason: string | undefined;
       if (env.AI && env.VECTORS && env.EMBEDDINGS === "on") {
         try {
-          const vector = await embedQuery(env, a.query);
+          const vector = await embedQuery(env, a.query, 5000);
           const matches = await withTimeout(
             env.VECTORS.query(vector, {
               namespace: ROUTER_NAMESPACE,
