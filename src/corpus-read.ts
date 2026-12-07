@@ -34,6 +34,7 @@ export type RoleIndex = {
   byKey: Map<string, { roles: string[]; affiliation?: string }>;
   exactAuthors: { author: string; roles: string[] }[];
   hasMetadataRole: boolean;
+  supersededDrafts: Set<string>;
 };
 
 export type ChunkHit = {
@@ -212,6 +213,7 @@ function searchGroupKey(
   row: { id: string; kind: string; thread?: string },
   filters: Filters,
 ): string {
+  if (filters.group_by === "file") return row.id;
   if (!filters.file && row.kind === "drafts") return row.id.replace(/-\d{2}$/, "");
   if (
     !filters.thread &&
@@ -397,12 +399,39 @@ export function buildRoleIndex(sql: SqlStorage, version: string): RoleIndex {
   const hasMetadataRole =
     sql
       .exec(
-        `SELECT 1 FROM documents WHERE version=? AND instr(metadata, '"role":')>0 LIMIT 1`,
+        `SELECT 1 FROM documents WHERE version=? AND (instr(metadata, '"role":')>0 OR instr(metadata, '"roles":')>0) LIMIT 1`,
         version,
       )
       .toArray().length > 0;
 
-  return { version, leadership, seedPeople, byKey, exactAuthors, hasMetadataRole };
+  const latestByStem = new Map<string, { rev: number; id: string }>();
+  const draftRevs: { id: string; stem: string; rev: number }[] = [];
+  for (const { id } of sql
+    .exec<{ id: string }>("SELECT id FROM documents WHERE version=? AND kind='drafts'", version)
+    .toArray()) {
+    const m = /^(.*)-(\d{2})$/.exec(id);
+    if (!m) continue;
+    const stem = m[1];
+    const rev = Number(m[2]);
+    draftRevs.push({ id, stem, rev });
+    const cur = latestByStem.get(stem);
+    if (!cur || rev > cur.rev) latestByStem.set(stem, { rev, id });
+  }
+  const supersededDrafts = new Set<string>();
+  for (const d of draftRevs) {
+    const latest = latestByStem.get(d.stem);
+    if (latest && d.rev < latest.rev) supersededDrafts.add(d.id);
+  }
+
+  return {
+    version,
+    leadership,
+    seedPeople,
+    byKey,
+    exactAuthors,
+    hasMetadataRole,
+    supersededDrafts,
+  };
 }
 
 export function lookupRoles(idx: RoleIndex, author: string, metadata?: Record<string, unknown>) {
@@ -474,6 +503,10 @@ export function whereWithRole(idx: RoleIndex, filters: Filters, prefix = "") {
   if (idx.hasMetadataRole) {
     parts.push(`instr(lower(coalesce(json_extract(${prefix}metadata,'$.role'),'')), ?)>0`);
     bindings.push(needle);
+    parts.push(
+      `(json_type(${prefix}metadata,'$.roles')='array' AND EXISTS (SELECT 1 FROM json_each(${prefix}metadata,'$.roles') WHERE instr(lower(value), ?)>0))`,
+    );
+    bindings.push(needle);
   }
   parts.push(
     `(${prefix}labels != '[]' AND EXISTS (SELECT 1 FROM json_each(${prefix}labels) WHERE instr(lower(value), ?)>0))`,
@@ -493,6 +526,14 @@ export function queryDocs(
   chars?: number,
 ) {
   const clause = whereWithRole(idx, filters);
+  const hideSuperseded =
+    filters.include_old_revisions === false &&
+    !filters.file &&
+    idx.supersededDrafts.size > 0 &&
+    idx.supersededDrafts.size <= 500;
+  const supIds = hideSuperseded ? [...idx.supersededDrafts] : [];
+  const supSql = supIds.length ? ` AND id NOT IN (${supIds.map(() => "?").join(",")})` : "";
+  const extraBindings = [...clause.bindings, ...supIds];
   const limit = Math.max(1, Math.min(200, filters.limit ?? 50));
   const offset = Math.max(0, Math.min(MAX_OFFSET, filters.offset ?? 0));
   const order = filters.sort === "recent" ? "date DESC, id DESC" : "date, id";
@@ -505,10 +546,10 @@ export function queryDocs(
     const rows = sql
       .exec<Stored & { partial: number }>(
         `SELECT version,id,kind,title,${textExpr},url,date,author,thread,replyTo,state,labels,metadata,hash
-         FROM documents WHERE version=?${clause.sql} ORDER BY ${order} LIMIT ? OFFSET ?`,
+         FROM documents WHERE version=?${clause.sql}${supSql} ORDER BY ${order} LIMIT ? OFFSET ?`,
         ...(cap === 0 ? [] : [cap, cap]),
         version,
-        ...clause.bindings,
+        ...extraBindings,
         limit + 1,
         offset,
       )
@@ -523,9 +564,9 @@ export function queryDocs(
   }
   const rows = sql
     .exec<Stored>(
-      `SELECT * FROM documents WHERE version=?${clause.sql} ORDER BY ${order} LIMIT ? OFFSET ?`,
+      `SELECT * FROM documents WHERE version=?${clause.sql}${supSql} ORDER BY ${order} LIMIT ? OFFSET ?`,
       version,
-      ...clause.bindings,
+      ...extraBindings,
       limit + 1,
       offset,
     )
@@ -561,17 +602,27 @@ export function grepDocs(
   const preSql = likeExpr ? " AND text LIKE ? ESCAPE '\\'" : "";
   const preBind = likeExpr ? [likeExpr] : [];
   const rows = sql
-    .exec<{ id: string; url: string; excerpt: string; hits: number }>(
-      `SELECT id, url, substr(text, max(1, pos - 150), ?) excerpt, count(*) OVER() hits
+    .exec<{
+      id: string;
+      kind: string;
+      url: string;
+      title: string;
+      date: string;
+      author: string;
+      metadata: string;
+      excerpt: string;
+      hits: number;
+    }>(
+      `SELECT id, kind, url, title, date, author, metadata, substr(text, max(1, pos - 120), ?) excerpt, count(*) OVER() hits
        FROM (
-         SELECT id, url, text, date, instr(lower(text), ?) pos
+         SELECT id, kind, url, title, date, author, metadata, text, instr(lower(text), ?) pos
          FROM documents
          WHERE version=?${base.sql}${preSql}
        )
        WHERE pos > 0
        ORDER BY date, id
        LIMIT ? OFFSET ?`,
-      needle.length + 450,
+      needle.length + 240,
       needle,
       version,
       ...base.bindings,
@@ -599,7 +650,22 @@ export function grepDocs(
     matches,
     version,
     ...continuation(rows.length > limit, offset + limit),
-    items: rows.slice(0, limit).map(({ id, url, excerpt }) => ({ id, url, excerpt })),
+    items: rows.slice(0, limit).map(({ id, kind, url, title, date, author, metadata, excerpt }) => {
+      const meta = metadata ? (JSON.parse(metadata) as Record<string, unknown>) : undefined;
+      const { roles, affiliation } = ["threads", "issues", "pulls", "people"].includes(kind)
+        ? lookupRoles(idx, kind === "people" ? title : author, meta)
+        : { roles: [], affiliation: undefined };
+      return {
+        id,
+        url,
+        ...(title ? { title } : {}),
+        ...(date ? { date } : {}),
+        ...(author ? { author } : {}),
+        ...(roles.length ? { roles } : {}),
+        ...(affiliation ? { affiliation } : {}),
+        excerpt,
+      };
+    }),
   };
 }
 
@@ -641,8 +707,10 @@ export function scanDocs(
     (scanned === 0 || Date.now() - startedAt < MAX_MS)
   ) {
     const rows = sql
-      .exec<Pick<Stored, "id" | "url" | "title" | "date" | "text">>(
-        `SELECT id,url,title,date,text FROM documents WHERE version=?${base.sql} ORDER BY date,id LIMIT ? OFFSET ?`,
+      .exec<
+        Pick<Stored, "id" | "kind" | "url" | "title" | "date" | "author" | "metadata" | "text">
+      >(
+        `SELECT id,kind,url,title,date,author,metadata,text FROM documents WHERE version=?${base.sql} ORDER BY date,id LIMIT ? OFFSET ?`,
         version,
         ...base.bindings,
         BATCH,
@@ -657,7 +725,8 @@ export function scanDocs(
       const m = re.matcher(d.text);
       const hits: { line: number; text: string }[] = [];
       let line = 1,
-        counted = 0;
+        counted = 0,
+        lastHitLine = 0;
       while (hits.length < 5 && m.find()) {
         const start = m.start();
         for (
@@ -668,22 +737,44 @@ export function scanDocs(
           line++;
           counted = i + 1;
         }
+        if (line === lastHitLine) continue;
+        lastHitLine = line;
         const from = d.text.lastIndexOf("\n", start - 1) + 1;
         const end = d.text.indexOf("\n", m.end());
         hits.push({
           line,
-          text: d.text.slice(from, Math.min(end < 0 ? d.text.length : end, from + 400)),
+          text: d.text.slice(from, Math.min(end < 0 ? d.text.length : end, from + 300)),
         });
       }
       if (hits.length) {
-        items.push({ id: d.id, url: d.url, title: d.title, date: d.date, hits });
+        const meta = d.metadata ? (JSON.parse(d.metadata) as Record<string, unknown>) : undefined;
+        const { roles, affiliation } = ["threads", "issues", "pulls", "people"].includes(d.kind)
+          ? lookupRoles(idx, d.kind === "people" ? d.title : d.author, meta)
+          : { roles: [], affiliation: undefined };
+        items.push({
+          id: d.id,
+          url: d.url,
+          title: d.title,
+          date: d.date,
+          ...(d.author ? { author: d.author } : {}),
+          ...(roles.length ? { roles } : {}),
+          ...(affiliation ? { affiliation } : {}),
+          hits,
+        });
         if (items.length >= maxMatches) break scanLoop;
       }
     }
     if (rows.length < BATCH) break;
   }
   const next = offset + scanned;
-  return { items, scanned, total, ...continuation(next < total, next), version };
+  return {
+    items,
+    matches: items.length,
+    scanned,
+    total,
+    ...continuation(next < total, next),
+    version,
+  };
 }
 
 export function listLabels(sql: SqlStorage, version: string, filters: Filters = {}) {
@@ -1090,9 +1181,11 @@ export function searchDocs(
     threadHits?: number;
     allTerms?: boolean;
   };
+  const hideOldDrafts = !filters.include_old_revisions && !filters.file;
   const byGroup = new Map<string, { item: SearchItem; count: number }>();
   const items: SearchItem[] = [];
   for (const row of rows) {
+    if (hideOldDrafts && row.kind === "drafts" && idx.supersededDrafts.has(row.id)) continue;
     const key = searchGroupKey(row, filters);
     const existing = byGroup.get(key);
     if (existing) {
@@ -1177,10 +1270,12 @@ export function resolveSearchChunks(
     partial?: boolean;
     threadHits?: number;
   };
+  const hideOldDrafts = !filters.include_old_revisions && !filters.file;
   const semById = new Map<string, ResolvedItem>();
   for (const hit of capped) {
     const row = byId.get(hit.id);
     if (!row || row.hash !== hit.hash || semById.has(row.id)) continue;
+    if (hideOldDrafts && row.kind === "drafts" && idx.supersededDrafts.has(row.id)) continue;
     const startLine = Math.max(1, Math.floor(hit.startLine || 1));
     const endLine = Math.max(startLine, Math.floor(hit.endLine || startLine));
     const win = windowText(row.text, startLine, endLine - startLine + 1);

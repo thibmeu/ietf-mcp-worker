@@ -1188,7 +1188,17 @@ async function seedPublished(
   state: DurableObjectState,
   corpus: string,
   version: string,
-  docs: { id: string; kind: string; text: string; date: string }[],
+  docs: {
+    id: string;
+    kind: string;
+    text: string;
+    date: string;
+    title?: string;
+    url?: string;
+    author?: string;
+    thread?: string;
+    metadata?: Record<string, unknown>;
+  }[],
 ) {
   state.storage.sql.exec(
     "CREATE TABLE IF NOT EXISTS publication (version TEXT PRIMARY KEY, published TEXT)",
@@ -1210,29 +1220,30 @@ async function seedPublished(
   state.storage.sql.exec("DELETE FROM documents");
   for (const d of docs) {
     const h = await sha256(new TextEncoder().encode(d.text));
+    const title = d.title ?? d.id;
     const row = state.storage.sql
       .exec<{ rowid: number }>(
         "INSERT INTO documents VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING rowid",
         version,
         d.id,
         d.kind,
-        d.id,
+        title,
         d.text,
-        `https://example.org/${d.id}`,
+        d.url ?? `https://example.org/${d.id}`,
         d.date,
-        "Alice",
-        "",
+        d.author ?? "Alice",
+        d.thread ?? "",
         "",
         "",
         "[]",
-        "{}",
+        JSON.stringify(d.metadata ?? {}),
         h,
       )
       .one();
     state.storage.sql.exec(
       "INSERT INTO search_fts(rowid, title, text) VALUES (?,?,?)",
       row.rowid,
-      d.id,
+      title,
       d.text,
     );
   }
@@ -4272,5 +4283,135 @@ describe("audit hardening", () => {
     expect((await corpusClient(env, "stale-6h").status()).job?.state).toBe("running");
     expect((await corpusClient(env, "fresh-6h").status()).job?.state).toBe("done");
     await corpusClient(env, "stale-6h").stop();
+
+    // Role filtering via metadata.roles, grep_corpus roles + line dedup, GitHub metadata compaction,
+    // superseded draft hiding, group_by='file', and structured bounded() truncation.
+    const fixStub = env.CORPUS.get(env.CORPUS.idFromName("minor-fixes-wg"));
+    await runInDurableObject(fixStub, async (_i, s) => {
+      await seedPublished(s, "minor-fixes-wg", "v-fix", [
+        {
+          id: "issues/org/repo/144/comments/1",
+          kind: "issues",
+          title: "Comment on #144",
+          text: "WBA consensus in the room was boolean",
+          url: "https://github.com/org/repo/issues/144#issuecomment-1",
+          date: "2026-11-18T00:53:46Z",
+          author: "chairhandle",
+          thread: "issues/org/repo/144",
+          metadata: {
+            roles: ["Chair"],
+            author_association: "MEMBER",
+            user: { login: "chairhandle", avatar_url: "https://avatars/x" },
+            reactions: { total_count: 1 },
+            body: "WBA consensus in the room was boolean",
+          },
+        },
+        {
+          id: "issues/org/repo/144/comments/2",
+          kind: "issues",
+          title: "Comment on #144",
+          text: "Second message about boolean consensus",
+          url: "https://github.com/org/repo/issues/144#issuecomment-2",
+          date: "2026-11-18T01:00:00Z",
+          author: "participant",
+          thread: "issues/org/repo/144",
+        },
+        {
+          id: "drafts/draft-test-proto-00",
+          kind: "drafts",
+          title: "Proto 00",
+          text: "uniqueolddrafttoken protocol overview",
+          url: "https://datatracker.ietf.org/doc/draft-test-proto/00/",
+          date: "2026-01-01",
+        },
+        {
+          id: "drafts/draft-test-proto-01",
+          kind: "drafts",
+          title: "Proto 01",
+          text: "uniqueolddrafttoken updated protocol overview",
+          url: "https://datatracker.ietf.org/doc/draft-test-proto/01/",
+          date: "2026-06-01",
+        },
+      ]);
+    });
+    const d = definitions(env);
+    const reGrep = (await invoke(d, "grep_corpus", {
+      corpus: "minor-fixes-wg",
+      pattern: ".",
+      regex: true,
+      role: "Chair",
+      kind: "issues",
+    })) as any;
+    expect(reGrep.matches).toBe(1);
+    expect(reGrep.items[0].roles).toEqual(["Chair"]);
+    expect(reGrep.items[0].author).toBe("chairhandle");
+    expect(reGrep.items[0].hits).toHaveLength(1);
+
+    const litGrep = (await invoke(d, "grep_corpus", {
+      corpus: "minor-fixes-wg",
+      pattern: "consensus",
+      role: "Chair",
+      kind: "issues",
+    })) as any;
+    expect(litGrep.matches).toBe(1);
+    expect(litGrep.items[0].roles).toEqual(["Chair"]);
+
+    const commentDoc = (await invoke(d, "read_file_section", {
+      corpus: "minor-fixes-wg",
+      id: "issues/org/repo/144/comments/1",
+    })) as any;
+    expect(commentDoc.metadata.user).toBeUndefined();
+    expect(commentDoc.metadata.reactions).toBeUndefined();
+    expect(commentDoc.metadata.body).toBeUndefined();
+    expect(commentDoc.metadata.author_association).toBe("MEMBER");
+
+    const latestOnly = (await invoke(d, "search_corpus", {
+      corpus: "minor-fixes-wg",
+      query: "uniqueolddrafttoken",
+      kind: "drafts",
+    })) as any;
+    expect(latestOnly.items.map((x: any) => x.id)).toEqual(["drafts/draft-test-proto-01"]);
+
+    const withOld = (await invoke(d, "search_corpus", {
+      corpus: "minor-fixes-wg",
+      query: "uniqueolddrafttoken",
+      kind: "drafts",
+      group_by: "file",
+      include_old_revisions: true,
+    })) as any;
+    expect(withOld.items.map((x: any) => x.id).sort()).toEqual([
+      "drafts/draft-test-proto-00",
+      "drafts/draft-test-proto-01",
+    ]);
+
+    const byFile = (await invoke(d, "search_corpus", {
+      corpus: "minor-fixes-wg",
+      query: "boolean consensus",
+      kind: "issues",
+      group_by: "file",
+    })) as any;
+    expect(byFile.items).toHaveLength(2);
+
+    const digestLatest = (await invoke(d, "read_digest", {
+      corpus: "minor-fixes-wg",
+      kind: "drafts",
+    })) as any;
+    expect(digestLatest.items.map((x: any) => x.id)).toEqual(["drafts/draft-test-proto-01"]);
+
+    // bounded() preserves top-level matches/scanned metadata when trimming oversized items[].
+    const { bounded } = await import("../src/worker");
+    const trimmed = bounded(
+      {
+        matches: 50,
+        scanned: 200,
+        items: Array.from({ length: 50 }, (_, i) => ({ id: `doc/${i}`, text: "x".repeat(600) })),
+      },
+      4000,
+    ) as any;
+    expect(trimmed.matches).toBe(50);
+    expect(trimmed.scanned).toBe(200);
+    expect(trimmed.partial).toBe(true);
+    expect(trimmed.items.length).toBeGreaterThan(0);
+    expect(trimmed.items.length).toBeLessThan(50);
   });
 });

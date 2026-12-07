@@ -23,7 +23,7 @@ export interface EvalHost {
 
 const MEMORY_LIMIT = 16 * 1024 * 1024;
 const STACK_LIMIT = 512 * 1024;
-const TIMEOUT_MS = 10_000;
+const TIMEOUT_MS = 25_000;
 const MAX_LOGS = 200;
 const MAX_LOG_LINE = 2_000;
 const MAX_LOG_CHARS = 32_000;

@@ -107,6 +107,8 @@ export type Filters = {
   sort?: "recent" | "oldest" | "messages" | "participants";
   min_messages?: number;
   include_thread?: boolean;
+  group_by?: "thread" | "file";
+  include_old_revisions?: boolean;
 };
 export type Job = {
   id: string;

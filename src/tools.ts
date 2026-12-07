@@ -286,6 +286,48 @@ function localDate(iso: string, timeZone: string): string | undefined {
   const get = (t: string) => parts.find((p) => p.type === t)?.value;
   return `${get("year")}-${get("month")}-${get("day")}`;
 }
+const GH_BLOAT_KEYS = new Set([
+  "user",
+  "reactions",
+  "body",
+  "node_id",
+  "url",
+  "html_url",
+  "issue_url",
+  "comments_url",
+  "events_url",
+  "labels_url",
+  "repository_url",
+  "timeline_url",
+  "pull_request_url",
+  "performed_via_github_app",
+  "pull_request",
+  "sub_issues_summary",
+  "issue_dependencies_summary",
+  "head",
+  "base",
+  "_links",
+  "assignee",
+  "assignees",
+  "requested_reviewers",
+  "requested_teams",
+  "milestone",
+  "active_lock_reason",
+  "closed_by",
+]);
+
+function compactMetadata(kind: unknown, metadata: unknown): Record<string, unknown> | undefined {
+  if (!metadata || typeof metadata !== "object" || Array.isArray(metadata)) return undefined;
+  const obj = metadata as Record<string, unknown>;
+  if (kind !== "issues" && kind !== "pulls") return obj;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (GH_BLOAT_KEYS.has(k) || v === null || v === undefined || v === "") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function renderDocument(
   d: { id: string; url: string; version?: string; text: string } & Record<string, unknown>,
   args: { start: number; lines: number; section?: string },
@@ -315,7 +357,12 @@ function renderDocument(
       ),
     };
   }
-  return { ...d, ...windowText(d.text, args.start, args.lines) };
+  const metadata = compactMetadata(d.kind, d.metadata);
+  return {
+    ...d,
+    ...(metadata !== undefined ? { metadata } : {}),
+    ...windowText(d.text, args.start, args.lines),
+  };
 }
 
 export function definitions(env: Env, operator = false): Record<string, Definition> {
@@ -524,7 +571,12 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     const hasPostFilter = Boolean(
       a.author || a.contains || a.state || a.label || a.person || a.role || a.replyTo || a.thread,
     );
-    const topK = hasPostFilter ? MAX_TOPK : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
+    const topK =
+      filter && hasPostFilter
+        ? 30
+        : hasPostFilter
+          ? MAX_TOPK
+          : Math.min(MAX_TOPK, Math.max(a.limit * 3, 15));
     let matches: VectorizeMatches;
     try {
       matches = await withTimeout(
@@ -534,7 +586,7 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
           returnMetadata: "all",
           ...(filter ? { filter } : {}),
         }),
-        Math.max(EMBED_TIMEOUT_MS, 4000),
+        Math.max(EMBED_TIMEOUT_MS, 7000),
       );
     } catch {
       return lexicalFallback(
@@ -674,10 +726,11 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
     },
     read_digest: {
       description:
-        "Structured catalogue of issues, pulls, threads (grouped into threads with message/participant counts), people (with roles and affiliations), meetings, ballots or timeline. Supports role filter (e.g. 'Chair', 'Editor'), sort (recent/oldest; plus messages/participants for threads), and min_messages for threads.",
+        "Structured catalogue of issues, pulls, drafts (latest revision per draft by default), threads (grouped into threads with message/participant counts), people (with roles and affiliations), meetings, ballots or timeline. Supports role filter (e.g. 'Chair', 'Editor'), sort (recent/oldest; plus messages/participants for threads), min_messages for threads, and include_old_revisions for drafts.",
       schema: selection.extend({
         sort: z.enum(["recent", "oldest", "messages", "participants"]).optional(),
         min_messages: z.number().int().min(1).max(10000).optional(),
+        include_old_revisions: z.boolean().optional(),
       }),
       run: async (a) => {
         if (a.kind === "threads") return stub(a.corpus).threads(a);
@@ -686,18 +739,26 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
             "min_messages and messages/participants sort apply only when kind='threads'",
           );
         if (a.kind === "people") return stub(a.corpus).people(a);
-        const page = await stub(a.corpus).query(a, 0);
+        const queryArgs =
+          a.kind === "drafts" && a.include_old_revisions === undefined
+            ? { ...a, include_old_revisions: false }
+            : a;
+        const page = await stub(a.corpus).query(queryArgs, 0);
         return {
           ...page,
           items: page.items.map((item) => {
             const {
               text: _t,
               partial: _p,
+              metadata,
               ...d
             } = item as typeof item & {
               partial?: boolean;
+              metadata?: Record<string, unknown>;
             };
-            return d;
+            if (d.kind === "drafts") return d;
+            const clean = compactMetadata(d.kind, metadata);
+            return clean && Object.keys(clean).length ? { ...d, metadata: clean } : d;
           }),
         };
       },
@@ -1542,12 +1603,14 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
   };
   defs.search_corpus = {
     description:
-      "Semantic passage search using shared Workers AI embeddings and Vectorize (with explicit lexical fallback). Pass either corpus (single corpus) or corpora (array of up to 10 corpora for one score-merged ranking tagged with corpus). Use sort='date' for chronological topic progression. Returned url is for user citations only — use read_file_section(corpus, id) to read full clean text.",
+      "Semantic passage search using shared Workers AI embeddings and Vectorize (with explicit lexical fallback). Pass either corpus (single corpus) or corpora (array of up to 10 corpora for one score-merged ranking tagged with corpus). Hides superseded older draft revisions by default (set include_old_revisions=true to include them); group_by='thread' (default) collapses messages per thread/issue while group_by='file' keeps one hit per document. Use sort='date' for chronological progression.",
     schema: selection.omit({ corpus: true, file: true, offset: true }).extend({
       corpus: Name.optional(),
       corpora: z.array(Name).min(1).max(10).optional(),
       query: text,
       sort: z.enum(["relevance", "date"]).optional(),
+      group_by: z.enum(["thread", "file"]).optional(),
+      include_old_revisions: z.boolean().optional(),
     }),
     run: async (a) => {
       const { sort, corpora, corpus: singleCorpus, ...rest } = a;
@@ -1839,9 +1902,9 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       const c = stub(a.corpus);
       const root = await c.get(a.id);
       const thread = root?.thread || a.id;
-      const RECORD_CAP = 3000;
-      const BUDGET = 60000;
-      const PAGE_SIZE = 25;
+      const RECORD_CAP = 2000;
+      const BUDGET = 28000;
+      const PAGE_SIZE = 50;
       const seen = new Set<string>();
       const collected: {
         id: string;
@@ -1866,16 +1929,13 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       }
       let offset = 0;
       let morePages = false;
-      let budgetChars = collected.reduce(
-        (n, d) => n + d.date.length + d.author.length + d.title.length + d.text.length + 12,
-        0,
-      );
-      while (true) {
+      const MAX_RECORDS = 150;
+      while (collected.length < MAX_RECORDS) {
         const page = await c.query({ thread, limit: PAGE_SIZE, offset }, RECORD_CAP);
         for (const d of page.items) {
           if (seen.has(d.id)) continue;
           seen.add(d.id);
-          const item = {
+          collected.push({
             id: d.id,
             date: d.date,
             author: d.author,
@@ -1883,13 +1943,10 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
             text: d.text,
             url: d.url,
             partial: Boolean((d as { partial?: boolean }).partial),
-          };
-          collected.push(item);
-          budgetChars +=
-            item.date.length + item.author.length + item.title.length + item.text.length + 12;
+          });
         }
         if (page.nextOffset === null) break;
-        if (budgetChars >= BUDGET) {
+        if (collected.length >= MAX_RECORDS) {
           morePages = true;
           break;
         }
@@ -1897,12 +1954,45 @@ export function definitions(env: Env, operator = false): Record<string, Definiti
       }
       const records = collected.sort((x, y) => x.date.localeCompare(y.date));
       if (!records.length) throw new UserError("Record not found");
+      const formatted = records.map((d, i) => ({
+        i,
+        d,
+        part: `[${i + 1}] ${d.date} ${d.author}\n${d.title}\n${d.text}\n\n`,
+      }));
+      const totalChars = formatted.reduce((n, f) => n + f.part.length, 0);
+      let picked: typeof formatted;
+      if (totalChars <= BUDGET) {
+        picked = formatted;
+      } else {
+        // For long threads, keep opening context (~60%) plus most recent messages (~40%).
+        const headBudget = Math.floor(BUDGET * 0.6);
+        const head: typeof formatted = [];
+        let used = 0;
+        for (const f of formatted) {
+          if (used + f.part.length > headBudget && head.length > 0) break;
+          head.push(f);
+          used += f.part.length;
+        }
+        const tail: typeof formatted = [];
+        let tailUsed = 0;
+        const tailBudget = BUDGET - used - 64;
+        for (let idx = formatted.length - 1; idx >= head.length; idx--) {
+          const f = formatted[idx];
+          if (tailUsed + f.part.length > tailBudget) break;
+          tail.push(f);
+          tailUsed += f.part.length;
+        }
+        tail.reverse();
+        picked = [...head, ...tail];
+      }
       let transcript = "";
       let recordTruncated = false;
       const sources = [];
-      for (const [i, d] of records.entries()) {
-        const part = `[${i + 1}] ${d.date} ${d.author}\n${d.title}\n${d.text}\n\n`;
-        if (transcript.length + part.length > BUDGET) break;
+      let prevIdx = -1;
+      for (const { i, d, part } of picked) {
+        if (prevIdx >= 0 && i > prevIdx + 1)
+          transcript += `[... ${i - prevIdx - 1} middle messages omitted ...]\n\n`;
+        prevIdx = i;
         transcript += part;
         if (d.partial) recordTruncated = true;
         sources.push({ n: i + 1, id: d.id, url: d.url, date: d.date });

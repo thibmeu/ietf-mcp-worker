@@ -175,13 +175,37 @@ export function bounded(value: unknown, limit = 24000) {
           excerpt: value.slice(0, excerptLimit),
         });
   const json = JSON.stringify(value ?? null);
-  return json.length <= limit
-    ? (value ?? null)
-    : {
-        partial: true,
-        reason: `Output exceeded ${label} characters; select fewer fields or a smaller page in code.`,
-        excerpt: json.slice(0, excerptLimit),
-      };
+  if (json.length <= limit) return value ?? null;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if (Array.isArray(obj.items) && obj.items.length > 0) {
+      let lo = 0;
+      let hi = obj.items.length - 1;
+      let best: Record<string, unknown> | undefined;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const candidate: Record<string, unknown> = {
+          ...obj,
+          items: obj.items.slice(0, mid),
+          partial: true,
+          truncatedItems: obj.items.length - mid,
+          reason: `Output exceeded ${label} characters; returned first ${mid} of ${obj.items.length} items (pass a smaller limit or narrower filters).`,
+        };
+        if (JSON.stringify(candidate).length <= limit) {
+          best = candidate;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (best) return best;
+    }
+  }
+  return {
+    partial: true,
+    reason: `Output exceeded ${label} characters; select fewer fields or a smaller page in code.`,
+    excerpt: json.slice(0, excerptLimit),
+  };
 }
 const result = (value: unknown, limit = 24000) => {
   const out = bounded(value, limit);

@@ -538,6 +538,25 @@ export async function processTask(
         /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\//i.exec(String(row.html_url ?? ""))?.[1] ||
         String(task.data!.repo);
       const id = `${kind}/${repo}/${row.number}`;
+      const compactGh = (r: Row) => {
+        const out: Record<string, any> = {};
+        for (const k of [
+          "number",
+          "author_association",
+          "state_reason",
+          "comments",
+          "draft",
+          "merged",
+          "merged_at",
+          "minimized",
+          "in_reply_to_id",
+          "path",
+          "line",
+        ]) {
+          if (r[k] !== undefined && r[k] !== null && r[k] !== "") out[k] = r[k];
+        }
+        return out;
+      };
       docs.push({
         id,
         kind,
@@ -548,29 +567,53 @@ export async function processTask(
         author: row.user?.login,
         state: row.state,
         labels: row.labels?.map((x: Row) => x.name),
-        metadata: row,
+        metadata: compactGh(row),
       });
       if (row.comments)
         tasks.push({
           type: "comments",
           url: `${row.comments_url}?per_page=100&page=1`,
-          data: { parent: id, kind },
+          data: { parent: id, kind, parentTitle: title },
         });
-      if (row.pull_request) tasks.push({ type: "pull", url: row.pull_request.url, data: { id } });
+      if (row.pull_request)
+        tasks.push({ type: "pull", url: row.pull_request.url, data: { id, parentTitle: title } });
     } else if (task.type === "comments") {
       const sub = String(task.data!.sub ?? "comments");
+      const parentTitle = typeof task.data!.parentTitle === "string" ? task.data!.parentTitle : "";
+      const commentMeta: Record<string, any> = {};
+      for (const k of ["author_association", "minimized", "in_reply_to_id", "path", "line"]) {
+        if (row[k] !== undefined && row[k] !== null && row[k] !== "") commentMeta[k] = row[k];
+      }
       docs.push({
         id: `${task.data!.parent}/${sub}/${row.id}`,
         kind: String(task.data!.kind),
-        title: `${sub === "reviews" ? "Review" : "Comment"} on ${task.data!.parent}`,
+        title: parentTitle
+          ? `${sub === "reviews" ? "Review" : "Comment"} on ${task.data!.parent}: ${parentTitle}`
+          : `${sub === "reviews" ? "Review" : "Comment"} on ${task.data!.parent}`,
         text: row.body || (row.state ? `[${row.state}]` : ""),
         url: row.html_url,
         date: row.submitted_at ?? row.created_at,
         author: row.user?.login,
         thread: String(task.data!.parent),
-        metadata: row,
+        metadata: commentMeta,
       });
     } else if (task.type === "pull") {
+      const parentTitle =
+        typeof task.data!.parentTitle === "string" ? task.data!.parentTitle : title;
+      const pullMeta: Record<string, any> = {};
+      for (const k of [
+        "number",
+        "author_association",
+        "draft",
+        "merged",
+        "merged_at",
+        "commits",
+        "additions",
+        "deletions",
+        "changed_files",
+      ]) {
+        if (row[k] !== undefined && row[k] !== null && row[k] !== "") pullMeta[k] = row[k];
+      }
       docs.push({
         id: `${task.data!.id}/details`,
         kind: "pulls",
@@ -580,13 +623,13 @@ export async function processTask(
         date: row.updated_at,
         author: row.user?.login,
         state: row.state,
-        metadata: row,
+        metadata: pullMeta,
       });
       tasks.push(
         {
           type: "comments",
           url: `${row.url}/reviews?per_page=100&page=1`,
-          data: { parent: task.data!.id, kind: "pulls", sub: "reviews" },
+          data: { parent: task.data!.id, kind: "pulls", sub: "reviews", parentTitle },
         },
         {
           type: "comments",
@@ -595,6 +638,7 @@ export async function processTask(
             parent: task.data!.id,
             kind: "pulls",
             sub: "review-comments",
+            parentTitle,
           },
         },
       );
