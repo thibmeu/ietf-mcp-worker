@@ -1999,6 +1999,11 @@ describe("audit hardening", () => {
     expect(css.headers.get("etag")).toMatch(/^"[0-9a-f]{8}-\d+"$/);
     expect(await css.text()).toContain("JetBrains Mono");
 
+    const js = await worker.fetch(new Request("https://test/copy.js"), env);
+    expect(js.status).toBe(200);
+    expect(js.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
+    expect(await js.text()).toContain("clipboard");
+
     const headLanding = await worker.fetch(new Request("https://test/", { method: "HEAD" }), env);
     expect(headLanding.status).toBe(200);
     expect(headLanding.headers.get("etag")).toBe(etag);
@@ -2105,7 +2110,7 @@ describe("audit hardening", () => {
 
     // Observatory security headers and HTTP -> HTTPS 301 redirect (preserving localhost).
     expect(landing.headers.get("content-security-policy")).toBe(
-      "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'",
+      "default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'",
     );
     expect(health.headers.get("content-security-policy")).toBe(
       "default-src 'none'; frame-ancestors 'none'",

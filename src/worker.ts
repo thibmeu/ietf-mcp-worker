@@ -7,7 +7,7 @@ import type { EvalOutcome } from "./eval-worker";
 import { corpusClient, type Env } from "./env";
 import { finalize, HTML_CSP, isOperator, problemResponse, readBoundedBody } from "./http";
 import { definitions, discover, invoke, type Definition } from "./tools";
-import { LANDING_CSS, LANDING_HTML, LANDING_MD } from "./landing";
+import { COPY_JS, LANDING_CSS, LANDING_HTML, LANDING_MD } from "./landing";
 import { OG_PNG_BASE64 } from "./og";
 import skills from "./skills.json";
 export { Corpus } from "./corpus";
@@ -39,6 +39,8 @@ function fnvEtag(bytes: Uint8Array): string {
 const LANDING_ETAG = fnvEtag(LANDING_BYTES);
 const LANDING_MD_ETAG = fnvEtag(LANDING_MD_BYTES);
 const STYLE_ETAG = fnvEtag(STYLE_BYTES);
+const COPY_BYTES = new TextEncoder().encode(COPY_JS);
+const COPY_ETAG = fnvEtag(COPY_BYTES);
 const OG_ETAG = fnvEtag(OG_BYTES);
 
 function acceptsMarkdown(request: Request): boolean {
@@ -462,7 +464,9 @@ export default {
         });
       if (method !== "GET" && !isHead)
         return finalize(
-          problemResponse(405, "GET or HEAD required.", url.pathname, { head: isHead }),
+          problemResponse(405, "GET or HEAD required.", url.pathname, {
+            head: isHead,
+          }),
           {
             allow: "GET, HEAD, OPTIONS",
           },
@@ -505,18 +509,28 @@ export default {
                 csp: undefined,
                 vary: undefined,
               }
-            : url.pathname === "/og.png"
+            : url.pathname === "/copy.js"
               ? {
-                  bytes: OG_BYTES,
-                  etag: OG_ETAG,
-                  type: "image/png",
+                  bytes: COPY_BYTES,
+                  etag: COPY_ETAG,
+                  type: "text/javascript; charset=utf-8",
                   csp: undefined,
                   vary: undefined,
                 }
-              : undefined;
+              : url.pathname === "/og.png"
+                ? {
+                    bytes: OG_BYTES,
+                    etag: OG_ETAG,
+                    type: "image/png",
+                    csp: undefined,
+                    vary: undefined,
+                  }
+                : undefined;
       if (!staticAsset)
         return finalize(
-          problemResponse(404, "Resource not found.", url.pathname, { head: isHead }),
+          problemResponse(404, "Resource not found.", url.pathname, {
+            head: isHead,
+          }),
         );
       if (method === "OPTIONS")
         return finalize(new Response(null, { status: 204 }), {
@@ -524,7 +538,9 @@ export default {
         });
       if (method !== "GET" && !isHead)
         return finalize(
-          problemResponse(405, "GET or HEAD required.", url.pathname, { head: isHead }),
+          problemResponse(405, "GET or HEAD required.", url.pathname, {
+            head: isHead,
+          }),
           {
             allow: "GET, HEAD, OPTIONS",
           },
@@ -618,7 +634,9 @@ export default {
         : clientError
           ? publicError(error, false)
           : "Request failed.";
-      return finalize(problemResponse(status, detail, url.pathname), { cors: true });
+      return finalize(problemResponse(status, detail, url.pathname), {
+        cors: true,
+      });
     }
   },
 } satisfies ExportedHandler<Env>;

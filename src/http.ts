@@ -1,7 +1,7 @@
 import type { Env } from "./env";
 
 export const HTML_CSP =
-  "default-src 'none'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; form-action 'self'; frame-ancestors 'none'";
 
 const MCP_CORS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",

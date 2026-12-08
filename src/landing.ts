@@ -177,6 +177,49 @@ button:hover { background: var(--background-color-alt); }
   fill: currentColor;
 }
 
+.copy-box {
+  display: flex;
+  align-items: center;
+  margin: var(--line-height) 0;
+  background: var(--background-color-alt);
+  border: var(--border-thickness) solid var(--text-color);
+}
+.copy-box pre { flex: 1; min-width: 0; margin: 0; border: 0; }
+.copy-box button {
+  flex: none;
+  min-width: 10ch;
+  min-height: 2.75rem;
+  margin: 0;
+  border: 0;
+  border-left: var(--border-thickness) solid var(--text-color);
+  background: inherit;
+  touch-action: manipulation;
+  anchor-name: --copy;
+}
+.copy-box button:hover { background: var(--background-color); }
+.copy-box button:focus-visible { outline: var(--border-thickness) solid var(--text-color); outline-offset: 2px; }
+.copy-box button > * { margin-top: 0; }
+.copy-box [popover] {
+  margin: auto;
+  padding: 0 1ch;
+  border: 0;
+  background: var(--text-color);
+  color: var(--background-color);
+  font-weight: var(--font-weight-medium);
+  line-height: var(--line-height);
+  pointer-events: none;
+}
+.copy-box [popover]:popover-open { display: flex; align-items: center; justify-content: center; }
+@supports (position-area: center) {
+  .copy-box [popover] {
+    position-anchor: --copy;
+    position-area: center;
+    margin: 0;
+    width: anchor-size(width);
+    height: anchor-size(height);
+  }
+}
+
 footer {
   margin-top: calc(var(--line-height) * 2);
   padding-top: var(--line-height);
@@ -188,6 +231,10 @@ footer a:link, footer a:visited { color: inherit; }
 `;
 
 const GITHUB_ICON = `<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>`;
+
+export const COPY_JS = `for (const b of document.querySelectorAll(".copy-box button"))
+  b.addEventListener("click", () => navigator.clipboard.writeText(b.previousElementSibling.textContent));
+`;
 
 export const LANDING_HTML = `<!DOCTYPE html>
 <html lang="en">
@@ -214,6 +261,7 @@ export const LANDING_HTML = `<!DOCTYPE html>
   <meta name="twitter:image:alt" content="IETF MCP — A fast and minimal MCP server for IETF content (https://ietf-mcp.thibmeu.com/mcp)">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:ital,wght@0,500;0,600;0,700;0,800;1,500&amp;display=swap">
   <link rel="stylesheet" href="/style.css">
+  <script src="/copy.js" defer></script>
 </head>
 <body>
 <table class="header">
@@ -240,7 +288,11 @@ export const LANDING_HTML = `<!DOCTYPE html>
 <p>Access all IETF public data (mailing, documents, RFCs, GitHub, meetings).</p>
 
 <h2>Configure</h2>
-<pre><code>https://ietf-mcp.thibmeu.com/mcp</code></pre>
+<div class="copy-box">
+  <pre><code>https://ietf-mcp.thibmeu.com/mcp</code></pre>
+  <button type="button" popovertarget="copied" popovertargetaction="show"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg><span>Copy</span></button>
+  <span id="copied" popover role="status">Copied</span>
+</div>
 <p>
   <a href="https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp">Claude</a> &middot;
   <a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt">ChatGPT</a> &middot;
