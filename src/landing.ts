@@ -187,18 +187,17 @@ button:hover { background: var(--background-color-alt); }
 .copy-box pre { flex: 1; min-width: 0; margin: 0; border: 0; }
 .copy-box button {
   flex: none;
-  min-width: 10ch;
+  min-width: 2.75rem;
   min-height: 2.75rem;
   margin: 0;
   border: 0;
-  border-left: var(--border-thickness) solid var(--text-color);
   background: inherit;
   touch-action: manipulation;
   anchor-name: --copy;
 }
 .copy-box button:hover { background: var(--background-color); }
-.copy-box button:focus-visible { outline: var(--border-thickness) solid var(--text-color); outline-offset: 2px; }
-.copy-box button > * { margin-top: 0; }
+.copy-box button:focus-visible { outline: var(--border-thickness) solid var(--text-color); outline-offset: -0.4rem; }
+.copy-box .icon { margin: 0; }
 .copy-box [popover] {
   margin: auto;
   padding: 0 1ch;
@@ -213,9 +212,9 @@ button:hover { background: var(--background-color-alt); }
 @supports (position-area: center) {
   .copy-box [popover] {
     position-anchor: --copy;
-    position-area: center;
+    position-area: center span-left;
+    justify-self: end;
     margin: 0;
-    width: anchor-size(width);
     height: anchor-size(height);
   }
 }
@@ -290,7 +289,7 @@ export const LANDING_HTML = `<!DOCTYPE html>
 <h2>Configure</h2>
 <div class="copy-box">
   <pre><code>https://ietf-mcp.thibmeu.com/mcp</code></pre>
-  <button type="button" popovertarget="copied" popovertargetaction="show"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg><span>Copy</span></button>
+  <button type="button" popovertarget="copied" popovertargetaction="show" aria-label="Copy URL" title="Copy"><svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"/><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg></button>
   <span id="copied" popover role="status">Copied</span>
 </div>
 <p>
